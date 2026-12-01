@@ -28,6 +28,15 @@ use std::process::Command;
 /// face (argument parsing, output lines, exit codes), not library
 /// internals.
 pub fn bin() -> PathBuf {
+    // Cargo's official handle for "the bin beside this integration test":
+    // set in the test process's environment, immune to target-layout
+    // drift. Newer cargo (1.100+) runs test binaries from
+    // `target/debug/build/<pkg>/<hash>/out/`, where the two-pop heuristic
+    // below misresolves (spawn NotFound) — caught by the root-container
+    // job's toolchain being newer than the dev machine's.
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_interflow-cli") {
+        return PathBuf::from(p);
+    }
     let mut p = std::env::current_exe().expect("test bin path");
     p.pop(); // deps/
     p.pop(); // tests/

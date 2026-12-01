@@ -11,17 +11,18 @@
 //! - **Versioned.** A single overwritten backup captures garbage when it
 //!   runs after the store is already corrupt. Versioned files (hash in the
 //!   name, retention-pruned) always reach back past a corruption point.
-//! - **Offline-recipient encryption.** Backups encrypt to an age X25519
-//!   recipient; the matching identity is generated once, shown once, and
-//!   never stored on this machine. Automation needs no secret on disk — a
-//!   compromised operator machine cannot read its own backups.
+//! - **Offline-recipient encryption.** Backups encrypt to an X25519
+//!   recipient through the [`crate::envelope`] (RFC 9180 HPKE); the
+//!   matching identity is generated once, shown once, and never stored on
+//!   this machine. Automation needs no secret on disk — a compromised
+//!   operator machine cannot read its own backups.
 //!
 //! The one thing the operator must do is store that offline identity
 //! (password manager / printed). `doctor issuer` and the restore drill in
 //! the tests keep that honest.
 
 use crate::{Error, Result};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
@@ -46,37 +47,36 @@ const CONFIG_VERSION: u32 = 2;
 // Identity (offline) and configuration
 // ---------------------------------------------------------------------------
 
-/// A freshly generated age X25519 keypair. The secret is shown to the
-/// operator exactly once and never persisted by this code; the recipient
-/// (public) stays in [`BackupConfig`].
+/// A freshly generated X25519 keypair for the IFSEAL envelope. The secret
+/// is shown to the operator exactly once and never persisted by this code;
+/// the recipient (public) stays in [`BackupConfig`].
 pub struct GeneratedIdentity {
-    /// `AGE-SECRET-KEY-1...` — the operator's offline recovery key.
+    /// `ifseal1-sk-...` — the operator's offline recovery key.
     pub secret: String,
-    /// `age1...` — what backups encrypt to.
+    /// `ifseal1-pk-...` — what backups encrypt to.
     pub recipient: String,
 }
 
 /// Generates a new offline identity pair.
 pub fn generate_identity() -> Result<GeneratedIdentity> {
-    use age::secrecy::ExposeSecret as _;
-    let identity = age::x25519::Identity::generate();
+    let (secret, recipient) = crate::envelope::generate_keypair()
+        .map_err(|e| Error::issuance("offline identity generation".to_owned()).with_source(e))?;
     Ok(GeneratedIdentity {
-        secret: identity.to_string().expose_secret().to_owned(),
-        recipient: identity.to_public().to_string(),
+        secret: secret.encode(),
+        recipient: recipient.encode(),
     })
 }
 
-fn parse_recipient(recipient: &str) -> Result<age::x25519::Recipient> {
-    use std::str::FromStr as _;
-    age::x25519::Recipient::from_str(recipient.trim()).map_err(|e| {
-        Error::issuance("backup recipient is not a valid age1... key".to_owned()).with_source(e)
+fn parse_recipient(recipient: &str) -> Result<crate::envelope::RecipientKey> {
+    crate::envelope::RecipientKey::decode(recipient).map_err(|e| {
+        Error::issuance("backup recipient is not a valid ifseal1-pk-... key".to_owned())
+            .with_source(e)
     })
 }
 
-fn parse_identity(identity: &str) -> Result<age::x25519::Identity> {
-    use std::str::FromStr as _;
-    age::x25519::Identity::from_str(identity.trim()).map_err(|e| {
-        Error::issuance("recovery identity is not a valid AGE-SECRET-KEY-1... value".to_owned())
+fn parse_identity(identity: &str) -> Result<crate::envelope::SecretKey> {
+    crate::envelope::SecretKey::decode(identity).map_err(|e| {
+        Error::issuance("recovery identity is not a valid ifseal1-sk-... value".to_owned())
             .with_source(e)
     })
 }
@@ -86,7 +86,8 @@ fn parse_identity(identity: &str) -> Result<age::x25519::Identity> {
 /// keep using the one identity they already stored — the recipient is public
 /// data (it lives in every `backup.json`), so printing it leaks nothing.
 pub fn recipient_of(identity_secret: &str) -> Result<String> {
-    Ok(parse_identity(identity_secret)?.to_public().to_string())
+    let secret = parse_identity(identity_secret)?;
+    Ok(crate::envelope::recipient_of(&secret).encode())
 }
 
 /// The persisted backup configuration (`<store>/backup.json`).
@@ -95,9 +96,10 @@ pub struct BackupConfig {
     /// Format version ([`CONFIG_VERSION`]); every file this binary writes
     /// carries it.
     pub version: u32,
-    /// age X25519 recipient (`age1...`) backups encrypt to.
+    /// X25519 recipient (`ifseal1-pk-...`) backups encrypt to through the
+    /// IFSEAL envelope.
     pub recipient: String,
-    /// Directory the versioned `issuer-*.age` checkpoints land in. Point it
+    /// Directory the versioned `issuer-*.ifseal` checkpoints land in. Point it
     /// at a second medium (mounted disk, synced share) — same-disk defaults
     /// still lose both to one disk failure, and `doctor issuer` flags that.
     pub backup_dir: PathBuf,
@@ -334,7 +336,7 @@ pub fn checkpoint(store_root: &Path) -> Result<Checkpoint> {
     let timestamp = timestamp_compact(OffsetDateTime::now_utc());
     let path = cfg
         .backup_dir
-        .join(format!("{NAME_PREFIX}{timestamp}-{hash8}.age"));
+        .join(format!("{NAME_PREFIX}{timestamp}-{hash8}.ifseal"));
     let recipient = parse_recipient(&cfg.recipient)?;
     let ciphertext = encrypt_to(&recipient, &tar_bytes)?;
     interflow_util::atomic_write(&path, &ciphertext, interflow_util::WriteMode::Set(0o600))
@@ -370,7 +372,7 @@ fn timestamp_compact(now: OffsetDateTime) -> String {
     }
 }
 
-/// `issuer-<timestamp>-<hash8>.age` → the `<timestamp>` as an instant.
+/// `issuer-<timestamp>-<hash8>.ifseal` → the `<timestamp>` as an instant.
 /// Accepts both shapes [`timestamp_compact`] can emit (the fixed-width
 /// compact form and its unix-seconds fallback), so any name this tool
 /// wrote is orderable. `None` means a foreign file, not a version.
@@ -430,10 +432,15 @@ fn list_versions(backup_dir: &Path) -> Result<Vec<Version>> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !(name.starts_with(NAME_PREFIX) && name.ends_with(".age")) {
+        // Both checkpoint extensions are listed: `.ifseal` (the IFSEAL
+        // envelope) and `.age` (legacy, pre-envelope — still orderable and
+        // retention-prunable; opening one fails with the legacy-format
+        // error instead of silently vanishing from the version list).
+        if !(name.starts_with(NAME_PREFIX) && (name.ends_with(".ifseal") || name.ends_with(".age")))
+        {
             continue;
         }
-        let stem = name.trim_end_matches(".age");
+        let stem = name.trim_end_matches(".ifseal").trim_end_matches(".age");
         let Some(timestamp) = parse_name_timestamp(stem) else {
             tracing::warn!("skipping foreign file in backup dir: {name}");
             continue;
@@ -442,7 +449,7 @@ fn list_versions(backup_dir: &Path) -> Result<Vec<Version>> {
             path: entry.path().display().to_string(),
             source: e,
         })?;
-        // issuer-<timestamp>-<hash8>.age → hash8 is the last dash group.
+        // issuer-<timestamp>-<hash8>.ifseal → hash8 is the last dash group.
         let hash8 = stem.rsplit('-').next().unwrap_or_default().to_owned();
         versions.push(Version {
             path: entry.path(),
@@ -460,7 +467,7 @@ fn list_versions(backup_dir: &Path) -> Result<Vec<Version>> {
     Ok(versions)
 }
 
-/// The newest `issuer-*.age` version.
+/// The newest `issuer-*.ifseal` version (or legacy `issuer-*.age`).
 /// Number of versioned checkpoints currently in `backup_dir` (0 when the
 /// directory is absent) — CLI narration for [`relocate`].
 pub fn version_count(backup_dir: &Path) -> usize {
@@ -608,21 +615,9 @@ fn build_tar(files: &[FileEntry]) -> Result<Vec<u8>> {
     Ok(tar_bytes)
 }
 
-fn encrypt_to(recipient: &age::x25519::Recipient, tar_bytes: &[u8]) -> Result<Vec<u8>> {
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
-            .map_err(|e| Error::issuance("backup encryption".to_owned()).with_source(e))?;
-    let mut out = Vec::new();
-    let mut wrapper = encryptor
-        .wrap_output(&mut out)
-        .map_err(|e| Error::issuance("backup encryption".to_owned()).with_source(e))?;
-    wrapper
-        .write_all(tar_bytes)
-        .map_err(|e| Error::issuance("backup write".to_owned()).with_source(e))?;
-    wrapper
-        .finish()
-        .map_err(|e| Error::issuance("backup finish".to_owned()).with_source(e))?;
-    Ok(out)
+fn encrypt_to(recipient: &crate::envelope::RecipientKey, tar_bytes: &[u8]) -> Result<Vec<u8>> {
+    crate::envelope::seal(Some(recipient), None, tar_bytes)
+        .map_err(|e| Error::issuance("backup encryption".to_owned()).with_source(e))
 }
 
 fn decrypt_to_tar(backup_file: &Path, identity: &str) -> Result<Vec<u8>> {
@@ -630,23 +625,20 @@ fn decrypt_to_tar(backup_file: &Path, identity: &str) -> Result<Vec<u8>> {
         path: backup_file.display().to_string(),
         source: e,
     })?;
+    if crate::envelope::is_legacy_age(&bytes) {
+        return Err(Error::issuance(
+            "this checkpoint carries the legacy age format — this release no longer reads it; \
+             open it with a pre-envelope release (≤ 0.12), or let it age out of retention",
+        ));
+    }
     let identity = parse_identity(identity)?;
-    let decryptor = age::Decryptor::new_buffered(&bytes[..])
-        .map_err(|e| Error::issuance("backup archive format".to_owned()).with_source(e))?;
-    let mut reader = decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|e| {
-            Error::issuance(
-                "backup decryption failed — wrong recovery identity, or the archive is \
-                 corrupt/truncated",
-            )
-            .with_source(e)
-        })?;
-    let mut tar_bytes = Vec::new();
-    reader
-        .read_to_end(&mut tar_bytes)
-        .map_err(|e| Error::issuance("backup read".to_owned()).with_source(e))?;
-    Ok(tar_bytes)
+    crate::envelope::open_with_secret(&bytes, &identity).map_err(|e| match e {
+        crate::envelope::EnvelopeError::NoMatchingStanza => Error::issuance(
+            "backup decryption failed — wrong recovery identity, or the archive is \
+             corrupt/truncated",
+        ),
+        other => Error::issuance(format!("backup archive format: {other}")),
+    })
 }
 
 /// Parses a tar into sanitized entries: regular files with relative,
@@ -824,15 +816,21 @@ pub fn restore(backup_file: &Path, identity: &str, to_dir: &Path) -> Result<Rest
 }
 
 /// Loads every identity object of the unpacked store — the restore is only
-/// done when the whole PKI face actually reads back.
+/// done when the whole PKI face actually reads back. Validation is a read
+/// path: load-only probes throughout (`try_realm_issuer`, never the
+/// ensure_* family — those checkpoint, and a validator must not write).
 fn validate_restored(root: &Path) -> Result<RestoreReport> {
     let store = crate::issuance::IssuerStore::open(root);
-    store.ensure_realm()?;
-    let realm_fingerprint = store.realm_issuer()?.fingerprint()?;
-    let policy_key = store.ensure_policy_key().is_ok();
+    let realm = store.try_realm_issuer()?.ok_or_else(|| {
+        Error::issuance(format!(
+            "the restored store has no realm issuer pair under {}",
+            root.display()
+        ))
+    })?;
+    let realm_fingerprint = realm.fingerprint()?;
+    let policy_key = store.policy_signer().is_ok();
     let mut workspaces = Vec::new();
     for name in store.workspace_names()? {
-        store.ensure_workspace(&name)?;
         let fingerprint = store.workspace_issuer(&name)?.fingerprint()?;
         workspaces.push(WorkspaceSummary { name, fingerprint });
     }
@@ -932,8 +930,8 @@ mod tests {
     fn generated_identities_are_distinct_and_well_formed() {
         let a = generate_identity().unwrap();
         let b = generate_identity().unwrap();
-        assert!(a.secret.starts_with("AGE-SECRET-KEY-1"));
-        assert!(a.recipient.starts_with("age1"));
+        assert!(a.secret.starts_with("ifseal1-sk-"));
+        assert!(a.recipient.starts_with("ifseal1-pk-"));
         assert_ne!(a.secret, b.secret);
         assert_ne!(a.recipient, b.recipient);
     }
@@ -1014,11 +1012,33 @@ mod tests {
         let mut bytes = std::fs::read(&newest).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
-        let tampered = root.parent().unwrap().join("tampered.age");
+        let tampered = root.parent().unwrap().join("tampered.ifseal");
         std::fs::write(&tampered, bytes).unwrap();
         assert!(
             verify(&tampered, &identity.secret).is_err(),
             "flipped ciphertext byte must fail"
+        );
+    }
+
+    #[test]
+    fn legacy_age_checkpoints_stay_listed_but_refuse_to_open() {
+        let (_guard, root, identity) = configured_store("legacy");
+        IssuerStore::open(&root).ensure_realm().unwrap();
+        let backup_dir = status(&root).unwrap().config.unwrap().backup_dir;
+
+        // A pre-envelope checkpoint lands in the dir (what an old release
+        // or a synced copy looks like).
+        let legacy = backup_dir.join(format!("{NAME_PREFIX}20260901T000000Z-0ldf0rmat.age"));
+        std::fs::write(&legacy, b"age-encryption.org/v1-> scrypt salt=\n").unwrap();
+
+        // Still listed and ordered (retention pruning sees it)...
+        let versions = list_versions(&backup_dir).unwrap();
+        assert!(versions.iter().any(|v| v.path == legacy));
+        // ...but opening refuses with the legacy-format error, loudly.
+        let err = verify(&legacy, &identity.secret).unwrap_err().to_string();
+        assert!(
+            err.contains("legacy age format"),
+            "the refusal must name the format: {err}"
         );
     }
 
@@ -1080,18 +1100,11 @@ mod tests {
             bytes
         };
         let recipient = parse_recipient(&identity.recipient).unwrap();
-        let hostile_age = {
-            let mut out = Vec::new();
-            let encryptor =
-                age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-                    .unwrap();
-            let mut wrapper = encryptor.wrap_output(&mut out).unwrap();
-            wrapper.write_all(&hostile_tar).unwrap();
-            wrapper.finish().unwrap();
-            out
-        };
-        let file = root.parent().unwrap().join("hostile.age");
-        std::fs::write(&file, &hostile_age).unwrap();
+        let hostile_container = crate::envelope::seal(Some(&recipient), None, &hostile_tar)
+            .map_err(|e| Error::issuance("test envelope seal".to_owned()).with_source(e))
+            .unwrap();
+        let file = root.parent().unwrap().join("hostile.ifseal");
+        std::fs::write(&file, &hostile_container).unwrap();
         let to = root.parent().unwrap().join("hostile-target");
         assert!(
             restore(&file, &identity.secret, &to).is_err(),
@@ -1189,7 +1202,7 @@ mod tests {
     fn recipient_of_derives_the_public_key() {
         let identity = generate_identity().unwrap();
         assert_eq!(recipient_of(&identity.secret).unwrap(), identity.recipient);
-        assert!(recipient_of("AGE-SECRET-KEY-1not-a-key").is_err());
+        assert!(recipient_of("ifseal1-sk-not-a-key").is_err());
     }
 
     #[test]
@@ -1299,7 +1312,7 @@ mod tests {
             root.join(BACKUP_FILE),
             serde_json::json!({
                 "version": CONFIG_VERSION,
-                "recipient": "age1placeholder",
+                "recipient": "ifseal1-pk-placeholder",
                 "backup_dir": "relative-backups",
                 "retention": DEFAULT_RETENTION,
                 "initialized_at": "2026-10-12T00:00:00Z",
@@ -1348,7 +1361,7 @@ mod tests {
         let tar_bytes = build_tar(&files).unwrap();
         let ciphertext =
             encrypt_to(&parse_recipient(&identity.recipient).unwrap(), &tar_bytes).unwrap();
-        let decoy = backup_dir.join(format!("{NAME_PREFIX}20261010T042000Z-deadbeef.age"));
+        let decoy = backup_dir.join(format!("{NAME_PREFIX}20261010T042000Z-deadbeef.ifseal"));
         std::fs::write(&decoy, &ciphertext).unwrap();
 
         // `cp -r` without -p: mtimes become per-file copy instants in
@@ -1382,8 +1395,8 @@ mod tests {
             b"ordering only",
         )
         .unwrap();
-        let a = backup_dir.join(format!("{NAME_PREFIX}20261012T100000Z-aaaaaaaa.age"));
-        let b = backup_dir.join(format!("{NAME_PREFIX}20261012T100000Z-bbbbbbbb.age"));
+        let a = backup_dir.join(format!("{NAME_PREFIX}20261012T100000Z-aaaaaaaa.ifseal"));
+        let b = backup_dir.join(format!("{NAME_PREFIX}20261012T100000Z-bbbbbbbb.ifseal"));
         std::fs::write(&a, &ciphertext).unwrap();
         std::fs::write(&b, &ciphertext).unwrap();
         let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);

@@ -161,6 +161,31 @@ pub struct FleetSnapshotHub {
     /// format-version bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_limits: Option<StreamLimitsFace>,
+    /// The TLS handshake failure face: one row per peer that has failed,
+    /// live episode or recovered — the warn-once noise discipline's
+    /// compensation observation surface (see [`HandshakeFailureRow`] for
+    /// the judgment reading). A hub where no handshake ever failed omits
+    /// the key. Empty on older hubs. Additive, no format-version bump.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handshake_failures: Vec<HandshakeFailureRow>,
+    /// Whether THIS hub process's audit sink is actually writing. `false`
+    /// means the ledger claim failed at startup — an unwritable ledger
+    /// (ownership; see `sidecar_claim_failure`'s errno typing) or a second
+    /// writer — and the chain is dead until a restart fixes it. The
+    /// upgrade acceptance face fails on it: a green verdict beside a
+    /// disabled audit chain was the 2026-11-29 lesson. `None` on older
+    /// hubs. Additive, no format-version bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_enabled: Option<bool>,
+    /// Unix seconds of THIS hub process's start. The lifetime-scoped
+    /// counters above (`evicted_total`, `crl_failures_total`) reset with
+    /// the process: a diff where the newer snapshot shows a LOWER counter
+    /// is a restart between the captures, not a steady window — this
+    /// field is the direct evidence, so the diff can say "counter reset
+    /// by hub restart" instead of deriving it. `None` on older hubs.
+    /// Additive, no format-version bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_unix: Option<i64>,
     /// The hub-side capture anchor (unix seconds) — the instant this
     /// picture was true, independent of when the operator persisted it.
     /// (Field order keeps the wire shape's historical tail.)
@@ -193,6 +218,44 @@ pub struct RouteBreakerOpenRow {
     /// dead-recovery-machinery signature when it stops advancing on a
     /// still-open entry.
     pub last_probe_unix: u64,
+}
+
+/// One peer's TLS handshake failure row: the warn-once noise gate's
+/// observation face.
+///
+/// 2026-11-16: the gate's promised compensation counter went to a
+/// recorder nobody read, and a live failure loop was judged "retired"
+/// from journal silence alone for 19 hours. The row is legible from its
+/// own instants, no journal context needed: `recovered_unix` absent with
+/// `suppressed` growing across captures is a silently-retrying
+/// mis-anchored observer (the home-win shape); a `recovered_unix` set is
+/// the recovery TRANSITION itself, dated; a key absent entirely means the
+/// peer never failed. Rows persist after recovery until cap pressure
+/// sheds them — evidence is never destroyed by a success (`hub::accept`
+/// keeps the gate semantics).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandshakeFailureRow {
+    /// The effective client IP (PROXY-restored) whose handshakes fail.
+    pub peer: std::net::IpAddr,
+    /// The current episode's short cause token (the full error text rode
+    /// the episode's WARN line).
+    pub cause: String,
+    /// Unix seconds of this episode's first failure (the WARNed one).
+    pub first_seen_unix: i64,
+    /// Unix seconds of the most recent failure — quiet here while
+    /// `recovered_unix` stays absent means the peer stopped failing but
+    /// never succeeded.
+    pub last_failure_unix: i64,
+    /// Repeats silenced to debug within this episode — growth across two
+    /// captures is the "still failing" verdict.
+    pub suppressed: u64,
+    /// Failures from this peer, cumulative across episodes (the per-event
+    /// count the journal noise was traded for).
+    pub total: u64,
+    /// Unix seconds of this peer's next successful handshake after the
+    /// last failure — `None` while the episode is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_unix: Option<i64>,
 }
 
 /// One fleet member's row in a [`FleetSnapshotDoc`].
@@ -641,6 +704,29 @@ pub(crate) async fn assemble_fleet_snapshot(state: &HubState) -> FleetSnapshotDo
     // registry lost (watermark-only rows below keep their last report).
     let intents_face = state.stream_intents.clone();
     let maintenance = state.maintenance.clone();
+    // The handshake failure face: the ledger's rows verbatim, sorted by
+    // peer for deterministic byte order (two captures of an unchanged
+    // ledger diff clean — the same doctrine as the agents roster).
+    let handshake_failures = {
+        let ledger = state
+            .tls_handshake_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<HandshakeFailureRow> = ledger
+            .iter()
+            .map(|(peer, entry)| HandshakeFailureRow {
+                peer: *peer,
+                cause: entry.cause.clone(),
+                first_seen_unix: entry.first_seen_unix,
+                last_failure_unix: entry.last_failure_unix,
+                suppressed: entry.suppressed,
+                total: entry.total,
+                recovered_unix: entry.recovered_unix,
+            })
+            .collect();
+        rows.sort_by_key(|row| row.peer);
+        rows
+    };
     FleetSnapshotDoc {
         format_version: FLEET_SNAPSHOT_FORMAT_VERSION,
         hub: FleetSnapshotHub {
@@ -676,6 +762,9 @@ pub(crate) async fn assemble_fleet_snapshot(state: &HubState) -> FleetSnapshotDo
                     .max_streams_per_agent
                     .load(std::sync::atomic::Ordering::Relaxed) as u64,
             }),
+            handshake_failures,
+            audit_enabled: Some(state.audit.is_enabled()),
+            process_started_unix: Some(state.started_unix),
             captured_at_unix: interflow_identity::expiry::now_unix(),
         },
         agents: merge_agent_rows(
@@ -962,6 +1051,28 @@ mod tests {
                     total: 100_000,
                     per_agent: 256,
                 }),
+                handshake_failures: vec![
+                    HandshakeFailureRow {
+                        peer: "192.0.2.44".parse().unwrap(),
+                        cause: "DecryptError".to_owned(),
+                        first_seen_unix: 1_759_999_000,
+                        last_failure_unix: 1_760_000_010,
+                        suppressed: 51,
+                        total: 52,
+                        recovered_unix: None,
+                    },
+                    HandshakeFailureRow {
+                        peer: "192.0.2.90".parse().unwrap(),
+                        cause: "InvalidCertificate(UnknownIssuer)".to_owned(),
+                        first_seen_unix: 1_759_000_000,
+                        last_failure_unix: 1_759_999_800,
+                        suppressed: 4_327,
+                        total: 4_328,
+                        recovered_unix: Some(1_759_999_900),
+                    },
+                ],
+                audit_enabled: Some(true),
+                process_started_unix: Some(1_759_999_940),
                 captured_at_unix: 1_760_000_000,
             },
             agents: vec![FleetSnapshotAgent {
@@ -1049,6 +1160,27 @@ mod tests {
       "total": 100000,
       "per_agent": 256
     },
+    "handshake_failures": [
+      {
+        "peer": "192.0.2.44",
+        "cause": "DecryptError",
+        "first_seen_unix": 1759999000,
+        "last_failure_unix": 1760000010,
+        "suppressed": 51,
+        "total": 52
+      },
+      {
+        "peer": "192.0.2.90",
+        "cause": "InvalidCertificate(UnknownIssuer)",
+        "first_seen_unix": 1759000000,
+        "last_failure_unix": 1759999800,
+        "suppressed": 4327,
+        "total": 4328,
+        "recovered_unix": 1759999900
+      }
+    ],
+    "audit_enabled": true,
+    "process_started_unix": 1759999940,
     "captured_at_unix": 1760000000
   },
   "agents": [
@@ -1103,12 +1235,15 @@ mod tests {
 
     /// Additive evolution: unknown keys from a newer hub are ignored, and
     /// omitted optional fields default — an older-hub document (no node,
-    /// no serving face, a ledger-only row) still parses.
+    /// no serving face, a ledger-only row) still parses. This is the
+    /// premise every additive field ships on (no format-version bump ⇒
+    /// older CLIs keep reading newer hubs), so this test is the guard:
+    /// a future `deny_unknown_fields` on these structs turns it red.
     #[test]
     fn parse_tolerates_newer_and_older_shapes() {
         let newer = r#"{
             "format_version": 1,
-            "hub": {"floor_generation": 7, "evicted_total": 2, "captured_at_unix": 5, "some_future_field": true},
+            "hub": {"floor_generation": 7, "evicted_total": 2, "captured_at_unix": 5, "some_future_field": true, "future_field": {"nested": 1}},
             "agents": [{"agent": "main/x", "online": false, "yet_another_future_field": []}]
         }"#;
         let doc: FleetSnapshotDoc = serde_json::from_str(newer).unwrap();

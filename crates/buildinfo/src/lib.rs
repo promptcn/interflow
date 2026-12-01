@@ -101,6 +101,43 @@ pub fn find_build_tags(bytes: &[u8]) -> Vec<String> {
     found
 }
 
+/// Whether `probe` names a build that may lag `reference`.
+///
+/// `None` when either string is not tag-shaped (the caller stays silent
+/// rather than guess); `Some(true)` when the probe's commit date is older,
+/// or the dates match but the tags differ (same-day rebuilds and `-dirty`
+/// builds carry unknowable content — conservative); `Some(false)` when the
+/// tags agree or the probe is newer.
+///
+/// This is the version-skew half of the pack-config evolution contract: a
+/// pack rendered by build R can contain keys an engine from an older build
+/// rejects (strict parse, by design), so tools that rewrite consumed packs
+/// (`plan apply`, `rotate`) compare the consuming engine's embedded tag
+/// against their own and narrate the ordering.
+pub fn tag_lags(probe: &str, reference: &str) -> Option<bool> {
+    fn commit_date(tag: &str) -> Option<&str> {
+        let (date, _) = tag.split_once('_')?;
+        let d = date.as_bytes();
+        // YYYY-MM-DD (lexicographically ordered once shaped — the same
+        // shape `find_build_tags` matches, checked here so non-tag strings
+        // are `None` rather than garbage-ordered).
+        let shaped = d.len() == 10
+            && d[..4].iter().all(u8::is_ascii_digit)
+            && d[4] == b'-'
+            && d[5..7].iter().all(u8::is_ascii_digit)
+            && d[7] == b'-'
+            && d[8..10].iter().all(u8::is_ascii_digit);
+        shaped.then_some(date)
+    }
+    let probe_date = commit_date(probe)?;
+    let reference_date = commit_date(reference)?;
+    match probe_date.cmp(reference_date) {
+        std::cmp::Ordering::Less => Some(true),
+        std::cmp::Ordering::Greater => Some(false),
+        std::cmp::Ordering::Equal => Some(probe != reference),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -208,5 +245,48 @@ mod tests {
             "missing dash"
         );
         assert_eq!(find_build_tags(b"no tag here at all"), Vec::<String>::new());
+    }
+
+    /// The skew ordering behind the apply/rotate verdict: older dates lag,
+    /// equal dates with different tags lag (same-day rebuilds and dirty
+    /// builds carry unknowable content), identical tags never lag, newer
+    /// probes never lag, and malformed strings are `None` (callers stay
+    /// silent rather than guess).
+    #[test]
+    fn tag_lags_orders_builds_conservatively() {
+        use super::tag_lags;
+        // The incident shape: the Mac GUI (faa03cd) behind the render
+        // (ff05b61) — two days, unambiguous.
+        assert_eq!(
+            tag_lags("2026-11-14_faa03cd", "2026-11-16_ff05b61"),
+            Some(true)
+        );
+        assert_eq!(
+            tag_lags("2026-11-16_ff05b61", "2026-11-14_faa03cd"),
+            Some(false),
+            "a newer probe never lags"
+        );
+        assert_eq!(
+            tag_lags("2026-11-16_ff05b61", "2026-11-16_ff05b61"),
+            Some(false),
+            "the same tag is the same build"
+        );
+        assert_eq!(
+            tag_lags("2026-11-16_aaaa111", "2026-11-16_ff05b61"),
+            Some(true),
+            "same-day different tag: unknowable content, conservative"
+        );
+        assert_eq!(
+            tag_lags("2026-11-16_ff05b61-dirty", "2026-11-16_ff05b61"),
+            Some(true),
+            "a dirty render may carry anything the named commit lacks"
+        );
+        assert_eq!(
+            tag_lags("not-a-tag", "2026-11-16_ff05b61"),
+            None,
+            "malformed probes stay silent"
+        );
+        assert_eq!(tag_lags("2026-11-16_ff05b61", "unknown"), None);
+        assert_eq!(tag_lags("20261116_ff05b61", "2026-11-16_ff05b61"), None);
     }
 }

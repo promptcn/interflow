@@ -2,9 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main, develop, master]
+    branches: [main, staging]
   pull_request:
-    branches: [main, develop]
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,61 +14,50 @@ env:
   # incremental=false that is the real invariant.
   CARGO_INCREMENTAL: 0
 
+# Every job runs its stage through scripts/ci_stages.sh — the single source
+# of the command lines — and keeps only what is the workflow's own business:
+# the runner, the toolchain and the services a stage needs installed first.
+# scripts/check_ci_stages.py (the guards stage) holds these jobs and the
+# stage roster (scripts/lib/ci_stages.list) in lockstep, and the export runs
+# the same script's --all-local set against the exported tree before
+# anything is pushed (scripts/export_public.sh) — a job can no longer exist
+# only here (the v0.12.0 cut: four jobs lived solely in this file while the
+# local parity ran the tests alone, and eight red rounds reached main).
+#
+# A push to `staging` — the export's branch — runs this workflow before
+# anything reaches main; scripts/promote_public.sh fast-forwards main only
+# once that run (and the release rehearsal) is green. The platform-only
+# stages (node-install-root, windows-smoke) are proven here and nowhere
+# else: a dev machine cannot be a root container or a Windows runner.
 jobs:
-  product-language:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: design generation labels must not leak into product language
-        run: python3 scripts/check_product_language.py
-
-  version-contract:
+  guards:
     runs-on: ubuntu-24.04
     steps:
       # Full history: the changelog-debt guard diffs everything since the
-      # commit that introduced the newest versioned CHANGELOG section.
+      # commit that introduced the newest versioned CHANGELOG section, and
+      # the version contract's epoch rule reads FORMAT_VERSION at the
+      # previous release's bump commit.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: enforce version and rotation model
-        run: python3 scripts/check_version_contract.py
-      - name: enforce CLI version surface (every clap root pins VERSION_WITH_TAG)
-        run: python3 scripts/check_version_surface.py
-      - name: enforce changelog accumulation
-        run: python3 scripts/check_changelog_debt.py
-      - name: enforce binary roster single source (release workflow in lockstep)
-        run: python3 scripts/check_binary_roster.py
+      - name: guards (product language, version contract, version surface, binary roster, retired surfaces, stage roster, changelog debt)
+        run: bash scripts/ci_stages.sh guards changelog-debt guard-selftests
 
-  # The production-build discipline (scripts/lib/build_guard.sh):
-  # self-test fixture (tree refusal, escape hatches, suffixing, content
-  # gates, ship, provenance manifest) + a real dirty-tree refusal against
-  # build-linux.sh. The guard runs before any tool check, so the refusal
-  # case costs no compile time; p7zip-full feeds the nsis content-gate
-  # fixtures (the dmg gate is macOS-only and skips itself here).
+  # The production-build discipline (scripts/lib/build_guard.sh): self-test
+  # fixture (tree refusal, escape hatches, suffixing, content gates, ship,
+  # provenance manifest) + a real dirty-tree refusal against build-linux.sh.
+  # p7zip-full feeds the nsis content-gate fixtures (the dmg gate is
+  # macOS-only and skips itself here).
   build-guard:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: guard self-test (tree discipline, content gates, ship, manifest)
+      - name: p7zip (the nsis content-gate fixtures)
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q p7zip-full
-          bash scripts/lib/build_guard.sh --self-test
-      - name: dirty tree refuses production build (fast fail, escape hatch named)
-        run: |
-          echo "scratch" > dirty-probe.txt
-          if bash scripts/build-linux.sh x86_64 > guard-out.log 2>&1; then
-            echo "build-linux.sh succeeded on a dirty tree — the guard did not hold:"
-            cat guard-out.log
-            exit 1
-          fi
-          grep -q -- "--allow-dirty" guard-out.log || {
-            echo "the refusal does not name the escape hatch:"
-            cat guard-out.log
-            exit 1
-          }
-          echo "refused as expected:"
-          cat guard-out.log
+      - name: build guard
+        run: bash scripts/ci_stages.sh build-guard
 
   machete:
     runs-on: ubuntu-24.04
@@ -78,31 +67,41 @@ jobs:
         with:
           tool: cargo-machete
       - name: unused dependencies
-        run: cargo machete
+        run: bash scripts/ci_stages.sh machete
 
   fmt:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rustfmt
       - name: rustfmt check
-        run: cargo fmt --all -- --check
+        run: bash scripts/ci_stages.sh fmt
 
   clippy:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # interflow-gui (Tauri) is excluded here and covered by the `gui` job
       # below: its webkit2gtk/Node toolchain is heavy and failure isolation is
       # clearer as a separate job.
       - name: clippy
-        run: cargo clippy --workspace --exclude interflow-gui --all-targets --all-features
+        run: bash scripts/ci_stages.sh clippy
 
   test:
     runs-on: ubuntu-24.04
@@ -122,35 +121,40 @@ jobs:
       INTERFLOW_PEBBLE: https://127.0.0.1:14000/dir
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # The six test stages (lib / bins / doc / mesh e2e / rest e2e /
-      # ambient-proxy) and the pebble environment contract live in ONE
-      # script — the same one scripts/export_public.sh runs against the
-      # exported tree before committing (public-CI parity), so the workflow
-      # and the export can never drift apart. This job selects its stage
-      # subset by argument; the mesh e2e stage runs in the parallel
-      # test-mesh-e2e job (the timing-sensitive tier, isolated so
-      # starved-runner flakes stop moving wall-clock budgets — 2026-10-11
-      # starvation backlog), and the ambient-proxy stage runs LAST here:
-      # the identity-plane crates re-run under injected unreachable
-      # proxies, so a regression to proxy-honoring dials (no_proxy() /
-      # direct_client dropped) reddens this job on any runner — an
-      # environment-class invariant no functional stage can catch. Stages
-      # tee full output to a log and, on failure, surface ::error::
-      # annotations: anonymous API readers cannot download run logs, but
-      # annotations ARE public — this is the failure-visibility channel for
-      # outside collaborators. Stages 1/2/4/5 run under cargo-nextest
-      # (per-test process isolation + cross-binary parallelism; installed
-      # above), doc tests on libtest. Integration tests run in parallel:
-      # every listener binds `:0` and reads its actual address from
-      # readiness signals (hub/agent handles, EdgeReady); stages split per
-      # crate so a failure names the crate.
-      - name: test stages (lib/bins/doc/rest/ambient-proxy)
-        run: bash scripts/ci_test_stages.sh lib bins doc rest ambient-proxy
+      # The rendered nginx fragments are gated by a real nginx
+      # (crates/cli/tests/nginx_fragments.rs): `nginx -t` over the whole set,
+      # and uploads through it. Those gates skip wherever nginx is absent, so
+      # the binary is installed here by name — a gate that silently skips in
+      # CI is not a gate. Ubuntu 24.04 packages nginx 1.24.0, the line the
+      # front proxy in production reports. libnginx-mod-stream because the
+      # site config carries a `stream {}` block (PROXY-protocol / SNI
+      # dispatch) and Debian/Ubuntu ship that module separately — the first
+      # v0.13.0 staging run died on `unknown directive "stream"`.
+      - name: nginx (the real-binary gates for the rendered fragments, stream module included)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q nginx libnginx-mod-stream
+      # The test stages (lib / bins / doc / rest / ambient-proxy) and the
+      # pebble environment contract live in scripts/ci_test_stages.sh, which
+      # the stage script selects — the same definition the export runs
+      # locally. The mesh e2e tier runs in the parallel test-mesh-e2e job
+      # (timing-sensitive, isolated so starved-runner flakes stop moving
+      # wall-clock budgets); the ambient-proxy stage runs LAST here: the
+      # identity-plane crates re-run under injected unreachable proxies, an
+      # environment-class invariant no functional stage can catch.
+      - name: test stages
+        run: bash scripts/ci_stages.sh test
 
   test-mesh-e2e:
     runs-on: ubuntu-24.04
@@ -168,7 +172,13 @@ jobs:
       INTERFLOW_PEBBLE: https://127.0.0.1:14000/dir
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
@@ -179,15 +189,100 @@ jobs:
       # is not convergence. The stage script caps nextest to --jobs 1 on
       # <= 2-core runners (isolation over wall-clock); see its header.
       - name: test stages (mesh e2e)
-        run: bash scripts/ci_test_stages.sh mesh
+        run: bash scripts/ci_stages.sh test-mesh
+
+  # The uid-forked install face
+  #: `chown_tree`'s path —
+  # the system layout — only runs as root, and an unprivileged runner
+  # cannot represent "writer root ≠ reader service user". The container's
+  # default user IS root, so this job runs the gated system-install test
+  # for real: a `node install` upgrade whose carried `state/` and audit
+  # ledger must land owned by the service user, plus the service user's
+  # own write verdict on the audit sidecar lock. A gate that silently
+  # skips is not a gate — the env var turns the skip into the run.
+  # Platform-only stage (the roster's `platform` coverage): the script's
+  # dev-machine shape cannot be a root container, so the commands stay here.
+  node-install-root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ubuntu:24.04
+    env:
+      IFLOW_SYSTEM_INSTALL_TEST: "1"
+    steps:
+      # ubuntu:24.04 is bare: node for the JS actions below, then the
+      # toolchain's own needs. No systemd in the image — the install path
+      # detects that and skips unit management, which is exactly the
+      # layout under test (files, ownership, unit file on disk).
+      - name: provision (node for actions, build deps, user tools)
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            nodejs ca-certificates curl git build-essential pkg-config \
+            util-linux
+      - uses: actions/checkout@v4
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@v2
+      # The blackbox step runs interflow-mesh as the service user — build
+      # it into the same target dir the CLI test binary resolves from.
+      - name: build the mesh engine binary
+        run: cargo build -p interflow-mesh --bin interflow-mesh
+      - name: system-layout install settles ownership and boots the engines
+        run: cargo test -p interflow-cli --test node_install system_install
+
+  # The production libc. Every shipped Linux binary is x86_64-unknown-linux-musl
+  # (scripts/build-linux.sh, the release workflow's zig cross-link); every
+  # job above tests the glibc build. The 2026-11-30 doctor-journal RSS
+  # backlog theorized about musl's allocator for two rounds while no test
+  # could run on musl outside an ad-hoc docker invocation — this job is the
+  # `target-libc` environment axis made representable: the same cross
+  # toolchain the release artifacts use builds the CLI's test executables,
+  # and the runner executes the static binaries natively (no container, no
+  # emulation). The libtest runner, not nextest: nextest cannot execute
+  # binaries built for a foreign target. The script is also the dev-Mac
+  # loop (it runs the same executables in an amd64 alpine container there).
+  musl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      # zig + cargo-zigbuild: the release workflow's Linux musl cross-link
+      # steps, verbatim (zig is not in Ubuntu's apt repos; the ziglang PyPI
+      # wheel is the cargo-zigbuild-documented CI install).
+      - name: Install zig + cargo-zigbuild (Linux musl cross-link)
+        run: |
+          pip3 install ziglang
+          cargo install --locked cargo-zigbuild
+      - name: test (production libc)
+        run: bash scripts/ci_stages.sh musl
 
   gui:
     name: gui (tauri)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # Tauri 2 system dependencies (linux webview stack)
@@ -211,48 +306,56 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # dist/ must exist before cargo compiles src-tauri: generate_context!
-      # embeds the frontend assets at compile time.
-      - name: Frontend typecheck and build
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
-      - name: clippy (gui)
-        run: cargo clippy -p interflow-gui --all-targets --all-features
-      - name: cargo nextest (gui)
-        run: cargo nextest run -p interflow-gui --all-features
+      # The stage owns the order: typecheck + build (dist/ must exist before
+      # cargo compiles src-tauri — the build script embeds the frontend
+      # assets), the vitest suite, then clippy and nextest for the crate.
+      - name: gui (frontend, clippy, tests)
+        run: bash scripts/ci_stages.sh gui
 
   deny:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          command: check
+          tool: cargo-deny
+      # The same invocation `just ci` runs (cargo deny --all-features check):
+      # the advisory-db snapshot decides red/green, not the tree's cleanliness.
+      - name: cargo deny
+        run: bash scripts/ci_stages.sh deny
 
-  # Windows is a production platform (home-win is a mesh agent node) that
+  # Windows is a production platform (a mesh agent node runs there) that
   # had no automated coverage: every job above runs on ubuntu. This is the
   # platform smoke: the
   # workspace builds and lints clean on the msvc target, and the test set
   # aimed at the Windows risk classes runs — atomic writes on NTFS and the
   # SQLite store (util / identity), config and path handling (core /
-  # buildinfo / contract), pack assembly, and the agent lifecycle an actual
+  # buildinfo / contract), pack assembly, the agent lifecycle an actual
   # Windows node exercises (platform_smoke: register → stream → restart →
-  # stream). The timer-bound mesh e2e tier stays on Linux (real timers,
-  # pebble service container — services are Linux-only, so the stage
-  # script is not reused here); interflow-gui needs the Node/dist toolchain
-  # and is covered by the `gui` job. The same clippy invocation runs
-  # locally through cargo-xwin (`cargo xwin clippy --target
-  # x86_64-pc-windows-msvc …`), which is how the cfg(not(unix)) branches
-  # were brought to zero before this job existed.
+  # stream), and — since 2026-11-14 — the GUI face itself: the
+  # deployment-forget rename race shipped precisely because interflow-gui
+  # had zero Windows coverage (Mac all green, the Windows node red), so the
+  # Node/dist toolchain joined this job and the gui crate's tests (including
+  # the locked-tree forget regression) run here too. The timer-bound mesh
+  # e2e tier stays on Linux (real timers, pebble service container —
+  # services are Linux-only, so the stage script is not reused here). The
+  # same clippy invocation runs locally through cargo-xwin (`cargo xwin
+  # clippy --target x86_64-pc-windows-msvc …`), which is how the
+  # cfg(not(unix)) branches were brought to zero before this job existed.
+  # Platform-only stage (the roster's `platform` coverage): the commands
+  # stay here by design.
   windows-smoke:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # aws-lc-sys assembles with NASM on the msvc target (the release
@@ -265,8 +368,20 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: build (workspace, gui excluded)
-        run: cargo build --locked --workspace --exclude interflow-gui
+      # dist/ must exist before cargo compiles src-tauri: generate_context!
+      # embeds the frontend assets at compile time (the same ordering the
+      # ubuntu `gui` job uses). This is what un-gates interflow-gui on this
+      # platform — see the job comment above.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Frontend build (dist/ for src-tauri)
+        run: |
+          npm ci
+          npm run build
+      - name: build (workspace)
+        run: cargo build --locked --workspace
       # Warnings on this face are invisible to every local gate and to the
       # ubuntu clippy job (platform-conditional code compiles per target), so
       # the step converts each rustc/clippy diagnostic into a public
@@ -277,7 +392,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo clippy --workspace --exclude interflow-gui --all-targets --all-features \
+          cargo clippy --workspace --all-targets --all-features \
             2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tee msvc-clippy.log || {
             awk '/^(warning|error)(\[|:)/ { msg = $0; sub(/^(warning|error)(\[[^]]*\])?: /, "", msg) }
                  /^[[:space:]]*-->/ { loc = $0; sub(/^[[:space:]]*--> /, "", loc); split(loc, a, ":");
@@ -302,3 +417,21 @@ jobs:
           }
       - name: mesh smoke (version face, pack assembly, agent lifecycle)
         run: cargo nextest run -p interflow-mesh --test platform_smoke --test version_face --test pack_quic_assembly
+      # The GUI face on the platform where its risk classes live — the
+      # locked-tree forget regression (share-mode injection → TreeLocked
+      # verdict) is structurally untestable anywhere else. Same annotation
+      # discipline as the unit-test step above, plus --no-fail-fast: the
+      # first run of this suite cancelled nine tests behind its first
+      # failure and hid a second one behind that.
+      - name: gui tests on Windows (forget/rename race face)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo nextest run -p interflow-gui --all-features --no-fail-fast \
+            2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tee win-gui.log || {
+            awk '/^ *FAIL/ { printf "::error::nextest FAIL %s\n", substr($0, 1, 200) }
+                 /panicked at/ && match($0, /at [^ ]+:[0-9]+:[0-9]+/) {
+                   loc = substr($0, RSTART+3, RLENGTH-3); gsub(/\\/, "/", loc); split(loc, a, ":");
+                   if (a[1] != "") printf "::error file=%s,line=%s::%s\n", a[1], a[2], substr($0, 1, 200) }' win-gui.log || true
+            exit 1
+          }

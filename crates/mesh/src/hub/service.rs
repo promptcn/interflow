@@ -127,12 +127,13 @@ pub(crate) fn json_response(status: StatusCode, json: String) -> Response<HubRes
         .expect("json response builder is infallible")
 }
 
-/// Builds a 429 Too Many Requests response with `Retry-After: 60`
-/// (per-minute quota).
-fn too_many_requests() -> Response<HubResponseBody> {
+/// Builds a 429 Too Many Requests response. `retry_after_secs` derives
+/// from the gating limiter's quota (one refill interval) — a made-up 60
+/// told clients to idle 10-30× longer than any token actually needed.
+fn too_many_requests(retry_after_secs: u64) -> Response<HubResponseBody> {
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
-        .header("Retry-After", "60")
+        .header("Retry-After", retry_after_secs.to_string())
         .body(boxed_full("Too Many Requests"))
         .expect("429 builder is infallible")
 }
@@ -151,27 +152,47 @@ impl Service<Request<Incoming>> for HubService {
         Box::pin(async move {
             let path = req.uri().path().to_string();
 
-            // Rate limiting (registration-endpoint churn / DoS suppression;
-            // mTLS has no brute-forceable credential)
-            if let Some(limiter) = &svc.state.rate_limiter
-                && !limiter.check(svc.effective_ip)
-            {
-                metrics::counter!("interflow_hub_auth_failures", "reason" => "rate_limited")
-                    .increment(1);
-                svc.state.audit.record(
-                    AuditKind::AgentRegisterDenied {
-                        reason: "rate_limited".into(),
-                    },
-                    None,
-                    Some(peer_str.clone()),
+            // mTLS identity first: the request-level rate gate keys on it
+            // (past the handshake every caller is an authenticated
+            // principal — the loopback-shared-IP bucket mis-shaped the
+            // edge's own self-dials for five months; 2026-11-29).
+            let identity = svc.identity().await;
+
+            // Request-level rate limiting, identity-keyed. The
+            // connection-level gate (accept path) stays IP-keyed for the
+            // handshake-flood duty.
+            if let Some(limiter) = &svc.state.identity_rate_limiter {
+                let key = identity.as_ref().map_or_else(
+                    || format!("ip:{}", svc.effective_ip),
+                    PeerIdentity::qualified,
                 );
-                return Ok(too_many_requests());
+                if !limiter.check(&key) {
+                    metrics::counter!("interflow_hub_auth_failures", "reason" => "rate_limited")
+                        .increment(1);
+                    // The hub-side visibility the 429 clusters never had:
+                    // WHICH key, WHICH path — the log line that settles
+                    // "which bucket" on the next observation window.
+                    tracing::warn!(
+                        key = %key,
+                        path = %path,
+                        retry_after_secs = limiter.retry_after_secs(),
+                        "control-plane request rate limited (identity-keyed)"
+                    );
+                    svc.state.audit.record(
+                        AuditKind::AgentRegisterDenied {
+                            reason: "rate_limited".into(),
+                        },
+                        None,
+                        Some(peer_str.clone()),
+                    );
+                    return Ok(too_many_requests(limiter.retry_after_secs()));
+                }
             }
 
             // mTLS identity gate: a connection without a derived identity is
             // a fail-closed reject (only reachable if the acceptor was
             // misassembled — the handshake normally requires client certs).
-            if svc.identity().await.is_none() {
+            if identity.is_none() {
                 metrics::counter!("interflow_hub_auth_failures", "reason" => "no_client_cert")
                     .increment(1);
                 svc.state.audit.record(

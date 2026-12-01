@@ -1371,7 +1371,8 @@ impl AgentClient {
                     )
                     .await?;
                 let connector = TlsConnector::from(config);
-                let stream = TcpStream::connect(&addr).await?;
+                let addrs = Self::resolve_hub_addrs(&addr).await?;
+                let stream = TcpStream::connect(&addrs[..]).await?;
 
                 let domain = ServerName::try_from(host)
                     .map_err(|e| {
@@ -1416,12 +1417,36 @@ impl AgentClient {
         })
     }
 
+    /// Resolves a `host:port` hub address explicitly — the hub dialing
+    /// discipline (`hub::policy::control_plane_dial`): hostname strings
+    /// resolve via `lookup_host`, never a direct
+    /// `TcpStream::connect((host, port))`. Semantics are identical (both
+    /// resolve on tokio's blocking pool); the explicit form keeps the
+    /// resolve step visible as one named, `connect_timeout_secs`-bounded
+    /// step instead of hiding it inside the connect.
+    async fn resolve_hub_addrs(addr: &str) -> Result<Vec<std::net::SocketAddr>> {
+        let addrs: Vec<_> = tokio::net::lookup_host(addr)
+            .await
+            .map_err(|e| {
+                InterflowError::connection(format!("hub address {addr:?} resolution failed"))
+                    .with_source(e)
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(InterflowError::connection(format!(
+                "hub address {addr:?} resolved to no addresses"
+            )));
+        }
+        Ok(addrs)
+    }
+
     async fn connect_tcp(
         addr: &str,
         builder: hyper::client::conn::http2::Builder<TokioExecutor>,
         node: String,
     ) -> Result<(SendRequest<H2RequestBody>, tokio::task::JoinHandle<()>)> {
-        let stream = TcpStream::connect(addr).await?;
+        let addrs = Self::resolve_hub_addrs(addr).await?;
+        let stream = TcpStream::connect(&addrs[..]).await?;
         let (send_request, connection) = builder.handshake(TokioIo::new(stream)).await?;
 
         let handle = tokio::spawn(async move {
@@ -1449,7 +1474,8 @@ impl AgentClient {
             .hub_client_config(Some(pin_hex), None, client_cert_path, client_key_path, "h2")
             .await?;
         let connector = TlsConnector::from(config);
-        let stream = TcpStream::connect(addr).await?;
+        let addrs = Self::resolve_hub_addrs(addr).await?;
+        let stream = TcpStream::connect(&addrs[..]).await?;
         let domain = ServerName::try_from(host)
             .map_err(|e| InterflowError::config(format!("invalid domain {host}")).with_source(e))?
             .to_owned();
@@ -1759,6 +1785,8 @@ async fn out_of_tree_liveness_probe(
     let mut tick = tokio::time::interval(params.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_demand_at = tokio::time::Instant::now();
+    // The liveness ping's rate-limit pause (see `agent::backoff`).
+    let mut liveness_retry_paused_until: Option<tokio::time::Instant> = None;
     let mut strikes: u32 = 0;
     loop {
         tick.tick().await;
@@ -1782,6 +1810,14 @@ async fn out_of_tree_liveness_probe(
             continue;
         }
         last_demand_at = now;
+        // A rate-limited ping spaces itself by the hub's Retry-After
+        // instead of the demand cadence — and does NOT burn a strike:
+        // the hub answered (with a limit), the path did not go silent.
+        if let Some(until) = liveness_retry_paused_until
+            && now < until
+        {
+            continue;
+        }
         let started = tokio::time::Instant::now();
         let demand =
             tokio::time::timeout(params.demand_deadline, slot.tunnel().liveness_roundtrip()).await;
@@ -1806,17 +1842,33 @@ async fn out_of_tree_liveness_probe(
             )),
         };
         match unanswered {
-            None => strikes = 0,
+            None => {
+                strikes = 0;
+                liveness_retry_paused_until = None;
+            }
             Some(e) => {
+                if crate::agent::backoff::is_rate_rejection(&e) {
+                    let backoff = crate::agent::backoff::retry_after_from_error(&e, 60);
+                    liveness_retry_paused_until = Some(tokio::time::Instant::now() + backoff);
+                    tracing::warn!(
+                        node = %log_name,
+                        backoff_secs = backoff.as_secs(),
+                        "liveness ping rate limited — spacing by the hub's Retry-After (no strike)"
+                    );
+                    continue;
+                }
                 strikes = strikes.saturating_add(1);
                 // Investigation instrumentation for the 2026-10-09
                 // "unexplained residual": a strike while the receive ledger
                 // still reads fresh is exactly the anomaly's signature —
                 // the ledger claims inbound traffic while no answer ever
-                // arrives. Surfaced at warn level so the next occurrence is
-                // attributable from logs alone (root cause still open; the
-                // demanding tier stays the compensation layer until it is
-                // filed).
+                // arrives. One cause is DOCUMENTED and fixed (the shared
+                // loopback rate bucket 429ing control reports — see
+                // (internal design notes);
+                // those now space themselves and strike nothing); whether
+                // they explain every residual is what the post-fix
+                // observation window answers. Surfaced at warn level so the
+                // next occurrence is attributable from logs alone.
                 let silent_ms = now_unix_ms.saturating_sub(liveness.last_rx_unix_millis);
                 let budget_ms = duration_to_ms(liveness.silence_budget);
                 if silent_ms < budget_ms {
@@ -1827,7 +1879,8 @@ async fn out_of_tree_liveness_probe(
                         budget_ms,
                         error = %interflow_util::format_chain(&e),
                         "demanding liveness unanswered while the receive ledger stays fresh \
-                         — the 2026-10-09 unexplained-residual signature (root cause open)"
+                         — the 2026-10-09 unexplained-residual signature (one cause fixed \
+                         2026-11-29; see (internal design notes))"
                     );
                 } else {
                     debug!(

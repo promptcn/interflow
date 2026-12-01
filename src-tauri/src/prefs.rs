@@ -337,6 +337,10 @@ fn insert_gui(tx: &rusqlite::Transaction<'_>, prefs: &GuiPrefs) -> Result<()> {
     Ok(())
 }
 
+// Off unix the body is a no-op (no mode bits) — the non-const shape is
+// for the unix path (the `atomic_write::apply_mode` precedent). Invisible
+// until 2026-11-14, when interflow-gui joined the msvc clippy face.
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
 fn restrict_to_owner(path: &Path) {
     #[cfg(unix)]
     {
@@ -403,10 +407,15 @@ mod tests {
     fn nodes_round_trip_all_fields() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = db_in(dir.path());
+        // Absolute on every platform: loading anchors a relative pack_dir
+        // to the db's directory, and "/packs/…" is absolute only on Unix —
+        // on Windows the loader read it as relative and rewrote it (the
+        // first Windows gui-test run).
+        let absolute = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
         let nodes = vec![
             NodeEntry {
                 id: "id-a".into(),
-                pack_dir: "/packs/hub-central".into(),
+                pack_dir: absolute("packs/hub-central"),
                 transport: None,
                 hub_quic_addr: None,
                 service_addresses: Vec::new(),
@@ -414,7 +423,7 @@ mod tests {
             },
             NodeEntry {
                 id: "id-b".into(),
-                pack_dir: "/packs/agent-lan-a".into(),
+                pack_dir: absolute("packs/agent-lan-a"),
                 transport: Some(TransportKind::Quic),
                 hub_quic_addr: Some("hub.example.com:16666".into()),
                 service_addresses: vec![ServiceAddressPref {
@@ -477,12 +486,19 @@ mod tests {
     fn saves_replace_and_clear() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = db_in(dir.path());
-        db.save_nodes(&[node("a", "/a", false), node("b", "/b", false)])
+        // Absolute on every platform (see nodes_round_trip_all_fields):
+        // loading anchors a relative pack_dir to the db's directory.
+        let absolute = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
+        db.save_nodes(&[
+            node("a", &absolute("packs/a"), false),
+            node("b", &absolute("packs/b"), false),
+        ])
+        .unwrap();
+        db.save_nodes(&[node("a", &absolute("packs/a"), false)])
             .unwrap();
-        db.save_nodes(&[node("a", "/a", false)]).unwrap();
         assert_eq!(
             db.nodes().unwrap(),
-            vec![node("a", "/a", false)],
+            vec![node("a", &absolute("packs/a"), false)],
             "removed node stays removed"
         );
         db.save_gui(&GuiPrefs {

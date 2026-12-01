@@ -32,12 +32,19 @@
 //!   [`NodeManager::shutdown_all`] takes the engines down without touching
 //!   the intent, so the next launch (post-upgrade reopen, shell:startup
 //!   reboot) brings the desired set straight back
-//! - **renewal** (parity with the CLI/mesh binaries): one
-//!   `renewal_scheduler(pack_dir)` per node. Its `Ok` completion means "new
-//!   credential generation is active — restart onto it" (the in-process
-//!   equivalent of the binaries' exit-for-systemd-restart); its `Err` means
-//!   the credential is unsalvageable (expired / CRL stale beyond bound) —
-//!   the node is stopped and surfaced as `Failed`.
+//! - **renewal** (parity with the CLI/mesh binaries): one lifecycle loop
+//!   per node, fed the pack the engine started on. Its clean completion
+//!   carries a typed [`RestartReason`] (new credentials, or a CRL update) —
+//!   the in-process equivalent of the binaries' exit-for-supervisor-restart;
+//!   its `Err` means the credential is unsalvageable (expired / CRL stale
+//!   beyond bound) or the install on disk is damaged — the node is stopped
+//!   and surfaced as `Failed`.
+//! - **pack watch**: the same loop probes the node's pack directory every
+//!   pass against the pack it started on and publishes the relation
+//!   ([`interflow_renewal::PackWatchFace`]). A pack replaced under a running
+//!   node — `rotate --out` on the live directory, a full-render apply — is
+//!   then a fact on the node, forwarded to the UI like every other plane;
+//!   adopting it is [`NodeManager::reconcile`], never the loop's decision
 //! - **death**: an engine that ends without a user stop enters the bounded
 //!   auto-restart loop (`SupervisorRestartPolicy`, shared with the agent
 //!   engine); exhaustion surfaces as `Failed`.
@@ -46,6 +53,7 @@
 //! engine crates); this manager logs its own transitions with the node's
 //! pack name in the same field so the GUI log view can filter per node.
 
+use interflow_identity::PackStamp;
 use interflow_identity::credentials::ActiveCredentialSet;
 use interflow_identity::manifest::{MeshEgressRule, MeshIngressRule};
 use interflow_identity::pack::{CredentialPack, PackKind};
@@ -54,6 +62,7 @@ use interflow_mesh::agent::{
 };
 use interflow_mesh::config::{AgentConfig, HubConfig, TransportKind};
 use interflow_mesh::hub::{HubHandle, HubLifecycle};
+use interflow_renewal::{PackWatchFace, PackWatchSnapshot, RestartReason};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -147,13 +156,6 @@ pub struct PackInfo {
     /// The identity the pack carries ([`pack_principal`]) — shown in the
     /// add preview and used as the add-time uniqueness key.
     pub principal: String,
-    /// Rotation generation (display cache; the pack is the source).
-    pub generation: u64,
-    /// Content digest of the pack as loaded (`sha256:…` over the digest
-    /// manifest). Two packs with the same generation but different content
-    /// differ here — the "update available" truth that a generation-only
-    /// comparison misses (a re-applied manifest renders generation 1 again).
-    pub digest: String,
     /// Control endpoint (agents dial it; hubs/ingress show their listen).
     pub control_endpoint: String,
     /// Expose services declared in the pack (id + default address).
@@ -195,6 +197,11 @@ pub struct PolicyPlane {
     pub generation: u64,
     /// Which face the live policy came from.
     pub source: PolicySource,
+    /// A bundle sits in `state/policy` but was rejected (older than the
+    /// embedded snapshot, or unverifiable): the embedded snapshot serves.
+    /// A standing condition of the node — shown, and logged once by the
+    /// lifecycle loop on its transition.
+    pub rejected: bool,
     /// The hub's serving generation as of the watcher's last control-plane
     /// poll; `None` = never polled / the hub did not report / node not
     /// running. A value BELOW `generation` is the lineage-deadlock
@@ -218,6 +225,7 @@ impl PolicyPlane {
             } else {
                 PolicySource::Pack
             },
+            rejected: snap.policy_rejected,
             // 0 = the hub did not report one (never polled / no tunnel).
             hub_generation: (snap.hub_generation > 0).then_some(snap.hub_generation),
             // The control-plane pull's own health — the 2026-10-07
@@ -504,8 +512,6 @@ pub fn inspect_pack(pack_dir: &Path) -> Result<PackInfo, String> {
         kind: NodeKind::classify(&pack),
         name: pack.metadata.node.clone(),
         principal: pack_principal(&pack),
-        generation: pack.metadata.generation,
-        digest: pack.pack_digest.clone(),
         control_endpoint: pack.metadata.control_endpoint.clone(),
         services: pack
             .node_config
@@ -542,15 +548,6 @@ pub struct NodeSpec {
     pub transport: Option<TransportKind>,
     /// Agent nodes only: explicit hub QUIC address; `None` derives it.
     pub hub_quic_addr: Option<String>,
-    /// Rotation generation of the pack last seen (display cache for
-    /// "update available" hints; the pack is the source).
-    pub generation: u64,
-    /// Content digest of the pack last installed here (display cache in the
-    /// same spirit as `generation`: re-read from the pack at every restore,
-    /// refreshed by `update_pack`). "Update available" compares BOTH — a
-    /// re-applied manifest re-renders the same generation with different
-    /// content, which only the digest catches.
-    pub pack_digest: String,
     /// Services the pack declares (id + manifest-issued default address).
     /// Display-and-validation cache: `prepare` re-reads the pack for the
     /// dial targets, so a swapped pack cannot lie about defaults for long.
@@ -584,6 +581,30 @@ fn pack_principal(pack: &CredentialPack) -> String {
         pack.metadata.kind.as_str(),
         pack.metadata.node
     )
+}
+
+/// Makes a node's declared shape follow `pack` — kind, name, identity and
+/// the services, mesh rules, listener and dial transport it signs. Called
+/// with the pack the engine just booted on, the pack just installed, and
+/// (at restore) the pack on disk: what a node IS is the pack's to say,
+/// never a cache's.
+fn adopt_pack(spec: &mut NodeSpec, pack: &CredentialPack) {
+    spec.kind = NodeKind::classify(pack);
+    spec.name.clone_from(&pack.metadata.node);
+    spec.principal = Some(pack_principal(pack));
+    spec.pack_services = pack
+        .node_config
+        .services
+        .iter()
+        .map(|s| PackService {
+            id: s.id.clone(),
+            default_address: s.address.clone(),
+        })
+        .collect();
+    spec.pack_mesh = mesh_rules_from_pack(pack);
+    spec.pack_listen.clone_from(&pack.node_config.listen);
+    spec.pack_transport =
+        (!pack.node_config.transport.is_empty()).then(|| pack.node_config.transport.clone());
 }
 
 /// The value engine/manager log lines attribute this node's events to:
@@ -687,13 +708,24 @@ enum Prepared {
 /// binding is re-checked here — a pack whose kind does not match the node's
 /// recorded kind (e.g. the directory was replaced) fails with a pointed
 /// message instead of starting the wrong engine.
-fn prepare(spec: &NodeSpec) -> Result<Prepared, String> {
+fn prepare(spec: &NodeSpec) -> Result<(Prepared, CredentialPack), String> {
     let dir = spec.pack_dir.clone();
-    let pack =
-        CredentialPack::load_runtime(&dir).map_err(|e| format!("Credential Pack rejected: {e}"))?;
-    let active = ActiveCredentialSet::load_or_bootstrap(&pack)
-        .map_err(|e| format!("Credential Pack rejected: {e}"))?;
-    match spec.kind {
+    // The full chain, not the Display headline — the Start-path card must
+    // name the file the loader named (`.DS_Store is absent from
+    // SHA256SUMS`), not stop at "credential pack error".
+    let pack = CredentialPack::load_runtime(&dir).map_err(|e| {
+        format!(
+            "Credential Pack rejected: {}",
+            interflow_util::format_chain(&e)
+        )
+    })?;
+    let active = ActiveCredentialSet::load_or_bootstrap(&pack).map_err(|e| {
+        format!(
+            "Credential Pack rejected: {}",
+            interflow_util::format_chain(&e)
+        )
+    })?;
+    let prepared: Result<Prepared, String> = match spec.kind {
         NodeKind::ExposeAgent => {
             if pack.metadata.kind != PackKind::Agent || pack.node_config.mesh.is_some() {
                 return Err(
@@ -792,7 +824,12 @@ fn prepare(spec: &NodeSpec) -> Result<Prepared, String> {
             config.log_name = Some(log_attribution(spec));
             Ok(Prepared::Ingress(config))
         }
-    }
+    };
+    let prepared = prepared?;
+    // The engine input, and the pack it was built from — one load, so the
+    // caller's record of "what this node booted on" cannot disagree with
+    // what the engine runs.
+    Ok((prepared, pack))
 }
 
 /// `https://host:port` → `host:port` (mesh agents have no expose-style
@@ -931,7 +968,7 @@ impl FutureEngine {
                 }
                 Ok(Err(e)) => {
                     let _ = state_tx.send(NodeState::Failed {
-                        error: e.to_string(),
+                        error: interflow_util::format_chain(e),
                     });
                 }
                 Err(_) => unreachable!("handled above"),
@@ -979,6 +1016,12 @@ struct NodeEntry {
     expected_stop: bool,
     /// Latest observed state (authoritative for queries).
     state: NodeState,
+    /// The pack this node last booted on — what the engine actually runs.
+    /// Kept after a stop: it is the forward-only baseline for the next
+    /// install, and what the pack on disk is compared against. `None` until
+    /// the node has started once in this session (a stopped node's install
+    /// is then read off disk).
+    booted: Option<PackStamp>,
     engine: Option<Engine>,
     renewal: Option<tokio::task::AbortHandle>,
     /// The renewal loop's CRL-poll liveness face while the node runs —
@@ -986,6 +1029,10 @@ struct NodeEntry {
     /// panel (the event forwarder patches the live view; this serves the
     /// list_nodes baseline). Cleared when the engine stops.
     crl_face: Option<std::sync::Arc<interflow_renewal::CrlPollFace>>,
+    /// The lifecycle loop's pack-watch face while the node runs — what the
+    /// directory holds against [`Self::booted`]. Cleared when the engine
+    /// stops.
+    pack_face: Option<std::sync::Arc<PackWatchFace>>,
     restart: SupervisorRestartPolicy,
     /// Bumped on every start and stop; listener/restart tasks carry the
     /// generation they were spawned for and go quiet once it advances.
@@ -1034,6 +1081,11 @@ pub type ListenersSink = Arc<dyn Fn(&str, &[ListenerStatusFace]) + Send + Sync>;
 /// the renewal loop's level moves — the local half of the 2026-10-19
 /// liveness face (fleet rows come from the hub's floor face).
 pub type CrlSink = Arc<dyn Fn(&str, &CrlPollPlane) + Send + Sync>;
+/// Delivers a running node's pack-watch level to the UI (wired to the
+/// frontend `pack-watch` event). Fired by the forwarder task whenever the
+/// loop's relation moves — the local face of "the pack on disk is no longer
+/// the one this node runs".
+pub type PackWatchSink = Arc<dyn Fn(&str, &PackWatchSnapshot) + Send + Sync>;
 /// Delivers a running mesh agent's egress-breaker open set to the UI
 /// (wired to the frontend `mesh-breakers` event). Fired by the forwarder
 /// task on every open-set change — trip, recovery, cap eviction.
@@ -1094,20 +1146,29 @@ enum ManagerEvent {
         id: NodeId,
         rows: Vec<BreakerOpenFace>,
     },
+    /// A running node's pack-watch level moved (lifecycle loop → ticking
+    /// forwarder → [`PackWatchSink`]): the directory against the pack the
+    /// node started on.
+    PackPlane {
+        id: NodeId,
+        plane: PackWatchSnapshot,
+    },
     /// Round-trip marker behind [`NodeManager::settle`].
     Settled {
         ack: tokio::sync::oneshot::Sender<()>,
     },
 }
-/// Renewal future factory — injectable for tests; the default is the real
-/// `renewal_scheduler` bound to the node's pack directory and log
-/// attribution name.
+/// Lifecycle-loop future factory — injectable for tests; the default is
+/// the real `renewal_scheduler` fed the pack the node started on, with its
+/// log attribution name and its two faces (CRL-poll liveness, pack watch).
 pub type RenewalFactory = Arc<
     dyn Fn(
-            PathBuf,
+            Arc<CredentialPack>,
             String,
             std::sync::Arc<interflow_renewal::CrlPollFace>,
-        ) -> Pin<Box<dyn Future<Output = interflow_core::error::Result<()>> + Send>>
+            std::sync::Arc<PackWatchFace>,
+        )
+            -> Pin<Box<dyn Future<Output = interflow_core::error::Result<RestartReason>> + Send>>
         + Send
         + Sync,
 >;
@@ -1215,6 +1276,8 @@ pub struct NodeSnapshot {
     pub spec: NodeSpec,
     pub desired_running: bool,
     pub state: NodeState,
+    /// The pack the node booted on this session (`None` = not started yet).
+    pub booted: Option<PackStamp>,
 }
 
 impl NodeManager {
@@ -1232,6 +1295,7 @@ impl NodeManager {
         on_listeners: impl Fn(&str, &[ListenerStatusFace]) + Send + Sync + 'static,
         on_crl: impl Fn(&str, &CrlPollPlane) + Send + Sync + 'static,
         on_breakers: impl Fn(&str, &[BreakerOpenFace]) + Send + Sync + 'static,
+        on_pack_watch: impl Fn(&str, &PackWatchSnapshot) + Send + Sync + 'static,
     ) -> Self {
         Self::with_renewal(
             rt,
@@ -1243,12 +1307,14 @@ impl NodeManager {
             on_listeners,
             on_crl,
             on_breakers,
-            Arc::new(|pack_dir, log_name, face| {
-                // The future owns the path (it outlives the closure call).
+            on_pack_watch,
+            Arc::new(|boot, log_name, face, pack_face| {
+                // The future owns its values (they outlive the closure call).
                 Box::pin(async move {
                     interflow_renewal::renewal_scheduler_with_log_name(
-                        &pack_dir,
+                        boot,
                         Some(log_name),
+                        pack_face,
                         face,
                     )
                     .await
@@ -1257,7 +1323,7 @@ impl NodeManager {
         )
     }
 
-    /// Test seam: injectable renewal future.
+    /// Test seam: injectable lifecycle-loop future.
     #[allow(clippy::too_many_arguments)] // one sink per engine face, passed explicitly (the family's shape)
     pub fn with_renewal(
         rt: tokio::runtime::Handle,
@@ -1272,6 +1338,7 @@ impl NodeManager {
         on_listeners: impl Fn(&str, &[ListenerStatusFace]) + Send + Sync + 'static,
         on_crl: impl Fn(&str, &CrlPollPlane) + Send + Sync + 'static,
         on_breakers: impl Fn(&str, &[BreakerOpenFace]) + Send + Sync + 'static,
+        on_pack_watch: impl Fn(&str, &PackWatchSnapshot) + Send + Sync + 'static,
         renewal: RenewalFactory,
     ) -> Self {
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1285,6 +1352,7 @@ impl NodeManager {
         let on_listeners: ListenersSink = Arc::new(on_listeners);
         let on_crl: CrlSink = Arc::new(on_crl);
         let on_breakers: BreakersSink = Arc::new(on_breakers);
+        let on_pack_watch: PackWatchSink = Arc::new(on_pack_watch);
         rt.spawn(async move {
             while let Some(event) = rx.recv().await {
                 match event {
@@ -1296,6 +1364,7 @@ impl NodeManager {
                     ManagerEvent::Listeners { id, faces } => on_listeners(&id, &faces),
                     ManagerEvent::CrlPlane { id, plane } => on_crl(&id, &plane),
                     ManagerEvent::BreakersPlane { id, rows } => on_breakers(&id, &rows),
+                    ManagerEvent::PackPlane { id, plane } => on_pack_watch(&id, &plane),
                     ManagerEvent::Settled { ack } => {
                         let _ = ack.send(());
                     }
@@ -1396,9 +1465,11 @@ impl NodeManager {
                     desired_running: spec.desired_running,
                     expected_stop: false,
                     state: NodeState::Stopped,
+                    booted: None,
                     engine: None,
                     renewal: None,
                     crl_face: None,
+                    pack_face: None,
                     restart: SupervisorRestartPolicy::new(),
                     generation: 0,
                     spec: spec.spec,
@@ -1467,9 +1538,11 @@ impl NodeManager {
                 desired_running: false,
                 expected_stop: false,
                 state: NodeState::Stopped,
+                booted: None,
                 engine: None,
                 renewal: None,
                 crl_face: None,
+                pack_face: None,
                 restart: SupervisorRestartPolicy::new(),
                 generation: 0,
                 spec,
@@ -1578,39 +1651,22 @@ impl NodeManager {
         self.record_persist(inner.profile_entries());
         Ok(())
     }
-    /// Updates a node's pack contents in place from `source` — the GUI side
-    /// of `node install` (deploy_apply's "update this local node" action):
-    /// stop → verify the identity matches → swap the pack (node-local
-    /// `state/` carried over; the previous pack kept as
-    /// `<pack_dir>.previous`) → refresh the display caches → restore the
-    /// start intent. The profile entry (node id, preferences) survives:
-    /// same identity, same node. Installing moves FORWARD only: a strict
-    /// generation downgrade is refused up front, before anything is
-    /// touched — the deliberate rollback path is the typed CLI
-    /// (`node install --allow-downgrade`)
-    pub async fn update_pack(&self, id: &str, source: &Path) -> Result<UpdateReport, String> {
-        // Snapshot what we need; nothing holds the lock across an await.
-        let (pack_dir, principal, desired_running, cached_generation) = {
-            let inner = self.lock();
-            let entry = inner
-                .nodes
-                .get(id)
-                .ok_or_else(|| "unknown node".to_string())?;
-            (
-                entry.spec.pack_dir.clone(),
-                entry.spec.principal.clone(),
-                entry.desired_running,
-                entry.spec.generation,
-            )
-        };
-        // Identity must match — an update refreshes a node's pack, never
-        // changes who the node is. Both sides go through the shared
-        // validation funnel before anything on disk is touched.
-        let installed_source = CredentialPack::load_runtime(source)
+    /// Refuses a pack that may not replace this node's install, before
+    /// anything is touched: it must load clean, be this node (an update
+    /// keeps the identity, never changes it), and not move the node
+    /// backwards — the baseline is the newest generation the node has run
+    /// or has installed, so an out-of-band rollback of the directory cannot
+    /// talk a later install into going along with it.
+    fn gate_source(
+        source: &Path,
+        principal: Option<&str>,
+        baseline: Option<&PackStamp>,
+    ) -> Result<CredentialPack, String> {
+        let pack = CredentialPack::load_runtime(source)
             .map_err(|e| format!("source pack rejected: {e}"))?;
-        let source_principal = pack_principal(&installed_source);
+        let source_principal = pack_principal(&pack);
         match principal {
-            Some(ref current) if *current != source_principal => {
+            Some(current) if current != source_principal => {
                 return Err(format!(
                     "identity mismatch: this node is {current} but the source pack is \
                      {source_principal} — an update keeps the identity, never changes it"
@@ -1625,43 +1681,81 @@ impl NodeManager {
             }
             _ => {}
         }
-        // The current pack's generation feeds the report's "from" display
-        // AND the downgrade gate below. An unreadable current pack
-        // (directory moved aside or emptied — e.g. while re-organizing the
-        // dist tree) is exactly what this swap repairs, so fall back to the
-        // cached generation and proceed — Update IS the recovery path
-        let generation_from = CredentialPack::load_runtime(&pack_dir).map_or_else(
-            |e| {
-                tracing::warn!(
-                    "current pack unreadable ({e}); updating anyway from the \
-                         cached generation {cached_generation}"
-                );
-                cached_generation
-            },
-            |pack| pack.metadata.generation,
-        );
-
         // Installing moves forward only. A strict downgrade would put older
         // — possibly revoked — material back on the node, and the policy
         // anti-rollback would only reject it at the NEXT start, after the
-        // swap had already rolled `.previous`. Refuse it here, before the
-        // stop/swap touch anything; the deliberate rollback path is the
-        // typed CLI flag. Reinstalls (same generation) and upgrades pass.
-        if installed_source.metadata.generation < generation_from {
+        // swap had already rolled `.previous`. The deliberate rollback path
+        // is the typed CLI flag.
+        if let Some(baseline) = baseline
+            && pack.metadata.generation < baseline.generation
+        {
             return Err(format!(
-                "downgrade refused: the source pack is generation {} but this node already \
-                 runs generation {}; deliberate rollbacks go through `interflow-cli node \
-                 install --allow-downgrade`",
-                installed_source.metadata.generation, generation_from
+                "downgrade refused: the source pack is generation {} but this node is on \
+                 generation {}; deliberate rollbacks go through `interflow-cli node install \
+                 --allow-downgrade`",
+                pack.metadata.generation, baseline.generation
             ));
         }
+        Ok(pack)
+    }
 
-        // Stop unconditionally: it also aborts the renewal supervisor and
-        // cancels death-restart retries that could race the swap. The
-        // captured intent is restored by `start` below.
-        self.stop(id).await?;
+    /// The forward-only baseline for an install: the newest generation the
+    /// node has run this session or has installed right now, whichever is
+    /// ahead. A node whose directory was rolled back by hand while stopped
+    /// cannot talk a later install into going along.
+    fn baseline_of(entry: &NodeEntry) -> Option<PackStamp> {
+        let on_disk = PackStamp::probe(&entry.spec.pack_dir);
+        match (&entry.booted, on_disk) {
+            (Some(a), Some(b)) => Some(if b.generation > a.generation {
+                b
+            } else {
+                a.clone()
+            }),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
 
-        let installed = interflow_cli::node_install::swap_pack_into(source, &pack_dir, None, true)
+    /// Puts `source`'s content at the node's pack directory through the
+    /// publish primitive: validated before anything is touched, the
+    /// node-local lineage carried, the previous install kept as
+    /// `<pack_dir>.previous`. Idempotent — when the directory already holds
+    /// exactly this content (a full render re-rendered this very directory,
+    /// a rotate landed here first), nothing is swapped.
+    ///
+    /// The node must be stopped: the swap replaces a running engine's
+    /// inputs. [`Self::update_pack`] is the composite that stops it first
+    /// and restores the intent; [`Self::reconcile`] is the one for content
+    /// that is already in place under a running engine.
+    pub fn install(&self, id: &str, source: &Path) -> Result<PackStamp, String> {
+        let (pack_dir, principal, baseline) = {
+            let inner = self.lock();
+            let entry = inner
+                .nodes
+                .get(id)
+                .ok_or_else(|| "unknown node".to_string())?;
+            if entry.engine.as_ref().is_some_and(Engine::is_alive) {
+                return Err("stop the node before replacing its pack".into());
+            }
+            (
+                entry.spec.pack_dir.clone(),
+                entry.spec.principal.clone(),
+                Self::baseline_of(entry),
+            )
+        };
+        let source_pack = Self::gate_source(source, principal.as_deref(), baseline.as_ref())?;
+        if PackStamp::probe(&pack_dir) == Some(source_pack.stamp()) {
+            // Already in place: only the declared shape follows.
+            let mut inner = self.lock();
+            let entry = inner
+                .nodes
+                .get_mut(id)
+                .ok_or_else(|| "unknown node".to_string())?;
+            adopt_pack(&mut entry.spec, &source_pack);
+            return Ok(source_pack.stamp());
+        }
+        let installed = interflow_cli::node_install::swap_pack_into(source, &pack_dir, None)
             .map_err(|e| format!("pack swap failed: {e}"))?;
         let generation_to = installed.metadata.generation;
 
@@ -1690,36 +1784,134 @@ impl NodeManager {
             );
         }
 
-        // Refresh the display caches from the new content: kind, name, and
+        // The declared shape follows the installed pack: kind, name, and
         // the declared service set may legitimately change across
         // generations; the node id and every preference survive.
+        let stamp = installed.stamp();
+        let mut inner = self.lock();
+        let entry = inner
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| "unknown node".to_string())?;
+        adopt_pack(&mut entry.spec, &installed);
+        Ok(stamp)
+    }
+
+    /// Makes the node run the pack at its directory right now — the action
+    /// behind the pack-watch hint ("the pack on disk moved on; restart to
+    /// adopt it"). Idempotent: an engine already running the directory's
+    /// content is left alone.
+    ///
+    /// The directory is validated first, through the funnel every start
+    /// goes through, and must still be this node; a running node is never
+    /// moved onto an older generation (rollbacks are typed, in the CLI).
+    /// Nothing is touched until all of that holds.
+    pub async fn reconcile(&self, id: &str) -> Result<UpdateReport, String> {
+        let (pack_dir, principal, booted, running, desired_running) = {
+            let inner = self.lock();
+            let entry = inner
+                .nodes
+                .get(id)
+                .ok_or_else(|| "unknown node".to_string())?;
+            (
+                entry.spec.pack_dir.clone(),
+                entry.spec.principal.clone(),
+                entry.booted.clone(),
+                entry.engine.as_ref().is_some_and(Engine::is_alive),
+                entry.desired_running,
+            )
+        };
+        let on_disk = CredentialPack::load_runtime(&pack_dir).map_err(|e| {
+            format!(
+                "the pack at {} does not load — nothing was restarted: {e}",
+                pack_dir.display()
+            )
+        })?;
+        let on_disk_principal = pack_principal(&on_disk);
+        if principal
+            .as_deref()
+            .is_some_and(|current| current != on_disk_principal)
+        {
+            return Err(format!(
+                "identity mismatch: this node is {} but the pack on disk is {on_disk_principal} — \
+                 a restart keeps the identity, never changes it",
+                principal.as_deref().unwrap_or("?")
+            ));
+        }
+        let mut report = UpdateReport {
+            generation_from: booted.as_ref().map_or(0, |s| s.generation),
+            generation_to: on_disk.metadata.generation,
+            restarted: false,
+        };
+        if let Some(booted) = &booted {
+            if on_disk.metadata.generation < booted.generation {
+                return Err(format!(
+                    "downgrade refused: the pack on disk is generation {} but this node runs \
+                     generation {}; deliberate rollbacks go through `interflow-cli node install \
+                     --allow-downgrade`",
+                    on_disk.metadata.generation, booted.generation
+                ));
+            }
+            if running && on_disk.stamp() == *booted {
+                return Ok(report); // already what the engine runs
+            }
+        }
+        if running {
+            self.stop(id).await?;
+        }
+        // The declared shape follows the pack about to run — also while the
+        // node stays stopped: its next start runs this content.
         {
             let mut inner = self.lock();
             let entry = inner
                 .nodes
                 .get_mut(id)
                 .ok_or_else(|| "unknown node".to_string())?;
-            entry.spec.kind = NodeKind::classify(&installed);
-            let pack_mesh = mesh_rules_from_pack(&installed);
-            entry.spec.name = installed.metadata.node;
-            entry.spec.principal = Some(source_principal);
-            entry.spec.generation = generation_to;
-            entry.spec.pack_digest = installed.pack_digest.clone();
-            entry.spec.pack_services = installed
-                .node_config
-                .services
-                .iter()
-                .map(|s| PackService {
-                    id: s.id.clone(),
-                    default_address: s.address.clone(),
-                })
-                .collect();
-            entry.spec.pack_mesh = pack_mesh;
-            entry
-                .spec
-                .pack_listen
-                .clone_from(&installed.node_config.listen);
+            adopt_pack(&mut entry.spec, &on_disk);
         }
+        if running || desired_running {
+            self.start(id)?;
+            report.restarted = true;
+        }
+        self.refresh_credential_health();
+        Ok(report)
+    }
+
+    /// Updates a node's pack contents in place from `source` — the GUI side
+    /// of `node install` (the Packs view's "update this local node", and the
+    /// publish path's convergence): gate → stop → [`Self::install`] → start
+    /// per the captured intent. The profile entry (node id, preferences)
+    /// survives: same identity, same node. Installing moves FORWARD only: a
+    /// strict generation downgrade is refused up front, before anything is
+    /// touched — the deliberate rollback path is the typed CLI
+    /// (`node install --allow-downgrade`)
+    pub async fn update_pack(&self, id: &str, source: &Path) -> Result<UpdateReport, String> {
+        // Snapshot what we need; nothing holds the lock across an await.
+        let (principal, baseline, desired_running) = {
+            let inner = self.lock();
+            let entry = inner
+                .nodes
+                .get(id)
+                .ok_or_else(|| "unknown node".to_string())?;
+            (
+                entry.spec.principal.clone(),
+                Self::baseline_of(entry),
+                entry.desired_running,
+            )
+        };
+        // The gates run before anything is touched (see [`Self::gate_source`]).
+        let source_pack = Self::gate_source(source, principal.as_deref(), baseline.as_ref())?;
+        let generation_from = baseline.map_or(0, |s| s.generation);
+
+        // Stop unconditionally: it also aborts the renewal supervisor and
+        // cancels death-restart retries that could race the swap. The
+        // captured intent is restored by `start` below.
+        self.stop(id).await?;
+
+        // The swap — or nothing at all, when the source IS the node's own
+        // directory (a full render re-rendered it in place): then only the
+        // start below adopts it.
+        self.install(id, source)?;
 
         if desired_running {
             self.start(id)?;
@@ -1729,9 +1921,77 @@ impl NodeManager {
         self.refresh_credential_health();
         Ok(UpdateReport {
             generation_from,
-            generation_to,
+            generation_to: source_pack.metadata.generation,
             restarted: desired_running,
         })
+    }
+
+    /// The pack this node is ON: the one its engine booted on while that is
+    /// what runs, otherwise whatever is installed at its directory right
+    /// now. The one answer behind every "update available" hint, convergence
+    /// check and forward-only gate — there is no cached copy to go stale
+    /// (two small reads; the manager lock is not held over them).
+    pub fn installed_stamp(&self, id: &str) -> Option<PackStamp> {
+        let (booted, pack_dir) = {
+            let inner = self.lock();
+            let entry = inner.nodes.get(id)?;
+            let running = entry.engine.as_ref().is_some_and(Engine::is_alive);
+            (
+                running.then(|| entry.booted.clone()).flatten(),
+                entry.spec.pack_dir.clone(),
+            )
+        };
+        booted.or_else(|| PackStamp::probe(&pack_dir))
+    }
+
+    /// [`Self::installed_stamp`] for every node that carries a principal,
+    /// as `(principal, id, name, stamp)` — the local side of the Packs
+    /// view's "update available" join, read in one pass.
+    pub fn local_stamps(&self) -> Vec<(String, NodeId, String, Option<PackStamp>)> {
+        let nodes: Vec<(String, NodeId, String, bool, Option<PackStamp>, PathBuf)> = {
+            let inner = self.lock();
+            inner
+                .nodes
+                .values()
+                .filter_map(|entry| {
+                    let principal = entry.spec.principal.clone()?;
+                    let running = entry.engine.as_ref().is_some_and(Engine::is_alive);
+                    Some((
+                        principal,
+                        entry.spec.id.clone(),
+                        entry.spec.name.clone(),
+                        running,
+                        entry.booted.clone(),
+                        entry.spec.pack_dir.clone(),
+                    ))
+                })
+                .collect()
+        };
+        nodes
+            .into_iter()
+            .map(|(principal, id, name, running, booted, pack_dir)| {
+                let stamp = if running { booted } else { None };
+                let stamp = stamp.or_else(|| PackStamp::probe(&pack_dir));
+                (principal, id, name, stamp)
+            })
+            .collect()
+    }
+
+    /// The node's pack-watch plane (running) — the query-side baseline for
+    /// `list_nodes`; the forwarder patches the live view. `None` for
+    /// stopped nodes: a node that is not running cannot be behind its disk.
+    pub fn pack_plane(&self, id: &str) -> Option<PackWatchSnapshot> {
+        let inner = self.lock();
+        let entry = inner.nodes.get(id)?;
+        // Aliveness, not the presence of a face: a node whose engine died
+        // keeps its face until the next stop, and is no more behind its
+        // disk than a stopped one.
+        entry
+            .engine
+            .as_ref()
+            .is_some_and(Engine::is_alive)
+            .then(|| entry.pack_face.as_ref().map(|face| face.snapshot()))
+            .flatten()
     }
 
     /// Current list snapshot (profile order is maintained by insertion;
@@ -1745,6 +2005,7 @@ impl NodeManager {
                 spec: e.spec.clone(),
                 desired_running: e.desired_running,
                 state: e.state.clone(),
+                booted: e.booted.clone(),
             })
             .collect();
         nodes.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
@@ -1807,11 +2068,15 @@ impl NodeManager {
         let pack = CredentialPack::load_runtime(&pack_dir).ok()?;
         Some(PolicyPlane {
             generation: pack.policy.generation,
-            source: if pack.policy_from_state_channel {
+            source: if pack.policy_origin.from_state_channel() {
                 PolicySource::StatePolicy
             } else {
                 PolicySource::Pack
             },
+            rejected: matches!(
+                pack.policy_origin,
+                interflow_identity::PolicyOrigin::Rejected { .. }
+            ),
             hub_generation: None,
             pull: None,
         })
@@ -1951,7 +2216,7 @@ impl NodeManager {
                 .map(|e| e.spec.clone())
                 .ok_or_else(|| "unknown node".to_string())?
         };
-        let prepared = prepare(&spec)?;
+        let (prepared, booted) = prepare(&spec)?;
         let mut inner = self.lock();
         let entry = inner
             .nodes
@@ -1988,7 +2253,7 @@ impl NodeManager {
                 format!(": services {services}")
             }
         );
-        self.start_locked(id, entry, prepared)?;
+        self.start_locked(id, entry, prepared, &booted)?;
         self.record_persist(inner.profile_entries());
         Ok(())
     }
@@ -2008,14 +2273,23 @@ impl NodeManager {
         id: &str,
         entry: &mut NodeEntry,
         prepared: Prepared,
+        booted: &CredentialPack,
     ) -> Result<(), String> {
         let _rt = self.rt.enter();
         let generation = entry.generation;
+        // The engine now runs this pack. Its stamp is the fact every "what
+        // is this node on" question answers from, and the declared shape
+        // follows the pack that is actually running.
+        entry.booted = Some(booted.stamp());
+        adopt_pack(&mut entry.spec, booted);
         // The renewal face: one `Arc` shared by the engine's liveness
         // reporter (agent kinds, when the node actually polls), the
         // renewal future below, and the local plane forwarder — one truth
-        // per node, the same shape every binary assembly uses.
+        // per node, the same shape every binary assembly uses. The
+        // pack-watch face beside it: the lifecycle loop publishes the
+        // directory against the booted pack, the forwarder ships it.
         let renewal_face = std::sync::Arc::new(interflow_renewal::CrlPollFace::new());
+        let pack_face = std::sync::Arc::new(PackWatchFace::new(booted.metadata.generation));
         match prepared {
             Prepared::Expose(mut args) => {
                 if !args.identity_offline {
@@ -2101,16 +2375,21 @@ impl NodeManager {
         entry.renewal = Some(self.spawn_renewal(
             id,
             generation,
-            entry.spec.pack_dir.clone(),
+            std::sync::Arc::new(booted.clone()),
             log_attribution(&entry.spec),
             std::sync::Arc::clone(&renewal_face),
+            std::sync::Arc::clone(&pack_face),
         ));
         entry.crl_face = Some(std::sync::Arc::clone(&renewal_face));
+        entry.pack_face = Some(std::sync::Arc::clone(&pack_face));
         // The local liveness plane (node detail's "CRL polling" panel):
         // ticks the face's atomics — the level moves once per poll cycle,
-        // so the change-guarded sends stay quiet in steady state.
+        // so the change-guarded sends stay quiet in steady state. The
+        // pack-watch plane rides the same shape.
         self.clone()
             .spawn_crl_face_forwarder(id, generation, renewal_face);
+        self.clone()
+            .spawn_pack_face_forwarder(id, generation, pack_face);
         self.record_state(id, &entry.state);
         Ok(())
     }
@@ -2152,6 +2431,7 @@ impl NodeManager {
             let engine = entry.engine.take();
             entry.service_table = None;
             entry.crl_face = None;
+            entry.pack_face = None;
             let name = engine.as_ref().map(|_| log_attribution(&entry.spec));
             entry.generation += 1;
             self.record_persist(inner.profile_entries());
@@ -2417,6 +2697,43 @@ impl NodeManager {
 
     /// The node's current generation, `None` when the node is gone — the
     /// tick-based forwarders' ride-down guard.
+    /// Any running node: forwards the lifecycle loop's pack-watch level
+    /// into the event queue (→ [`PackWatchSink`] → the node card's
+    /// "pack changed on disk" face). Same shape as the CRL forwarder: the
+    /// face is plain atomics, so this TICKS instead of subscribing, and
+    /// change-guarded sends keep it quiet in the steady state — the level
+    /// moves when the directory does, which is rare.
+    fn spawn_pack_face_forwarder(
+        self,
+        id: &str,
+        generation: u64,
+        face: std::sync::Arc<PackWatchFace>,
+    ) {
+        let rt = self.rt.clone();
+        let manager = self;
+        let id = id.to_string();
+        rt.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // the interval's immediate first tick
+            let mut last_sent: Option<PackWatchSnapshot> = None;
+            loop {
+                ticker.tick().await;
+                if manager.generation_of(&id) != Some(generation) {
+                    return; // the node moved on (stop or restart bumped it)
+                }
+                let plane = face.snapshot();
+                if last_sent != Some(plane) {
+                    last_sent = Some(plane);
+                    let _ = manager.events.send(ManagerEvent::PackPlane {
+                        id: id.clone(),
+                        plane,
+                    });
+                }
+            }
+        });
+    }
+
     fn generation_of(&self, id: &str) -> Option<u64> {
         let inner = self.lock();
         inner.nodes.get(id).map(|entry| entry.generation)
@@ -2713,8 +3030,8 @@ impl NodeManager {
                                 _ => return,
                             }
                         };
-                        let prepared = match prepare(&spec) {
-                            Ok(p) => p,
+                        let (prepared, booted) = match prepare(&spec) {
+                            Ok(ready) => ready,
                             // Config/pack gone: burn an attempt and retry.
                             Err(e) => {
                                 tracing::warn!(node = %log_attribution(&spec), "restart prepare failed: {e}");
@@ -2730,7 +3047,7 @@ impl NodeManager {
                         }
                         entry.engine = None; // clear the dead engine
                         tracing::info!(node = %log_attribution(&entry.spec), "restarting after unexpected exit");
-                        if self.start_locked(&id, entry, prepared).is_ok() {
+                        if self.start_locked(&id, entry, prepared, &booted).is_ok() {
                             return; // fresh listener + renewal own it now
                         }
                         // Build itself failed: loop for the next budgeted
@@ -2749,27 +3066,30 @@ impl NodeManager {
         &self,
         id: &str,
         generation: u64,
-        pack_dir: PathBuf,
+        boot: Arc<CredentialPack>,
         log_name: String,
         face: std::sync::Arc<interflow_renewal::CrlPollFace>,
+        pack_face: std::sync::Arc<PackWatchFace>,
     ) -> tokio::task::AbortHandle {
         let renewal = self.renewal.clone();
         let manager = self.clone();
         let id = id.to_string();
         self.rt
             .spawn(async move {
-                match (renewal)(pack_dir, log_name, face).await {
-                    Ok(()) => manager.renewal_completed(&id, generation).await,
-                    Err(e) => manager.renewal_failed(&id, generation, e),
+                match (renewal)(boot, log_name, face, pack_face).await {
+                    Ok(reason) => manager.renewal_completed(&id, generation, reason).await,
+                    Err(e) => manager.renewal_failed(&id, generation, &e),
                 }
             })
             .abort_handle()
     }
 
-    /// Rotation completed: gracefully stop, rebuild from the pack (the
-    /// freshly written credential generation), start again. The in-process
-    /// equivalent of the binaries' "return Ok so systemd restarts us".
-    async fn renewal_completed(&self, id: &str, generation: u64) {
+    /// The lifecycle loop asked for a restart (new credentials, or a CRL
+    /// update): gracefully stop, rebuild from the pack, start again. The
+    /// in-process equivalent of the binaries' "return Ok so the supervisor
+    /// restarts us". The typed reason is what the log and the UI say — a
+    /// CRL-only restart used to be reported as a renewal.
+    async fn renewal_completed(&self, id: &str, generation: u64, reason: RestartReason) {
         let name = {
             let mut inner = self.lock();
             let Some(entry) = inner.nodes.get_mut(id) else {
@@ -2782,12 +3102,22 @@ impl NodeManager {
             entry.expected_stop = true; // silence the dying engine's listeners
             log_attribution(&entry.spec)
         };
-        tracing::info!(node = %name, "credentials renewed — restarting onto the new generation");
+        let (line, state_reason) = match reason {
+            RestartReason::CredentialsRenewed => (
+                "credentials renewed — restarting onto the new generation",
+                "credentials renewed — restarting",
+            ),
+            RestartReason::CrlUpdated => (
+                "CRL updated — restarting the credential verification plane",
+                "CRL updated — restarting",
+            ),
+        };
+        tracing::info!(node = %name, "{line}");
         self.observe(
             id,
             generation,
             NodeState::Reconnecting {
-                reason: "credentials renewed — restarting".into(),
+                reason: state_reason.into(),
                 backoff_secs: 0,
             },
         );
@@ -2808,8 +3138,8 @@ impl NodeManager {
                 _ => return,
             }
         };
-        let prepared = match prepare(&spec) {
-            Ok(p) => p,
+        let (prepared, booted) = match prepare(&spec) {
+            Ok(ready) => ready,
             Err(e) => {
                 tracing::error!(node = %name, "rebuild after renewal failed: {e}");
                 let mut inner = self.lock();
@@ -2835,7 +3165,7 @@ impl NodeManager {
         entry.restart = SupervisorRestartPolicy::new();
         entry.generation += 1;
         entry.engine = None;
-        if let Err(e) = self.start_locked(id, entry, prepared) {
+        if let Err(e) = self.start_locked(id, entry, prepared, &booted) {
             entry.state = NodeState::Failed { error: e };
             let state = entry.state.clone();
             self.record_state(id, &state);
@@ -2843,13 +3173,19 @@ impl NodeManager {
     }
 
     /// Renewal failed (credential expired / CRL stale beyond the bound):
-    /// the engine cannot stay up — stop it and surface the reason.
+    /// the engine cannot stay up — stop it and surface the reason. The
+    /// verdict is the full source chain, not the Display headline: a card
+    /// that stops at "configuration error: credential pack error" sends
+    /// the operator log-diving for the one line that names the file (the
+    /// 2026-11-29 `.DS_Store` case — the CLI's Debug print named it, the
+    /// GUI did not).
     fn renewal_failed(
         &self,
         id: &str,
         generation: u64,
-        error: interflow_core::error::InterflowError,
+        error: &interflow_core::error::InterflowError,
     ) {
+        let chain = interflow_util::format_chain(&error);
         let (engine, name) = {
             let mut inner = self.lock();
             let Some(entry) = inner.nodes.get_mut(id) else {
@@ -2861,13 +3197,13 @@ impl NodeManager {
             entry.renewal = None;
             entry.expected_stop = true;
             entry.state = NodeState::Failed {
-                error: error.to_string(),
+                error: chain.clone(),
             };
             let state = entry.state.clone();
             self.record_state(id, &state);
             (entry.engine.take(), log_attribution(&entry.spec))
         };
-        tracing::error!(node = %name, "credential renewal failed: {error}");
+        tracing::error!(node = %name, "credential renewal failed: {chain}");
         let manager = self.clone();
         let id = id.to_string();
         self.rt.spawn(async move {
@@ -2876,13 +3212,7 @@ impl NodeManager {
             }
             // Confirm the terminal state after the shutdown settles (the
             // dying engine's listeners are silenced by expected_stop).
-            manager.observe(
-                &id,
-                generation,
-                NodeState::Failed {
-                    error: error.to_string(),
-                },
-            );
+            manager.observe(&id, generation, NodeState::Failed { error: chain });
         });
     }
 }
@@ -2896,84 +3226,37 @@ struct SpecWithIntent {
 
 fn spec_from_profile(persisted: crate::profile::NodeEntry) -> SpecWithIntent {
     let pack_dir = PathBuf::from(&persisted.pack_dir);
-    let (
-        kind,
-        name,
-        principal,
-        pack_services,
-        pack_mesh,
-        pack_listen,
-        pack_transport,
-        generation,
-        pack_digest,
-    ) = match CredentialPack::load_runtime(&pack_dir) {
-        Ok(pack) => {
-            let principal = Some(pack_principal(&pack));
-            let services = pack
-                .node_config
-                .services
-                .iter()
-                .map(|s| PackService {
-                    id: s.id.clone(),
-                    default_address: s.address.clone(),
-                })
-                .collect();
-            let mesh = mesh_rules_from_pack(&pack);
-            let listen = pack.node_config.listen.clone();
-            let transport = (!pack.node_config.transport.is_empty())
-                .then(|| pack.node_config.transport.clone());
-            (
-                NodeKind::classify(&pack),
-                pack.metadata.node,
-                principal,
-                services,
-                mesh,
-                listen,
-                transport,
-                pack.metadata.generation,
-                pack.pack_digest,
-            )
-        }
-        Err(_) => (
-            // Placeholder for display only: `prepare` re-validates and
-            // fails with the pack's real error at start. No principal —
-            // add-time identity dedup skips unreadable placeholders.
-            NodeKind::ExposeAgent,
-            pack_dir.file_name().map_or_else(
-                || persisted.pack_dir.clone(),
-                |n| n.to_string_lossy().into_owned(),
-            ),
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            0,
-            String::new(),
+    // Placeholder for display only: `prepare` re-validates and fails with
+    // the pack's real error at start. No principal — add-time identity
+    // dedup skips unreadable placeholders.
+    let mut spec = NodeSpec {
+        id: persisted.id,
+        kind: NodeKind::ExposeAgent,
+        name: pack_dir.file_name().map_or_else(
+            || persisted.pack_dir.clone(),
+            |n| n.to_string_lossy().into_owned(),
         ),
+        principal: None,
+        pack_dir: pack_dir.clone(),
+        transport: persisted.transport,
+        hub_quic_addr: persisted.hub_quic_addr,
+        pack_services: Vec::new(),
+        pack_mesh: None,
+        pack_listen: None,
+        pack_transport: None,
+        service_addresses: persisted
+            .service_addresses
+            .into_iter()
+            .map(|p| (p.id, p.address))
+            .collect(),
     };
-    let service_addresses = persisted
-        .service_addresses
-        .into_iter()
-        .map(|p| (p.id, p.address))
-        .collect();
+    // The pack is the single source of truth for kind, display name,
+    // identity and the declared shape.
+    if let Ok(pack) = CredentialPack::load_runtime(&pack_dir) {
+        adopt_pack(&mut spec, &pack);
+    }
     SpecWithIntent {
-        spec: NodeSpec {
-            id: persisted.id,
-            kind,
-            name,
-            principal,
-            pack_dir,
-            transport: persisted.transport,
-            hub_quic_addr: persisted.hub_quic_addr,
-            generation,
-            pack_digest,
-            pack_services,
-            pack_mesh,
-            pack_listen,
-            pack_transport,
-            service_addresses,
-        },
+        spec,
         desired_running: persisted.desired_running,
     }
 }
@@ -3108,8 +3391,10 @@ target_addr = "127.0.0.1:1"
     /// Never-completes renewal (the scheduler's steady state between 50%-TTL
     /// rotations).
     fn pending_renewal() -> RenewalFactory {
-        Arc::new(|_pack_dir, _log_name, _face| {
-            Box::pin(std::future::pending::<interflow_core::error::Result<()>>())
+        Arc::new(|_boot, _log_name, _face, _pack_face| {
+            Box::pin(std::future::pending::<
+                interflow_core::error::Result<RestartReason>,
+            >())
         })
     }
 
@@ -3260,6 +3545,7 @@ target_addr = "127.0.0.1:{echo_port}"
             |_, _| {}, // no listeners assertion in this stack
             |_, _| {}, // no crl-plane assertion in this stack
             |_, _| {}, // no breakers assertion in this stack
+            |_, _| {}, // the pack-watch face is asserted directly off the manager
             renewal,
         );
         *manager_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(manager.clone());
@@ -3268,8 +3554,6 @@ target_addr = "127.0.0.1:{echo_port}"
             let info = inspect_pack(&dir).expect("pack inspects clean");
             manager
                 .add(NodeSpec {
-                    generation: info.generation,
-                    pack_digest: info.digest.clone(),
                     id: String::new(),
                     kind: info.kind,
                     name: info.name,
@@ -4417,6 +4701,7 @@ target_addr = "127.0.0.1:{dead_port}"
             |_, _| {},
             |_, _| {},
             |_, _| {},
+            |_, _| {},
             pending_renewal(),
         );
 
@@ -4424,8 +4709,6 @@ target_addr = "127.0.0.1:{dead_port}"
             let info = inspect_pack(&dir).expect("pack inspects clean");
             manager
                 .add(NodeSpec {
-                    generation: info.generation,
-                    pack_digest: info.digest.clone(),
                     id: String::new(),
                     kind: info.kind,
                     name: info.name,
@@ -4741,8 +5024,6 @@ target_addr = "127.0.0.1:{echo_port}"
         let err = stack
             .manager
             .add(NodeSpec {
-                generation: info.generation,
-                pack_digest: info.digest.clone(),
                 id: String::new(),
                 kind: info.kind,
                 name: info.name.clone(),
@@ -4781,8 +5062,6 @@ target_addr = "127.0.0.1:{echo_port}"
         let err = stack
             .manager
             .add(NodeSpec {
-                generation: info.generation,
-                pack_digest: info.digest.clone(),
                 id: String::new(),
                 kind: info.kind,
                 name: info.name.clone(),
@@ -4806,8 +5085,6 @@ target_addr = "127.0.0.1:{echo_port}"
         let other = stack
             .manager
             .add(NodeSpec {
-                generation: info.generation,
-                pack_digest: info.digest.clone(),
                 id: String::new(),
                 kind: info.kind,
                 name: info.name.clone(),
@@ -4837,13 +5114,13 @@ target_addr = "127.0.0.1:{echo_port}"
         let (fire_tx, fire_rx) = tokio::sync::oneshot::channel::<()>();
         *gate.lock().unwrap() = Some(fire_rx);
         let gate_for_factory = gate.clone();
-        let renewal: RenewalFactory = Arc::new(move |_dir, _log_name, _face| {
+        let renewal: RenewalFactory = Arc::new(move |_boot, _log_name, _face, _pack_face| {
             let rx = gate_for_factory.lock().unwrap().take();
             Box::pin(async move {
                 match rx {
                     Some(rx) => {
                         let _ = rx.await;
-                        Ok(())
+                        Ok(RestartReason::CredentialsRenewed)
                     }
                     None => std::future::pending().await,
                 }
@@ -4924,6 +5201,9 @@ target_addr = "127.0.0.1:{echo_port}"
         /// The stack's issuer store (survives the forgotten tempdir) —
         /// hot-channel tests sign generation N+1 policies with it.
         issuer_dir: PathBuf,
+        /// The manifest the packs were rendered from — the pack-watch
+        /// cases re-render the agent's directory from it.
+        manifest: Manifest,
         persisted: Arc<StdMutex<Vec<crate::profile::NodeEntry>>>,
     }
 
@@ -4932,6 +5212,15 @@ target_addr = "127.0.0.1:{echo_port}"
     /// port on purpose: only a preference (or a changed default) can make
     /// traffic land.
     fn stack_with_expose_site() -> ExposeStack {
+        stack_with_expose_site_with(pending_renewal(), |_, _| {})
+    }
+
+    /// [`stack_with_expose_site`] with the lifecycle-loop factory and the
+    /// pack-watch sink injected.
+    fn stack_with_expose_site_with(
+        renewal: RenewalFactory,
+        on_pack_watch: impl Fn(&str, &PackWatchSnapshot) + Send + Sync + 'static,
+    ) -> ExposeStack {
         let control_port = crate::test_util::free_port();
         let edge_port = crate::test_util::free_port();
         let dead_port = crate::test_util::free_port(); // nothing listens here
@@ -4999,7 +5288,8 @@ service = "default/desktop/web"
             |_, _| {}, // ...nor the listeners face
             |_, _| {}, // ...nor the CRL-poll face
             |_, _| {}, // ...nor the breakers face
-            pending_renewal(),
+            on_pack_watch,
+            renewal,
         );
 
         let add = |manager: &NodeManager, dir: PathBuf| {
@@ -5013,8 +5303,6 @@ service = "default/desktop/web"
                     pack_dir: dir,
                     transport: None,
                     hub_quic_addr: None,
-                    generation: info.generation,
-                    pack_digest: info.digest.clone(),
                     pack_services: info.services,
                     pack_mesh: info.mesh,
                     pack_listen: info.listen,
@@ -5032,8 +5320,46 @@ service = "default/desktop/web"
             agent_id,
             edge_port,
             issuer_dir,
+            manifest,
             persisted,
         }
+    }
+
+    /// The agent's pack directory of an expose stack.
+    fn agent_dir_of(manager: &NodeManager, agent_id: &str) -> PathBuf {
+        manager
+            .snapshots()
+            .into_iter()
+            .find(|s| s.spec.id == agent_id)
+            .expect("the agent is registered")
+            .spec
+            .pack_dir
+    }
+
+    /// Puts `generation` of the stack's agent into its LIVE directory the
+    /// way `rotate --out` or a full-render apply does: staged, validated,
+    /// swapped in whole. This is the out-of-band move the pack watch is for.
+    fn republish_agent(stack: &ExposeStack, generation: u64) {
+        let dir = agent_dir_of(&stack.manager, &stack.agent_id);
+        let issuer = IssuerStore::open(&stack.issuer_dir);
+        let staging = interflow_identity::pack::publish::stage(&dir).expect("staging");
+        AgentCredentialPack::render(
+            &issuer,
+            &stack.manifest,
+            "desktop",
+            generation,
+            staging.path(),
+        )
+        .expect("render");
+        interflow_identity::pack::publish::publish(
+            staging,
+            &dir,
+            interflow_identity::BackupPolicy::Keep,
+            // The GUI renders as the desktop user and the agent runs as
+            // that same user — the caller keeps the tree.
+            interflow_identity::pack::publish::Ownership::Caller,
+        )
+        .expect("publish");
     }
 
     fn pref(id: &str, address: &str) -> crate::profile::ServiceAddressPref {
@@ -5527,13 +5853,19 @@ service = "default/desktop/web"
                     .exists(),
             "the previous pack is kept as .previous"
         );
-        // Display caches refreshed from the new content.
+        // The declared shape follows the installed pack; the node is on
+        // the new generation by stamp, not by a cache.
         let snapshot = manager
             .snapshots()
             .into_iter()
             .find(|s| s.spec.id == stack.agent_id)
             .unwrap();
-        assert_eq!(snapshot.spec.generation, 2);
+        assert_eq!(
+            manager
+                .installed_stamp(&stack.agent_id)
+                .map(|stamp| stamp.generation),
+            Some(2)
+        );
         assert_eq!(
             snapshot.spec.pack_services[0].default_address,
             "127.0.0.1:59999"
@@ -5797,21 +6129,22 @@ service = "default/desktop/web"
             .update_pack(&stack.agent_id, &gen2)
             .await
             .expect("the swap repairs a cleared install");
+        // Nothing on disk and nothing booted this session: the "from" is
+        // unknown, and there is no cached generation to invent it from —
+        // the update proceeds regardless (Update IS the recovery path).
         assert_eq!(
-            report.generation_from, 1,
-            "fell back to the cached generation"
+            report.generation_from, 0,
+            "no install to read a 'from' from"
         );
         assert_eq!(report.generation_to, 2);
 
-        // The install is whole again and the digest cache follows.
+        // The install is whole again and the node reads as on it.
         let installed = CredentialPack::load_runtime(&agent_dir).unwrap();
         assert_eq!(installed.metadata.generation, 2);
-        let snapshot = manager
-            .snapshots()
-            .into_iter()
-            .find(|s| s.spec.id == stack.agent_id)
-            .unwrap();
-        assert_eq!(snapshot.spec.pack_digest, installed.pack_digest);
+        assert_eq!(
+            manager.installed_stamp(&stack.agent_id),
+            Some(installed.stamp())
+        );
     }
 
     #[tokio::test]
@@ -5890,11 +6223,395 @@ service = "default/desktop/web"
                 .generation,
             2
         );
+        assert_eq!(
+            manager
+                .installed_stamp(&stack.agent_id)
+                .map(|stamp| stamp.generation),
+            Some(2),
+            "install and node are untouched by the refusal"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // The booted stamp, the install/reconcile primitives and the pack-watch
+    // plane (backlog 2026-11-28: a pack replaced under a running node)
+    // ------------------------------------------------------------------
+
+    use interflow_identity::PackRelation;
+
+    /// The stamp of the pack at `dir`, through the strict loader.
+    fn stamp_of(dir: &Path) -> PackStamp {
+        CredentialPack::load_runtime(dir)
+            .expect("pack loads")
+            .stamp()
+    }
+
+    /// The pack a node boots on is a recorded fact, not a cache: the node
+    /// reads as ON it while it runs, the declared shape follows the pack
+    /// that runs, the pack-watch face starts at `Same`, and a stopped node
+    /// has no face (it cannot be behind its disk).
+    #[tokio::test]
+    async fn start_records_the_booted_pack() {
+        let stack = stack_with_expose_site();
+        let manager = &stack.manager;
+        let dir = agent_dir_of(manager, &stack.agent_id);
+        let booted = stamp_of(&dir);
+
+        manager.start(&stack.agent_id).expect("start");
+        assert_eq!(
+            manager.installed_stamp(&stack.agent_id),
+            Some(booted.clone())
+        );
         let snapshot = manager
             .snapshots()
             .into_iter()
             .find(|s| s.spec.id == stack.agent_id)
             .unwrap();
-        assert_eq!(snapshot.spec.generation, 2);
+        assert_eq!(snapshot.booted, Some(booted.clone()));
+        let plane = manager
+            .pack_plane(&stack.agent_id)
+            .expect("a running node has a pack face");
+        assert_eq!(plane.relation, PackRelation::Same);
+        assert_eq!(plane.boot_generation, 1);
+        assert_eq!(plane.on_disk_generation, 1);
+
+        manager.stop(&stack.agent_id).await.expect("stop");
+        assert!(
+            manager.pack_plane(&stack.agent_id).is_none(),
+            "a stopped node cannot be behind its disk"
+        );
+    }
+
+    /// The incident, end to end: a running node's pack directory is
+    /// replaced out of band (`rotate --out` on the live directory). The
+    /// node still reads as ON the pack it booted on while the directory has
+    /// moved on; `reconcile` — the card's Apply — restarts it onto the new
+    /// content with the start intent intact, and is idempotent.
+    #[tokio::test]
+    async fn a_pack_replaced_under_a_running_node_is_adopted_by_reconcile() {
+        let stack = stack_with_expose_site();
+        let manager = &stack.manager;
+        manager.start(&stack.agent_id).expect("start");
+        let booted = manager.installed_stamp(&stack.agent_id).expect("booted");
+
+        republish_agent(&stack, 2);
+        let dir = agent_dir_of(manager, &stack.agent_id);
+        assert_eq!(PackStamp::probe(&dir).expect("on disk").generation, 2);
+        assert_eq!(
+            manager.installed_stamp(&stack.agent_id),
+            Some(booted),
+            "the node is still on the pack it booted on"
+        );
+
+        let report = manager
+            .reconcile(&stack.agent_id)
+            .await
+            .expect("adopt the new content");
+        assert_eq!(report.generation_from, 1);
+        assert_eq!(report.generation_to, 2);
+        assert!(report.restarted);
+        assert_eq!(
+            manager.installed_stamp(&stack.agent_id),
+            PackStamp::probe(&dir),
+            "the node is now on what the directory holds"
+        );
+        assert_eq!(
+            manager.pack_plane(&stack.agent_id).unwrap().relation,
+            PackRelation::Same,
+            "a fresh face for a fresh boot"
+        );
+        manager.settle().await;
+        assert!(
+            stack
+                .persisted
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.id == stack.agent_id)
+                .is_some_and(|e| e.desired_running),
+            "the start intent survives the adoption"
+        );
+
+        // Idempotent: the engine already runs the directory's content.
+        let again = manager
+            .reconcile(&stack.agent_id)
+            .await
+            .expect("nothing to adopt");
+        assert!(!again.restarted);
+        assert_eq!(again.generation_to, 2);
+        manager.stop(&stack.agent_id).await.expect("stop");
+    }
+
+    /// `reconcile` validates before it touches anything: a directory that
+    /// no longer loads leaves the running node exactly as it was, and a
+    /// running node is never moved onto an older generation.
+    #[tokio::test]
+    async fn reconcile_refuses_a_broken_or_an_older_pack_without_touching_the_node() {
+        let stack = stack_with_expose_site();
+        let manager = &stack.manager;
+        manager.start(&stack.agent_id).expect("start");
+        let dir = agent_dir_of(manager, &stack.agent_id);
+
+        // Damaged: refused, the node keeps running what it started on.
+        std::fs::write(dir.join("pack.toml"), b"torn").unwrap();
+        let err = manager
+            .reconcile(&stack.agent_id)
+            .await
+            .expect_err("a broken directory is refused");
+        assert!(err.contains("does not load"), "{err}");
+        assert_ne!(manager.state(&stack.agent_id), Some(NodeState::Stopped));
+        assert_eq!(
+            manager
+                .installed_stamp(&stack.agent_id)
+                .map(|s| s.generation),
+            Some(1)
+        );
+
+        // Repaired forward: adopted.
+        republish_agent(&stack, 2);
+        let report = manager.reconcile(&stack.agent_id).await.expect("adopt");
+        assert!(report.restarted);
+        assert_eq!(report.generation_to, 2);
+
+        // Rolled back under the running node: refused, still on generation 2.
+        republish_agent(&stack, 1);
+        assert_eq!(PackStamp::probe(&dir).unwrap().generation, 1);
+        let err = manager
+            .reconcile(&stack.agent_id)
+            .await
+            .expect_err("a rollback is refused");
+        assert!(err.contains("downgrade refused"), "{err}");
+        assert_ne!(manager.state(&stack.agent_id), Some(NodeState::Stopped));
+        assert_eq!(
+            manager
+                .installed_stamp(&stack.agent_id)
+                .map(|s| s.generation),
+            Some(2),
+            "the node keeps the newer pack it runs"
+        );
+        manager.stop(&stack.agent_id).await.expect("stop");
+    }
+
+    /// `install` is idempotent on content: when the directory already holds
+    /// exactly the pack, nothing is swapped — no `.previous`, no staging.
+    /// So `update_pack` from the node's own directory (a full render
+    /// re-rendered it in place) only restarts.
+    #[tokio::test]
+    async fn update_from_the_nodes_own_directory_swaps_nothing() {
+        let stack = stack_with_expose_site();
+        let manager = &stack.manager;
+        let dir = agent_dir_of(manager, &stack.agent_id);
+        let previous = interflow_identity::pack::publish::previous_path(&dir);
+
+        let stamp = manager
+            .install(&stack.agent_id, &dir)
+            .expect("already in place");
+        assert_eq!(stamp, PackStamp::probe(&dir).unwrap());
+        assert!(!previous.exists(), "nothing was swapped");
+
+        let report = manager
+            .update_pack(&stack.agent_id, &dir)
+            .await
+            .expect("a no-op update");
+        assert_eq!(report.generation_from, 1);
+        assert_eq!(report.generation_to, 1);
+        assert!(!report.restarted, "a stopped node stays stopped");
+        assert!(!previous.exists(), "the self-source swap is gone");
+    }
+
+    /// A stopped node cannot have its pack swapped under it: `install`
+    /// refuses while the engine runs (the composites stop it first).
+    #[tokio::test]
+    async fn install_refuses_a_running_node() {
+        let stack = stack_with_expose_site();
+        let manager = &stack.manager;
+        manager.start(&stack.agent_id).expect("start");
+        let dir = agent_dir_of(manager, &stack.agent_id);
+        let err = manager
+            .install(&stack.agent_id, &dir)
+            .expect_err("a running node is not swapped under");
+        assert!(err.contains("stop the node"), "{err}");
+        manager.stop(&stack.agent_id).await.expect("stop");
+    }
+
+    /// The forward-only baseline is the newest generation the node has run
+    /// or has installed: a directory rolled back by hand while the node was
+    /// stopped cannot talk a later install into going along.
+    #[tokio::test]
+    async fn a_hand_rollback_of_the_directory_cannot_lower_the_baseline() {
+        let stack = stack_with_expose_site();
+        let manager = &stack.manager;
+        let dir = agent_dir_of(manager, &stack.agent_id);
+
+        // The node ran generation 2 …
+        republish_agent(&stack, 2);
+        manager.start(&stack.agent_id).expect("start");
+        manager.stop(&stack.agent_id).await.expect("stop");
+        // … then its directory was rolled back by hand.
+        republish_agent(&stack, 1);
+        assert_eq!(PackStamp::probe(&dir).unwrap().generation, 1);
+
+        let rolled = tempfile::tempdir().unwrap();
+        let source = rolled.path().join("gen1");
+        AgentCredentialPack::render(
+            &IssuerStore::open(&stack.issuer_dir),
+            &stack.manifest,
+            "desktop",
+            1,
+            &source,
+        )
+        .unwrap();
+        let err = manager
+            .install(&stack.agent_id, &source)
+            .expect_err("a rollback is refused against the baseline");
+        assert!(err.contains("downgrade refused"), "{err}");
+        assert!(err.contains("generation 2"), "the baseline is named: {err}");
+    }
+
+    /// The pack-watch plane reaches the UI the way every engine plane does:
+    /// the loop publishes the face, the node reads it off the manager at
+    /// once, and the forwarder ships the move to the sink.
+    #[tokio::test]
+    async fn the_pack_watch_plane_flows_to_the_sink() {
+        let planes: Arc<StdMutex<Vec<(NodeId, PackWatchSnapshot)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let renewal: RenewalFactory = Arc::new(|_boot, _log_name, _face, pack_face| {
+            // What the real loop does the pass after an out-of-band rotate.
+            pack_face.note_on_disk(2, PackRelation::Advanced, 1_700_000_000);
+            Box::pin(std::future::pending::<
+                interflow_core::error::Result<RestartReason>,
+            >())
+        });
+        let sink = Arc::clone(&planes);
+        let stack = stack_with_expose_site_with(renewal, move |id, plane| {
+            sink.lock().unwrap().push((id.to_string(), *plane));
+        });
+        stack.manager.start(&stack.agent_id).expect("start");
+
+        // The loop publishes on its first pass, a task poll after the start.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if stack
+                .manager
+                .pack_plane(&stack.agent_id)
+                .is_some_and(|p| p.relation == PackRelation::Advanced)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the loop never published the move"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The query-side baseline reads it off the manager at once.
+        let plane = stack.manager.pack_plane(&stack.agent_id).unwrap();
+        assert_eq!(plane.relation, PackRelation::Advanced);
+        assert_eq!(plane.boot_generation, 1);
+        assert_eq!(plane.on_disk_generation, 2);
+        assert_eq!(plane.changed_at_unix, 1_700_000_000);
+
+        // The forwarder ticks every 5 s. Drive the clock in two steps: a
+        // small one lets a forwarder that has not been polled yet take its
+        // immediate first tick (its interval exists only from its first
+        // poll — the loop task may well have published first), the second
+        // then crosses the tick that ships the move.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        // The forwarder is awake and due. Wait for its event in real time:
+        // a single barrier cannot order a task that was not runnable when
+        // the barrier was queued, and under a loaded suite it often is not.
+        let shipped = |planes: &[(NodeId, PackWatchSnapshot)]| {
+            planes
+                .iter()
+                .filter(|(id, p)| id == &stack.agent_id && p.relation == PackRelation::Advanced)
+                .count()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            stack.manager.settle().await;
+            if shipped(&planes.lock().unwrap()) > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the forwarder never shipped the move"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            shipped(&planes.lock().unwrap()),
+            1,
+            "the move is shipped once and not repeated while it stands"
+        );
+        stack.manager.stop(&stack.agent_id).await.expect("stop");
+    }
+
+    /// A restart asked for by a CRL update is reported as that, never as a
+    /// credential renewal (the untyped exit used to say "renewed" for both).
+    #[tokio::test]
+    async fn a_crl_update_restart_says_so() {
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate: Arc<StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>> =
+            Arc::new(StdMutex::new(Some(fire_rx)));
+        let renewal: RenewalFactory = Arc::new(move |_boot, _log_name, _face, _pack_face| {
+            let rx = gate.lock().unwrap().take();
+            Box::pin(async move {
+                match rx {
+                    Some(rx) => {
+                        let _ = rx.await;
+                        Ok(RestartReason::CrlUpdated)
+                    }
+                    None => std::future::pending().await,
+                }
+            })
+        });
+        let stack = stack_with_mesh_site(renewal).await;
+        stack.manager.start(&stack.hub_id).expect("hub start");
+        wait_for(
+            &stack.manager,
+            &stack.hub_id,
+            |s| matches!(s, NodeState::Running),
+            "Running",
+        )
+        .await;
+
+        fire_tx.send(()).unwrap();
+        wait_for(
+            &stack.manager,
+            &stack.hub_id,
+            |s| matches!(s, NodeState::Running),
+            "Running again",
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // Scoped guard: nothing is held across the sleep below.
+            let (saw_crl, saw_renewal) = {
+                let events = stack.events.lock().unwrap_or_else(PoisonError::into_inner);
+                let reason_is = |needle: &str| {
+                    events.iter().any(|(id, state)| {
+                        id == &stack.hub_id
+                            && matches!(
+                                state,
+                                NodeState::Reconnecting { reason, .. } if reason.contains(needle)
+                            )
+                    })
+                };
+                (reason_is("CRL updated"), reason_is("renewed"))
+            };
+            assert!(!saw_renewal, "a CRL update is never reported as a renewal");
+            if saw_crl {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the CRL restart notice was never observed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stack.manager.stop(&stack.hub_id).await.expect("stop");
     }
 }

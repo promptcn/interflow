@@ -27,7 +27,6 @@
 //! its circuit at arming time). There is no other path that removes a
 //! registry entry — a new death-signal source must enter through this
 //! funnel, and its entry event gets a lifecycle-matrix e2e row
-//!:
 //! 1. credential check (compare-before-mutate over the armed epoch, see
 //!    [`interflow_contract::generation`]): void the removal unless the
 //!    registry entry is still the same Arc AND still carries that circuit —
@@ -208,6 +207,38 @@ pub(crate) async fn remove_agent_if_current(
                 );
                 info!(
                     "agent circuit={} departed under declared maintenance (reason={reason}), \
+                     orphan streams cleaned, eviction accounting exempted",
+                    witness.circuit
+                );
+                return;
+            }
+
+            // Planned unavailability, second shape: the HUB itself is
+            // shutting down. The shutdown token is cancelled before the
+            // graceful drain closes the QUIC endpoint, so the connection
+            // losses of every connected agent flow back through this
+            // funnel as `quic_connection_closed` while the hub is already
+            // on its way out — the agent did nothing wrong, and treating
+            // that as an eviction put two misleading WARNs in the journal
+            // on every hub restart (each one listed as NEW by the default
+            // `doctor journal` run). Same treatment as maintenance: INFO,
+            // its own metric and audit kind, no eviction accounting. A
+            // credential revocation is a security event and outranks the
+            // shutdown window (never exempted).
+            let on_shutdown = h.shutdown.is_cancelled() && reason != "credential_revoked";
+            if on_shutdown {
+                metrics::counter!("interflow_hub_agent_shutdown_departed", "reason" => reason)
+                    .increment(1);
+                h.audit.record(
+                    AuditKind::ShutdownDeparture {
+                        agent: agent_id.to_string(),
+                        reason: reason.to_string(),
+                    },
+                    Some(witness.circuit.to_hex()),
+                    None,
+                );
+                info!(
+                    "agent circuit={} departed on hub shutdown (reason={reason}), \
                      orphan streams cleaned, eviction accounting exempted",
                     witness.circuit
                 );

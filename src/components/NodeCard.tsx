@@ -10,6 +10,7 @@ import {
   type NodeInfo,
 } from "../api";
 import { useT, type TFn } from "../i18n";
+import { packMovedOn, packWatchAction, packWatchFace } from "../lib/packStatus";
 import { principalRealm } from "../lib/shellFace";
 import { cn } from "../lib/utils";
 import { Badge, Button, Hint, KindBadge, StateDot } from "./ui";
@@ -72,15 +73,21 @@ function summaryLines(
 /// One node as an overview card. The card body navigates to the detail
 /// page; the single quick action (Start/Stop — the day-to-day operation)
 /// stays on the card and never enters the detail page. Everything else
-/// (Remove, preferences, logs) lives one level down.
+/// (Remove, preferences, logs) lives one level down. One exception rides
+/// beside it: while the node is behind its own disk (the pack at its
+/// directory moved on since it started), the card says so and offers the
+/// restart that adopts it — a node running a pack the operator already
+/// replaced is exactly what a card must not show as plain "running".
 export default function NodeCard({
   node,
   onOpen,
   onQuickAction,
+  onApply,
 }: {
   node: NodeInfo;
   onOpen: () => void;
   onQuickAction: () => void;
+  onApply?: () => void;
 }) {
   const running = isRunning(node.state);
   const failed = typeof node.state === "object" && node.state !== null && "Failed" in node.state;
@@ -90,6 +97,8 @@ export default function NodeCard({
   // Identity from the signed principal — a sealed import always carries a
   // realm, so the card never needs a deployment tree to be nameable.
   const realm = principalRealm(node.principal);
+  // The pack-watch face: only when the directory moved on.
+  const moved = node.pack && packMovedOn(node.pack) ? packWatchFace(node.pack, t) : null;
 
   return (
     <Hint text={node.principal ?? node.pack_dir}>
@@ -129,6 +138,7 @@ export default function NodeCard({
         {(node.desired_running ||
           node.generation > 0 ||
           node.credential ||
+          moved !== null ||
           policyInverted(node.policy) ||
           listenerDown(node.listeners)) && (
           <div className="flex flex-wrap gap-1.5">
@@ -150,6 +160,16 @@ export default function NodeCard({
                 <Badge tone="critical">{t("nodeCard.listenerDown")}</Badge>
               </Hint>
             )}
+            {/* Behind its own disk (2026-11-28): a rotate or a render
+                rewrote the directory under the running node. The engine's
+                material is startup-only, so the node still runs the pack it
+                started with — say which one is on disk, and let the
+                operator adopt it. */}
+            {moved && (
+              <Hint text={moved.title}>
+                <Badge tone={moved.tone}>{moved.badge}</Badge>
+              </Hint>
+            )}
             {node.credential && (
               <Hint text={t("nodeCard.credentialsExpireTitle", { time: node.credential.not_after })}>
                 <Badge tone={leaf ?? "neutral"}>leaf {formatRemainingSecs(node.credential.remaining_secs)}</Badge>
@@ -163,6 +183,21 @@ export default function NodeCard({
               {shortState(node, t)}
             </span>
           </Hint>
+          {onApply && packWatchAction(node.pack) === "apply" && (
+            <Hint text={t("nodeCard.applyTitle")}>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={node.state === "Starting" || node.state === "Stopping"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onApply();
+                }}
+              >
+                {t("common.apply")}
+              </Button>
+            </Hint>
+          )}
           <Button
             size="sm"
             variant={running ? "secondary" : "primary"}

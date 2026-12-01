@@ -605,34 +605,37 @@ export function buildDeploymentRows(
 } {
   const realm = fleet.summary.realm.id;
   const obs = realmObservers(nodes, realm);
+  // The dial's PICTURE (the overview payload) — only a reached dial has
+  // one; every other verdict carries its cause for the banner instead.
+  const hub = fleet.hub.kind === "reached" ? fleet.hub.overview : null;
   // The hub's route-breaker open set (edge gateways), aged against the
   // hub's own capture anchor — same never-guess discipline as the faces.
-  const routeBreakers: RouteBreakerRow[] = (fleet.hub?.route_breakers_open ?? []).map((row) => ({
+  const routeBreakers: RouteBreakerRow[] = (hub?.route_breakers_open ?? []).map((row) => ({
     host: row.host,
-    openSecs: Math.max(0, (fleet.hub?.captured_at_unix ?? 0) - row.opened_unix),
-    probeAgoSecs: Math.max(0, (fleet.hub?.captured_at_unix ?? 0) - row.last_probe_unix),
+    openSecs: Math.max(0, (hub?.captured_at_unix ?? 0) - row.opened_unix),
+    probeAgoSecs: Math.max(0, (hub?.captured_at_unix ?? 0) - row.last_probe_unix),
   }));
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const seen = new Set<string>();
-  const hubReachable = fleet.hub !== null;
+  const hubReachable = hub !== null;
   const rows: FleetRow[] = [];
 
   // Declared hubs first — the realm's control-plane anchor. The hub
   // never appears in its own agents listing; presence and the floor
   // generation attribute to exactly the row whose name the answer
-  // self-reports (`fleet.hub.hub`). An UNNAMED answer (an older hub, or
+  // self-reports (`hub.hub`). An UNNAMED answer (an older hub, or
   // the no-policy-face 404 fallback) attributes only when exactly one
   // hub is declared — whatever endpoint was dialed belongs to it. Every
   // other declared hub falls back to its local face, unknown
   // off-machine.
-  const responder = fleet.hub?.hub ?? null;
-  const answer = fleet.hub;
+  const responder = hub?.hub ?? null;
+  const answer = hub;
   for (const h of fleet.summary.hubs) {
     const declared = fleet.nodes.find((n) => n.kind === "hub" && n.name === h.name);
     const localNode = declared?.local ? byId.get(declared.local.id) : undefined;
     seen.add(`hub:${h.name}`);
     const attributed =
-      fleet.hub !== null &&
+      hub !== null &&
       (responder === h.name ||
         (responder === null && fleet.summary.hubs.length === 1));
     rows.push(
@@ -643,7 +646,7 @@ export function buildDeploymentRows(
           : declared?.local
             ? isRunning(declared.local.state)
             : null,
-        attributed && fleet.hub ? fleet.hub.floor : null,
+        attributed && hub ? hub.floor : null,
         localNode,
         true,
       ),
@@ -699,25 +702,25 @@ export function buildDeploymentRows(
           true,
           row.remote?.maintenance ?? false,
           row.remote?.paused_streams?.length ?? 0,
-          row.kind === "mesh_agent" && row.remote !== null && fleet.hub !== null
+          row.kind === "mesh_agent" && row.remote !== null && hub !== null
             ? policyFaceReading(
                 row.remote.seen_generation,
                 row.remote.policy_last_pull_unix,
                 row.remote.face_captured_at_unix,
-                fleet.hub.policy_silent_after_secs,
+                hub.policy_silent_after_secs,
                 nowUnix,
               )
             : null,
-          row.kind === "mesh_agent" && row.remote !== null && fleet.hub !== null
+          row.kind === "mesh_agent" && row.remote !== null && hub !== null
             ? crlFaceReading(
                 row.remote.crl_last_success_unix,
                 row.remote.face_captured_at_unix,
-                fleet.hub.crl_silent_after_secs,
+                hub.crl_silent_after_secs,
                 nowUnix,
                 row.remote.crl_failures_total,
               )
             : null,
-          row.kind === "mesh_agent" && row.remote !== null && fleet.hub !== null
+          row.kind === "mesh_agent" && row.remote !== null && hub !== null
             ? queuedOpsFaceReading(
                 row.remote.pending_ops?.pending_count ?? null,
                 row.remote.pending_ops?.oldest_queued_unix ?? null,
@@ -725,30 +728,30 @@ export function buildDeploymentRows(
                 row.remote.pending_ops?.oldest_op ?? null,
                 row.remote.pending_ops?.dropped_total ?? null,
                 online === true,
-                fleet.hub.policy_silent_after_secs,
+                hub.policy_silent_after_secs,
               )
             : null,
           row.remote?.pending_ops?.dropped_total ?? 0,
           fossilStreamsFaceReading(
             row.remote?.streams ?? null,
             row.remote?.face_captured_at_unix ?? null,
-            fleet.hub?.fossil_idle_multiple,
-            fleet.hub?.fossil_unbudgeted_days,
+            hub?.fossil_idle_multiple,
+            hub?.fossil_unbudgeted_days,
           ),
           headroomFaceReading(
             row.remote?.streams_in_flight ?? null,
-            fleet.hub?.stream_limits?.per_agent ?? null,
-            fleet.hub?.headroom_warn_pct,
+            hub?.stream_limits?.per_agent ?? null,
+            hub?.headroom_warn_pct,
           ),
-          row.kind === "mesh_agent" && row.remote !== null && fleet.hub !== null
+          row.kind === "mesh_agent" && row.remote !== null && hub !== null
             ? credentialFaceReading(
                 row.remote.leaf_not_before_unix ?? null,
                 row.remote.leaf_not_after_unix ?? null,
                 row.remote.face_captured_at_unix,
-                fleet.hub.offline_warn_days,
-                fleet.hub.offline_critical_days,
-                fleet.hub.registrar_warn_pct,
-                fleet.hub.registrar_critical_pct,
+                hub.offline_warn_days,
+                hub.offline_critical_days,
+                hub.registrar_warn_pct,
+                hub.registrar_critical_pct,
               )
             : null,
           row.kind === "mesh_agent" && row.remote !== null
@@ -787,8 +790,8 @@ export function buildDeploymentRows(
 
   // Tail 1: hub-registered agents the manifest does not declare — the
   // hub's registry is the realm's live truth; a stray stays visible.
-  if (fleet.hub) {
-    const overview = fleet.hub;
+  if (hub) {
+    const overview = hub;
     for (const row of overview.agents) {
       if (seen.has(row.agent)) continue;
       seen.add(row.agent);
@@ -919,16 +922,16 @@ export function buildDeploymentRows(
 
   return {
     rows,
-    floorServing: fleet.hub
-      ? { floor: fleet.hub.floor, serving: fleet.hub.serving }
+    floorServing: hub
+      ? { floor: hub.floor, serving: hub.serving }
       : null,
     routeBreakers,
     watchers:
-      fleet.hub !== null
+      hub !== null
         ? watchersFaceReading(
-            fleet.hub.watchers,
-            fleet.hub.captured_at_unix,
-            fleet.hub.watcher_silent_factor,
+            hub.watchers,
+            hub.captured_at_unix,
+            hub.watcher_silent_factor,
             nowUnix,
           )
         : { state: "unknown" },

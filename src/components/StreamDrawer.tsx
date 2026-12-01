@@ -43,7 +43,7 @@ export default function StreamDrawer({
   const idle = stream.idle_timeout_secs ?? idleTimeoutDefault(stream.protocol);
   // The status line's generation context: serving (with floor as the
   // fallback) is exactly the watermark the CatchingUp verdict compared.
-  const hub = fleet.hub;
+  const hub = fleet.hub.kind === "reached" ? fleet.hub.overview : null;
   const serving = hub !== null ? (hub.serving ?? hub.floor) : null;
 
   return (

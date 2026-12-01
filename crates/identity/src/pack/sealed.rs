@@ -1,4 +1,5 @@
-//! Sealed pack distribution: the `.iflowpack` format (age-encrypted tar).
+//! Sealed pack distribution: the `.iflowpack` format (IFSEAL-enveloped tar,
+//! see [`crate::envelope`]).
 //!
 //! [`seal`] turns a rendered pack directory into one distributable file;
 //! [`install`] decrypts + verifies it into a runtime directory and returns
@@ -6,19 +7,18 @@
 
 use super::CredentialPack;
 use crate::{Error, Result};
-use age::Encryptor;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
-// Sealed distribution format (.iflowpack = age-encrypted tar)
+// Sealed distribution format (.iflowpack = IFSEAL-enveloped tar)
 // ---------------------------------------------------------------------------
 
-/// How to open the age encryption.
+/// How to open the IFSEAL envelope.
 #[derive(Debug, Clone)]
 pub enum SealKey {
     Passphrase(String),
-    /// age X25519 recipient string (`age1...`) for sealing.
+    /// IFSEAL X25519 recipient string (`ifseal1-pk-...`) for sealing.
     Recipient(String),
 }
 
@@ -85,28 +85,21 @@ pub fn seal(pack_dir: &Path, out_file: &Path, key: &SealKey) -> Result<()> {
         source: e,
     })?;
     let mut writer = std::io::BufWriter::new(out);
-    let encryptor = match key {
-        SealKey::Passphrase(p) => Encryptor::with_user_passphrase(p.to_owned().into()),
+    let container = match key {
+        SealKey::Passphrase(p) => crate::envelope::seal(None, Some(p), &tar_bytes),
         SealKey::Recipient(r) => {
-            use std::str::FromStr as _;
-            let recipient = age::x25519::Recipient::from_str(r)
-                .map_err(|e| Error::pack("age recipient".to_string()).with_source(e))?;
-            Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-                .map_err(|e| Error::pack("age recipients".to_string()).with_source(e))?
+            let recipient = crate::envelope::RecipientKey::decode(r)
+                .map_err(|e| Error::pack("sealed pack recipient".to_string()).with_source(e))?;
+            crate::envelope::seal(Some(&recipient), None, &tar_bytes)
         }
-    };
-    let mut wrapper = encryptor
-        .wrap_output(&mut writer)
-        .map_err(|e| Error::pack("age encryption".to_string()).with_source(e))?;
-    wrapper
-        .write_all(&tar_bytes)
-        .map_err(|e| Error::pack("age write".to_string()).with_source(e))?;
-    wrapper
-        .finish()
-        .map_err(|e| Error::pack("age finish".to_string()).with_source(e))?;
+    }
+    .map_err(|e| Error::pack("pack envelope".to_string()).with_source(e))?;
+    writer
+        .write_all(&container)
+        .map_err(|e| Error::pack("pack write".to_string()).with_source(e))?;
     writer
         .flush()
-        .map_err(|e| Error::pack("age flush".to_string()).with_source(e))?;
+        .map_err(|e| Error::pack("pack flush".to_string()).with_source(e))?;
     Ok(())
 }
 
@@ -116,23 +109,25 @@ pub fn install(sealed: &Path, out_dir: &Path, passphrase: &str) -> Result<Creden
         path: sealed.display().to_string(),
         source: e,
     })?;
-    let decryptor = age::Decryptor::new_buffered(&bytes[..])
-        .map_err(|e| Error::pack("sealed pack format".to_string()).with_source(e))?;
-    if !decryptor.is_scrypt() {
+    if crate::envelope::is_legacy_age(&bytes) {
+        return Err(Error::pack(
+            "this sealed pack carries the legacy age format — this release no longer reads it; \
+             re-seal the pack with the new toolchain (pack publish) or install it with a \
+             pre-envelope release (≤ 0.12)"
+                .to_owned(),
+        ));
+    }
+    if !crate::envelope::has_passphrase_stanza(&bytes)
+        .map_err(|e| Error::pack("sealed pack format".to_string()).with_source(e))?
+    {
         return Err(Error::pack(
             "this sealed pack targets key recipients; supply the identity via \
              `interflow-cli pack install --identity`"
                 .to_owned(),
         ));
     }
-    let identity = age::scrypt::Identity::new(passphrase.to_owned().into());
-    let mut reader = decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+    let tar_bytes = crate::envelope::open_with_passphrase(&bytes, passphrase)
         .map_err(|e| Error::pack("sealed pack decryption failed".to_string()).with_source(e))?;
-    let mut tar_bytes = Vec::new();
-    reader
-        .read_to_end(&mut tar_bytes)
-        .map_err(|e| Error::pack("sealed pack read".to_string()).with_source(e))?;
     if out_dir.exists() {
         return Err(Error::pack(format!(
             "install target {} already exists — move it aside first",
@@ -155,7 +150,7 @@ pub fn install(sealed: &Path, out_dir: &Path, passphrase: &str) -> Result<Creden
 /// Tightens every `*.key` under an unpacked pack to 0600 (unix) — the
 /// sealed distribution may land anywhere; the on-disk posture must not
 /// depend on where.
-fn tighten_dir(dir: &Path) -> Result<()> {
+pub(super) fn tighten_dir(dir: &Path) -> Result<()> {
     let entries = interflow_util::walk_sorted(dir).map_err(|e| Error::Io {
         path: dir.display().to_string(),
         source: e,

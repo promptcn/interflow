@@ -55,19 +55,12 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "quit" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let manager = manager(&app);
-                    // Engines down, start intent preserved: quitting the app
-                    // is not a stop request, so the next launch (upgrade
-                    // reopen, shell:startup reboot) restores the desired
-                    // set instead of landing every node Stopped.
-                    manager.shutdown_all().await;
-                    // Flush the final state events before the runtime dies
-                    // with the app (settle = drain barrier).
-                    manager.settle().await;
-                    app.exit(0);
-                });
+                // Just request the exit: the run loop's ExitRequested arm
+                // (lib.rs `drain_and_exit`) owns the drain — engines down
+                // with start intent preserved, state events flushed, then
+                // the process ends. One owner for every quit path (Cmd+Q /
+                // an AppleScript quit arrive at the same arm).
+                app.exit(0);
             }
             id => {
                 let Some(node_id) = id.strip_prefix(NODE_ITEM_PREFIX) else {
@@ -91,7 +84,9 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn manager(app: &AppHandle) -> NodeManager {
+/// The crate-shared NodeManager accessor (the exit drain in `lib.rs` and
+/// the tray menu actions are the same engine set by construction).
+pub fn manager(app: &AppHandle) -> NodeManager {
     let state = app.state::<crate::SharedState>();
     state
         .lock()
@@ -128,15 +123,32 @@ async fn toggle_node(app: &AppHandle, id: &str) {
 /// minimized, so the same sequence serves every state.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        tracing::info!(
+            node = "gui",
+            "main window shown (tray/menu/dock reopen path)"
+        );
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    } else {
+        // Every restore path (tray click/menu, dock reopen, second launch)
+        // funnels through here; a missing window used to be a silent no-op —
+        // exactly the blind spot that left the 2026-11-13 incident's window
+        // question unanswerable. The lifecycle is now a log fact.
+        tracing::warn!(
+            node = "gui",
+            "main window missing on the show path — restore is a no-op"
+        );
     }
 }
 
 /// The single put-away path, shared by window close and (on Windows)
 /// minimize: hide into the tray, nodes keep running.
 pub fn hide_to_tray(win: &tauri::Window) {
+    tracing::info!(
+        node = "gui",
+        "main window hidden to tray (nodes keep running)"
+    );
     let _ = win.hide();
     announce_first_hide_to_tray(win.app_handle());
 }

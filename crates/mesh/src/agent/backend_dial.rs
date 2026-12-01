@@ -8,6 +8,11 @@
 //! first address the SSRF blocklist does not deny — so all three dialing
 //! populations see identical semantics. The checked IP is the connected IP
 //! (callers connect to exactly what this returns).
+//!
+//! This is the SSRF-filtered *backend* population's discipline. The hub-side
+//! dials (control plane and agent hub connects) have their own, written at
+//! [`crate::hub::policy::control_plane_dial`] — same bounded-resolve shape,
+//! no SSRF filter (a private/loopback hub address is legitimate).
 
 use std::net::SocketAddr;
 use std::time::Duration;

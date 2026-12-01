@@ -467,3 +467,132 @@ fn doctor_ingress_names_superseded_nginx_fragments() {
         &[],
     );
 }
+
+/// The off-host axis through the real binary: the pack that is all green
+/// on the frontend proxy host must not fake-red on a machine with no
+/// claim on the node — the certificate section and the fragment set skip
+/// with a run-there note and the exit code stays 0. The two true-red legs
+/// pin the other side of the axis: an explicit `--certs-dir` (the
+/// operator declaring the layout local) and the machine's own install
+/// record both keep "placement never ran" a red on the RIGHT machine.
+#[test]
+fn doctor_cert_material_off_host_skips_instead_of_faking_red() {
+    // The off-host leg models a machine with no interflow/nginx footprint
+    // for node edge — skip honestly when this machine happens to carry one.
+    if Path::new("/etc/nginx/certs").exists()
+        || Path::new("/etc/nginx/interflow").exists()
+        || Path::new("/srv/interflow/packs/ingress-edge").exists()
+    {
+        eprintln!("skipping: this machine carries a local interflow/nginx layout");
+        return;
+    }
+    let dir = tempfile_dir();
+    let manifest_path = dir.join("interflow.toml");
+    std::fs::write(&manifest_path, manifest()).unwrap();
+    run(
+        &[
+            "plan",
+            "apply",
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--issuer",
+            &dir.join("issuer").display().to_string(),
+            "--out",
+            &dir.join("dist").display().to_string(),
+        ],
+        &[],
+    );
+    let ingress = dir.join("dist/packs/ingress-edge");
+    let pack_str = ingress.display().to_string();
+
+    // Leg 1 — off-host, default paths: a run-there note, zero fake ✘,
+    // exit 0 — asserted on the actual stdout, not just the exit status.
+    let out = Command::new(bin())
+        .args(["doctor", "ingress", "--pack", pack_str.as_str()])
+        .output()
+        .expect("spawn interflow");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "off-host must pass, not fake-red:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("off-host — ingress node edge is not placed on this machine"),
+        "the off-host note names the node:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("run doctor ingress there"),
+        "the guidance says where to run:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("is incomplete"),
+        "no fake red on a machine with no claim on the node:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("certbot"),
+        "off-host never prescribes certbot:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("All checks passed."),
+        "the run completes green:\n{stdout}"
+    );
+
+    // Leg 2 — explicit --certs-dir into an empty directory: the operator
+    // declared the layout local, so missing files are a TRUE red with the
+    // true-missing diagnosis.
+    let empty_certs = dir.join("empty-certs");
+    std::fs::create_dir_all(&empty_certs).unwrap();
+    let out = Command::new(bin())
+        .args([
+            "doctor",
+            "ingress",
+            "--pack",
+            pack_str.as_str(),
+            "--certs-dir",
+            empty_certs.display().to_string().as_str(),
+        ])
+        .output()
+        .expect("spawn interflow");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "operator-declared local layout keeps the true red:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("is incomplete") && stdout.contains("placement step never ran"),
+        "the diagnosis stays the true-missing one:\n{stdout}"
+    );
+
+    // Leg 3 — the machine's own install record: the pack landed under the
+    // install root (what `node install` leaves), so this machine IS the
+    // node's host and the absent certificates are a true red — the axis's
+    // positive cell through the real binary.
+    let root = dir.join("srv-interflow");
+    let packs = root.join("packs");
+    std::fs::create_dir_all(&packs).unwrap();
+    interflow_util::copy_dir_recursive(&ingress, &packs.join("ingress-edge")).unwrap();
+    let out = Command::new(bin())
+        .args([
+            "doctor",
+            "ingress",
+            "--pack",
+            pack_str.as_str(),
+            "--root",
+            root.display().to_string().as_str(),
+        ])
+        .output()
+        .expect("spawn interflow");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "the install record places the node here — true missing stays red:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("is incomplete") && stdout.contains("placement step never ran"),
+        "on the node's own host the diagnosis is the real one:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("off-host"),
+        "a machine with the install record is never called off-host:\n{stdout}"
+    );
+}

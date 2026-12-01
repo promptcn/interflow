@@ -34,7 +34,8 @@ const FACE_WAIT: Duration = Duration::from_secs(15);
 const FACE_POLL: Duration = Duration::from_millis(500);
 
 /// Mints one control credential for the whole verb (queue + face polls —
-/// one mint, not one per poll).
+/// one mint, not one per poll). Requires existing realm material — this is
+/// a hub dial, not a bootstrap; nothing is ever minted here.
 fn control_credential(
     manifest_path: &Path,
     issuer_dir: &Path,
@@ -48,7 +49,7 @@ fn control_credential(
         ));
     }
     let issuer = interflow_identity::issuance::IssuerStore::open(issuer_dir);
-    issuer.ensure_realm().map_err(crate::runtime::pack_error)?;
+    crate::plan::require_realm_material(&issuer, issuer_dir)?;
     let cred = ControlCredential::mint(&issuer, &manifest.realm.id)?;
     Ok((endpoint, cred))
 }
@@ -82,17 +83,18 @@ fn resolve_agent(
 }
 
 /// The hub's current overview rows (one credential call).
-fn overview(
+async fn overview(
     cred: &ControlCredential,
     endpoint: &str,
 ) -> interflow_core::error::Result<interflow_mesh::hub::policy::HubOverview> {
     cred.call(endpoint, |ep, ca, cert, key| async move {
         interflow_mesh::hub::policy::query_hub_overview(&ep, &ca, &cert, &key).await
     })
+    .await
 }
 
 /// `stream pause --agent A --name S` / `stream resume …`.
-pub fn stream_pause_resume(
+pub async fn stream_pause_resume(
     manifest_path: &Path,
     issuer_dir: &Path,
     agent: &str,
@@ -100,7 +102,7 @@ pub fn stream_pause_resume(
     pause: bool,
 ) -> interflow_core::error::Result<()> {
     let (endpoint, cred) = control_credential(manifest_path, issuer_dir)?;
-    let rows = overview(&cred, &endpoint)?;
+    let rows = overview(&cred, &endpoint).await?;
     let qualified = resolve_agent(agent, &rows.agents)?;
 
     let verb = if pause { "pause" } else { "resume" };
@@ -116,10 +118,12 @@ pub fn stream_pause_resume(
         }
     };
     let queue_agent = qualified.clone();
-    let queued: IntentQueued = cred.call(&endpoint, |ep, ca, cert, key| async move {
-        interflow_mesh::hub::stream_intents::queue_op(&ep, &ca, &cert, &key, &queue_agent, &op)
-            .await
-    })?;
+    let queued: IntentQueued = cred
+        .call(&endpoint, |ep, ca, cert, key| async move {
+            interflow_mesh::hub::stream_intents::queue_op(&ep, &ca, &cert, &key, &queue_agent, &op)
+                .await
+        })
+        .await?;
 
     let face_shows = |paused: &[String]| paused.iter().any(|s| s == name);
     if let Some(paused) = &queued.paused_streams
@@ -133,7 +137,7 @@ pub fn stream_pause_resume(
     let deadline = Instant::now() + FACE_WAIT;
     let mut converged = false;
     loop {
-        if let Ok(rows) = overview(&cred, &endpoint)
+        if let Ok(rows) = overview(&cred, &endpoint).await
             && let Some(row) = rows.agents.iter().find(|row| row.agent == qualified)
             && let Some(paused) = &row.paused_streams
             && face_shows(paused) == pause
@@ -144,7 +148,7 @@ pub fn stream_pause_resume(
         if Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(FACE_POLL);
+        tokio::time::sleep(FACE_POLL).await;
     }
     if !converged {
         outln!(
@@ -156,7 +160,7 @@ pub fn stream_pause_resume(
         outln!(
             "{name} on {qualified} paused — listener stopped, port released; resume with `interflow-cli stream resume`"
         );
-        maybe_all_paused_guidance(manifest_path, &qualified, name, &cred, &endpoint)?;
+        maybe_all_paused_guidance(manifest_path, &qualified, name, &cred, &endpoint).await?;
     } else {
         outln!("{name} on {qualified} {opposite} and serving again");
     }
@@ -167,7 +171,7 @@ pub fn stream_pause_resume(
 /// an empty shell — the equivalent of taking the node down while keeping
 /// its absence unreadable as planned. Point the operator at the
 /// node-level verb instead of stacking pauses.
-fn maybe_all_paused_guidance(
+async fn maybe_all_paused_guidance(
     manifest_path: &Path,
     qualified: &str,
     just_paused: &str,
@@ -182,7 +186,7 @@ fn maybe_all_paused_guidance(
         return Ok(());
     };
     let streams: Vec<&str> = agent.mesh_ingress.iter().map(|r| r.name.as_str()).collect();
-    let rows = overview(cred, endpoint)?;
+    let rows = overview(cred, endpoint).await?;
     let Some(row) = rows.agents.iter().find(|row| row.agent == qualified) else {
         return Ok(());
     };
@@ -201,7 +205,7 @@ fn maybe_all_paused_guidance(
 
 /// The GUI's hub-path wrapper (no printing): queue one op, return the
 /// hub's current face answer. `None` = the manifest names no hub endpoint.
-pub fn queue_stream_op(
+pub async fn queue_stream_op(
     manifest_path: &Path,
     issuer_dir: &Path,
     agent: &str,
@@ -219,17 +223,17 @@ pub fn queue_stream_op(
         }
     };
     let agent = agent.to_string();
-    Ok(Some(cred.call(
-        &endpoint,
-        move |ep, ca, cert, key| async move {
+    Ok(Some(
+        cred.call(&endpoint, move |ep, ca, cert, key| async move {
             interflow_mesh::hub::stream_intents::queue_op(&ep, &ca, &cert, &key, &agent, &op).await
-        },
-    )?))
+        })
+        .await?,
+    ))
 }
 
 /// The GUI's hub-path wrapper for maintenance on/off (no printing).
 /// `None` = the manifest names no hub endpoint.
-pub fn hub_maintenance(
+pub async fn hub_maintenance(
     manifest_path: &Path,
     issuer_dir: &Path,
     agent: &str,
@@ -237,30 +241,32 @@ pub fn hub_maintenance(
 ) -> interflow_core::error::Result<Option<String>> {
     let (endpoint, cred) = control_credential(manifest_path, issuer_dir)?;
     let agent = agent.to_string();
-    Ok(Some(cred.call(
-        &endpoint,
-        move |ep, ca, cert, key| async move {
+    Ok(Some(
+        cred.call(&endpoint, move |ep, ca, cert, key| async move {
             interflow_mesh::hub::maintenance::set_maintenance(&ep, &ca, &cert, &key, &agent, on)
                 .await
-        },
-    )?))
+        })
+        .await?,
+    ))
 }
 
 /// `maintenance on|off --agent A`.
-pub fn maintenance_on_off(
+pub async fn maintenance_on_off(
     manifest_path: &Path,
     issuer_dir: &Path,
     agent: &str,
     on: bool,
 ) -> interflow_core::error::Result<()> {
     let (endpoint, cred) = control_credential(manifest_path, issuer_dir)?;
-    let rows = overview(&cred, &endpoint)?;
+    let rows = overview(&cred, &endpoint).await?;
     let qualified = resolve_agent(agent, &rows.agents)?;
     let set_agent = qualified.clone();
-    let note: String = cred.call(&endpoint, move |ep, ca, cert, key| async move {
-        interflow_mesh::hub::maintenance::set_maintenance(&ep, &ca, &cert, &key, &set_agent, on)
-            .await
-    })?;
+    let note: String = cred
+        .call(&endpoint, move |ep, ca, cert, key| async move {
+            interflow_mesh::hub::maintenance::set_maintenance(&ep, &ca, &cert, &key, &set_agent, on)
+                .await
+        })
+        .await?;
     if !note.is_empty() {
         outln!("{note}");
     } else if on {

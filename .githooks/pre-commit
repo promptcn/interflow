@@ -1,0 +1,14 @@
+#!/bin/sh
+# Commit-time guards — the hook-safe stages of the CI roster
+# (scripts/lib/ci_stages.list, column `hook`): pure working-tree checks that
+# take seconds. `just hooks` points core.hooksPath at this directory (opt-in
+# per clone — git never version-controls hook configuration). Compiles,
+# tests and the history-judging changelog-debt guard stay out of the commit
+# path; they are `just ci`'s and CI's job.
+#
+# The guards read the working tree, not the index: commit whole-tree-
+# consistent state. A one-off bypass is `git commit --no-verify` — it leaves
+# exactly the debt `just ci` finds next.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+bash scripts/ci_stages.sh --hook

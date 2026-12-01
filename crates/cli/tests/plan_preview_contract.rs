@@ -25,6 +25,13 @@
 //!   and the incident's exact order: policy-only apply THEN revoke
 //! - stale tree, format (a retired pack.toml vintage) × zero drift / policy edits
 //! - watermark divergence (a node state mirror above the bookkeeping)
+//! - the derived tree and the front-proxy handoff: a policy edit that adds
+//!   a public host, a lagging fragment set under an unchanged declaration,
+//!   a converged tree (silence), an edit the served set does not feel
+//!   (silence), the re-publish under a handoff
+//! - what a pack bakes in: a role flip, a new trusted workspace (identity
+//!   edits), and a tree whose packs baked a shape the declaration left
+//!   behind
 //! - a damaged baseline fails loudly on BOTH faces
 //!
 //! The hub endpoint is a closed loopback port: publication degrades to the
@@ -222,6 +229,7 @@ struct Promises {
     watermarks_diverge: bool,
     republishes_above_watermarks: bool,
     fast_path_superseded: bool,
+    front_proxy_handoff: bool,
 }
 
 impl Promises {
@@ -240,6 +248,7 @@ impl Promises {
             republishes_above_watermarks: stdout
                 .contains(promise::REPUBLISHES_ABOVE_THE_WATERMARKS),
             fast_path_superseded: stdout.contains(promise::FAST_PATH_SUPERSEDED),
+            front_proxy_handoff: stdout.contains(promise::FRONT_PROXY_HANDOFF),
         };
         assert!(
             p.any(),
@@ -261,6 +270,7 @@ impl Promises {
             || self.watermarks_diverge
             || self.republishes_above_watermarks
             || self.fast_path_superseded
+            || self.front_proxy_handoff
     }
 
     /// May apply do this, given what diff promised? This table IS the
@@ -304,6 +314,9 @@ impl Promises {
         if marker == action::NOTHING_TO_DO {
             return self.nothing_to_apply;
         }
+        if marker == action::FRONT_PROXY_HANDOFF {
+            return self.front_proxy_handoff;
+        }
         false
     }
 }
@@ -326,6 +339,7 @@ fn assert_honored(p: Promises, diff_out: &str, applied: &RunOutcome) {
         action::EMBEDDED_REVOCATION_SNAPSHOT,
         action::RESTAMPED,
         action::NOTHING_TO_DO,
+        action::FRONT_PROXY_HANDOFF,
     ] {
         if applied.stdout.contains(marker) {
             assert!(
@@ -707,5 +721,420 @@ fn a_damaged_baseline_fails_loudly_on_both_faces() {
         applied.stderr.contains("issuer store db"),
         "{}",
         applied.stderr
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The corpus — the derived tree and the front-proxy handoff.
+// ---------------------------------------------------------------------------
+
+/// Every nginx fragment in dist is exactly this build's render of the
+/// declaration at `manifest` — the library call is the single source, so
+/// the test cannot drift from the renderer.
+fn assert_fragments_are_the_fresh_render(scene: &Scene, manifest: &str) {
+    let text = std::fs::read_to_string(manifest).unwrap();
+    let sha = interflow_util::sha256_hex(text.as_bytes());
+    let parsed = interflow_identity::Manifest::parse(&text).unwrap();
+    for piece in interflow_cli::render::nginx_fragment_set(&parsed, &sha, None).unwrap() {
+        let path = scene.out_dir().join(&piece.rel);
+        assert!(path.is_file(), "{}: missing from dist", piece.rel);
+        let on_disk = std::fs::read(&path).expect("a present file reads");
+        assert_eq!(
+            on_disk,
+            piece.body.as_bytes(),
+            "{}: dist must carry this build's render",
+            piece.rel
+        );
+    }
+}
+
+fn dist_text(scene: &Scene, rel: &str) -> String {
+    let path = scene.out_dir().join(rel);
+    assert!(path.is_file(), "{rel}: missing from dist");
+    std::fs::read_to_string(path).expect("a present file reads")
+}
+
+/// A scene whose declaration is the front-proxy face, not yet applied;
+/// returns the scene and the manifest's path.
+fn front_proxy_scene() -> (Scene, String) {
+    let scene = Scene::new();
+    let manifest = scene.write_manifest(&plan_corpus::frontend_proxy_manifest_text(
+        "handoff-contract",
+        8080,
+    ));
+    (scene, manifest)
+}
+
+/// Overwrites dist's ingress vhost — the shape of a tree damaged before
+/// the derived tree converged (or anything else having rewritten it).
+fn tamper_vhost(scene: &Scene) {
+    std::fs::write(
+        scene.out_dir().join("nginx/http/interflow-vhost-edge.conf"),
+        "# an older build's fragment output\n",
+    )
+    .unwrap();
+}
+
+/// The first render wires the fragments in — the one-time hook-up lines
+/// are part of the handoff — and a policy-only edit that adds a public
+/// host promises the handoff and delivers it: the served set moved, no
+/// pack did.
+#[test]
+fn front_proxy_route_edit_promises_and_delivers_the_handoff() {
+    let (scene, base) = front_proxy_scene();
+    let (first_diff, p) = preview(&scene, &base);
+    assert!(
+        p.never_applied && p.front_proxy_handoff,
+        "the first render must promise the handoff: {first_diff}"
+    );
+    let first = scene.apply(&base);
+    assert_honored(p, &first_diff, &first);
+    assert!(first.stdout.contains(action::FRONT_PROXY_HANDOFF));
+    assert!(
+        first
+            .stdout
+            .contains("include /etc/nginx/interflow/http/*.conf;"),
+        "a first render carries the one-time hook-up lines: {}",
+        first.stdout
+    );
+    let packs = scene.pack_digests();
+
+    let edited = scene.write_manifest(&plan_corpus::with_second_route(
+        &std::fs::read_to_string(&base).unwrap(),
+        8081,
+    ));
+    let (drift, p) = preview(&scene, &edited);
+    assert!(
+        p.policy_only_fast_path && p.front_proxy_handoff,
+        "a new public host takes the fast path and promises the handoff: {drift}"
+    );
+    let applied = scene.apply(&edited);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::POLICY_ONLY_CHANGE));
+    assert!(applied.stdout.contains(action::FRONT_PROXY_HANDOFF));
+    assert!(
+        !applied.stdout.contains("include /etc/nginx/interflow/http"),
+        "the fragments were wired in already — no hook-up lines: {}",
+        applied.stdout
+    );
+    assert_eq!(scene.pack_digests(), packs, "no pack re-rendered");
+    assert_eq!(scene.generation(), 2, "exactly one generation minted");
+    let vhost = dist_text(&scene, "nginx/http/interflow-vhost-edge.conf");
+    assert!(
+        vhost.contains("server_name tts.example.com;"),
+        "the new host has its server block: {vhost}"
+    );
+    assert_fragments_are_the_fresh_render(&scene, &edited);
+
+    // Converged: the next apply over the same declaration promises nothing
+    // and says nothing about the front proxy.
+    let (drift, p) = preview(&scene, &edited);
+    assert!(p.nothing_to_apply && !p.front_proxy_handoff, "{drift}");
+    let again = scene.apply(&edited);
+    assert_honored(p, &drift, &again);
+    assert!(!again.stdout.contains(action::FRONT_PROXY_HANDOFF));
+}
+
+/// An unchanged declaration whose dist tree lags is not "nothing to do":
+/// the read face promises the handoff, the write face heals dist and says
+/// so in its headline — never "nothing to do" beside an open step.
+#[test]
+fn front_proxy_zero_drift_heals_a_lagging_fragment_set() {
+    let (scene, manifest) = front_proxy_scene();
+    assert!(scene.apply(&manifest).success);
+    let packs = scene.pack_digests();
+    tamper_vhost(&scene);
+
+    let (drift, p) = preview(&scene, &manifest);
+    assert!(
+        p.nothing_to_apply && p.front_proxy_handoff,
+        "nothing to mint, a handoff to make: {drift}"
+    );
+    let applied = scene.apply(&manifest);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::ALREADY_APPLIED));
+    assert!(
+        applied
+            .stdout
+            .contains("but the nginx fragments in dist lagged"),
+        "{}",
+        applied.stdout
+    );
+    assert!(
+        !applied.stdout.contains(action::NOTHING_TO_DO),
+        "an open handoff is not nothing to do: {}",
+        applied.stdout
+    );
+    assert_eq!(scene.pack_digests(), packs, "no pack re-rendered");
+    assert_eq!(scene.generation(), 1, "nothing minted");
+    assert_fragments_are_the_fresh_render(&scene, &manifest);
+}
+
+/// A converged tree under an unchanged declaration: nothing promised,
+/// nothing said, nothing written.
+#[test]
+fn front_proxy_zero_drift_is_silent_on_a_converged_tree() {
+    let (scene, manifest) = front_proxy_scene();
+    assert!(scene.apply(&manifest).success);
+    let before = std::fs::read(scene.out_dir().join("install.sh")).unwrap();
+
+    let (drift, p) = preview(&scene, &manifest);
+    assert!(p.nothing_to_apply && !p.front_proxy_handoff, "{drift}");
+    let applied = scene.apply(&manifest);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::NOTHING_TO_DO));
+    assert!(!applied.stdout.contains(action::FRONT_PROXY_HANDOFF));
+    assert_eq!(
+        std::fs::read(scene.out_dir().join("install.sh")).unwrap(),
+        before,
+        "a converged tree is not rewritten"
+    );
+}
+
+/// A policy edit the served fragment set does not feel (a LAN service
+/// address): the fragments re-stamp their vintage in dist, silently — a
+/// re-stamp asks nothing of the front proxy.
+#[test]
+fn front_proxy_edit_outside_the_route_set_re_stamps_silently() {
+    let (scene, base) = front_proxy_scene();
+    assert!(scene.apply(&base).success);
+    let packs = scene.pack_digests();
+
+    let edited = scene.write_manifest(&plan_corpus::with_service_port(
+        &std::fs::read_to_string(&base).unwrap(),
+        8080,
+        8081,
+    ));
+    let (drift, p) = preview(&scene, &edited);
+    assert!(
+        p.policy_only_fast_path && !p.front_proxy_handoff,
+        "a service address moves no fragment the proxy serves: {drift}"
+    );
+    let applied = scene.apply(&edited);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::POLICY_ONLY_CHANGE));
+    assert!(
+        !applied.stdout.contains(action::FRONT_PROXY_HANDOFF),
+        "a vintage re-stamp is not narrated: {}",
+        applied.stdout
+    );
+    assert_eq!(scene.pack_digests(), packs, "no pack re-rendered");
+    // … and still converged: the vintage line names the applied declaration.
+    assert_fragments_are_the_fresh_render(&scene, &edited);
+}
+
+/// The re-publish fork converges the derived tree like every other: a
+/// diverged watermark with a lagging fragment set takes the handoff along.
+#[test]
+fn front_proxy_republish_carries_the_handoff() {
+    let (scene, manifest) = front_proxy_scene();
+    assert!(scene.apply(&manifest).success);
+    let packs = scene.pack_digests();
+    plan_corpus::write_state_policy_mirror(&scene.out_dir(), "desktop", 6);
+    tamper_vhost(&scene);
+
+    let (drift, p) = preview(&scene, &manifest);
+    assert!(p.watermarks_diverge && p.front_proxy_handoff, "{drift}");
+    let applied = scene.apply(&manifest);
+    assert_honored(p, &drift, &applied);
+    assert!(
+        applied
+            .stdout
+            .contains(action::REPUBLISHING_ABOVE_THE_WATERMARKS)
+    );
+    assert!(applied.stdout.contains(action::FRONT_PROXY_HANDOFF));
+    assert_eq!(scene.pack_digests(), packs, "no pack re-rendered");
+    assert_eq!(scene.generation(), 7);
+    assert_fragments_are_the_fresh_render(&scene, &manifest);
+}
+
+// ---------------------------------------------------------------------------
+// The corpus — what a pack bakes in is identity-face.
+// ---------------------------------------------------------------------------
+
+/// A role flip changes what the pack bakes — the engine the node runs, its
+/// dial endpoint, its trust bundle. Diff promises the full render, apply
+/// re-renders every pack, and the flipped agent's node.toml carries its new
+/// role.
+#[test]
+fn role_flip_honors_the_full_render() {
+    let scene = Scene::new();
+    let base = scene.manifest_at(11434, 8080);
+    assert!(scene.apply(&base).success);
+    let packs = scene.pack_digests();
+
+    let flipped = scene.write_manifest(&plan_corpus::with_role_flip(
+        &plan_corpus::mesh_manifest_text("preview-contract", 11434, 8080),
+        11434,
+    ));
+    let (drift, p) = preview(&scene, &flipped);
+    assert!(
+        p.rerenders_every_pack,
+        "a role flip is an identity edit: {drift}"
+    );
+    assert!(!p.policy_only_fast_path, "{drift}");
+    let applied = scene.apply(&flipped);
+    assert_honored(p, &drift, &applied);
+    assert!(
+        !applied.stdout.contains(action::POLICY_ONLY_CHANGE),
+        "{}",
+        applied.stdout
+    );
+    assert!(applied.stdout.contains(action::APPLIED));
+    assert_ne!(scene.pack_digests(), packs, "every pack re-rendered");
+    let node = dist_text(&scene, "packs/agent-svc-host/node.toml");
+    assert!(
+        node.contains("[mesh]"),
+        "the flipped agent's pack bakes its new role: {node}"
+    );
+}
+
+/// A rule naming a peer in a workspace the agent did not trust yet grows
+/// its trust bundle: an identity edit, so the pack that must verify the
+/// peer is re-rendered with the anchor.
+#[test]
+fn new_trusted_workspace_honors_the_full_render() {
+    let scene = Scene::new();
+    let base = scene.manifest_at(11434, 8080);
+    assert!(scene.apply(&base).success);
+
+    let grown = scene.write_manifest(&plan_corpus::with_cross_workspace_peer(
+        &plan_corpus::mesh_manifest_text("preview-contract", 11434, 8080),
+        11434,
+    ));
+    let (drift, p) = preview(&scene, &grown);
+    assert!(
+        p.rerenders_every_pack,
+        "a new trusted workspace is an identity edit: {drift}"
+    );
+    assert!(!p.policy_only_fast_path, "{drift}");
+    let applied = scene.apply(&grown);
+    assert_honored(p, &drift, &applied);
+    assert!(!applied.stdout.contains(action::POLICY_ONLY_CHANGE));
+    let bundle = dist_text(&scene, "packs/agent-leo-mesh/trust/bundle.toml");
+    assert!(
+        bundle.contains("workspace/other"),
+        "the trust bundle anchors the new peer workspace: {bundle}"
+    );
+}
+
+/// A pack whose node.toml bakes a role the declaration does not give the
+/// node is not applied, whatever the bookkeeping remembers: both faces
+/// name it, apply re-renders, and the pack takes its declared role.
+#[test]
+fn stale_baked_role_names_the_tree_and_rerenders() {
+    let scene = Scene::new();
+    let manifest = scene.manifest_at(11434, 8080);
+    assert!(scene.apply(&manifest).success);
+    let node_toml = scene.out_dir().join("packs/agent-home-win/node.toml");
+    let baked = std::fs::read_to_string(&node_toml).unwrap();
+    assert!(baked.contains("[mesh]"), "fixture: the agent is mesh-role");
+    std::fs::write(
+        &node_toml,
+        plan_corpus::without_toml_section(&baked, "[mesh]"),
+    )
+    .unwrap();
+
+    let (drift, p) = preview(&scene, &manifest);
+    assert!(
+        p.pack_tree_stale && p.rerenders_every_pack,
+        "a baked role the declaration left behind is a stale tree: {drift}"
+    );
+    assert!(
+        drift.contains("node.toml bakes the expose role but the declaration gives it mesh rules"),
+        "{drift}"
+    );
+    let applied = scene.apply(&manifest);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::RERENDERING_AND_PUBLISHING));
+    assert!(dist_text(&scene, "packs/agent-home-win/node.toml").contains("[mesh]"));
+    assert_eq!(
+        scene.generation(),
+        2,
+        "the re-render mints above the watermarks"
+    );
+}
+
+/// A pack whose trust bundle lacks a workspace the declared rules peer
+/// with is not applied: the node could not verify the peer the signed
+/// policy authorizes.
+#[test]
+fn stale_trust_scope_names_the_tree_and_rerenders() {
+    let scene = Scene::new();
+    let manifest = scene.write_manifest(&plan_corpus::with_cross_workspace_peer(
+        &plan_corpus::mesh_manifest_text("preview-contract", 11434, 8080),
+        11434,
+    ));
+    assert!(scene.apply(&manifest).success);
+    let bundle = scene
+        .out_dir()
+        .join("packs/agent-leo-mesh/trust/bundle.toml");
+    let baked = std::fs::read_to_string(&bundle).unwrap();
+    assert!(
+        baked.contains("workspace/other"),
+        "fixture: the anchor is rendered"
+    );
+    let mut shrunk = String::new();
+    for line in baked
+        .lines()
+        .filter(|line| !line.contains("workspace/other"))
+    {
+        shrunk.push_str(line);
+        shrunk.push('\n');
+    }
+    std::fs::write(&bundle, shrunk).unwrap();
+
+    let (drift, p) = preview(&scene, &manifest);
+    assert!(
+        p.pack_tree_stale && p.rerenders_every_pack,
+        "a trust scope behind the declaration is a stale tree: {drift}"
+    );
+    assert!(
+        drift.contains(
+            "its trust bundle lacks the workspace issuer(s) the declared rules peer with (other)"
+        ),
+        "{drift}"
+    );
+    let applied = scene.apply(&manifest);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::RERENDERING_AND_PUBLISHING));
+    assert!(
+        dist_text(&scene, "packs/agent-leo-mesh/trust/bundle.toml").contains("workspace/other")
+    );
+}
+
+/// The other direction of a trust scope behind the declaration: a pack
+/// whose bundle still anchors a workspace no declared rule peers with.
+/// Named the same way — the tree is not applied until the bundle matches.
+#[test]
+fn stale_trust_scope_with_a_stray_anchor_names_the_tree() {
+    let scene = Scene::new();
+    let manifest = scene.manifest_at(11434, 8080);
+    assert!(scene.apply(&manifest).success);
+    let bundle = scene
+        .out_dir()
+        .join("packs/agent-home-win/trust/bundle.toml");
+    let baked = std::fs::read_to_string(&bundle).unwrap();
+    std::fs::write(
+        &bundle,
+        format!(
+            "{baked}\"workspace/ghost\" = \"sha256:{hex}\"\n",
+            hex = "0".repeat(64)
+        ),
+    )
+    .unwrap();
+
+    let (drift, p) = preview(&scene, &manifest);
+    assert!(p.pack_tree_stale && p.rerenders_every_pack, "{drift}");
+    assert!(
+        drift.contains("and anchors issuers no declared rule peers with (ghost)"),
+        "{drift}"
+    );
+    let applied = scene.apply(&manifest);
+    assert_honored(p, &drift, &applied);
+    assert!(applied.stdout.contains(action::RERENDERING_AND_PUBLISHING));
+    assert!(
+        !dist_text(&scene, "packs/agent-home-win/trust/bundle.toml").contains("workspace/ghost"),
+        "the re-render drops the stray anchor"
     );
 }

@@ -21,8 +21,15 @@
 # timers: idle timeouts, heartbeats, breaker cooldowns — the 2026-10-11
 # starvation backlog). On constrained runners (<= 2 cores) the mesh stage
 # caps nextest to one test at a time — wall-clock traded for isolation, so
-# starved-runner flakes stop moving budgets. Multi-core dev machines (and
-# the export-parity run on them) keep the default jobs = cores.
+# starved-runner flakes stop moving budgets. Multi-core dev machines keep
+# the default jobs = cores. The export-parity run does NOT: parity's
+# contract is "the public tree passes its own CI job", and that job's real
+# shape is a small 2–4 vCPU runner — full dev-machine parallelism is a
+# HARSHER environment than the contract covers and produced parity-only
+# flakes CI can never reproduce (2026-11-08 backlog). export_public.sh
+# therefore sets INTERFLOW_TEST_JOBS=3 (CI-job-equivalent concurrency, the
+# empirically proven profile across the v0.12.0 cutting session) for the
+# parity invocation.
 #
 # The ambient-proxy stage is an environment-class enforcement leg, not a
 # feature test: it re-runs the identity-plane crates (registrar + renewal
@@ -75,6 +82,17 @@ if [ "$(cpu_count)" -gt 0 ] && [ "$(cpu_count)" -le 2 ]; then
   MESH_JOBS_FLAG="--jobs 1"
 fi
 
+# Optional nextest concurrency override (applies to every nextest stage).
+# Deliberately a -j FLAG, not a NEXTEST_TEST_THREADS export: any NEXTEST_*
+# env var would satisfy testkit's assert_nextest_runner detection for
+# libtest children in the same environment (crates/testkit/src/lib.rs).
+# The <= 2-core mesh serial ruling above takes precedence when it applies
+# (the conditions are mutually exclusive, so the two flags never coexist).
+TEST_JOBS_FLAG=""
+if [ -n "${INTERFLOW_TEST_JOBS:-}" ] && [ -z "$MESH_JOBS_FLAG" ]; then
+  TEST_JOBS_FLAG="-j ${INTERFLOW_TEST_JOBS}"
+fi
+
 # Mirror the workflow job environment.
 export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
@@ -98,7 +116,8 @@ if [ -z "${INTERFLOW_PEBBLE:-}" ]; then
   SELF_STARTED_PEBBLE=1
 elif [ -z "${INTERFLOW_PEBBLE_CA:-}" ]; then
   # Service container given without a trust-anchor path: extract it.
-  export INTERFLOW_PEBBLE_CA="$(bash "$HERE/acme-pebble.sh" ca)"
+  INTERFLOW_PEBBLE_CA="$(bash "$HERE/acme-pebble.sh" ca)"
+  export INTERFLOW_PEBBLE_CA
 fi
 
 # One test stage. Local: banner + direct output. GitHub: quiet log + error
@@ -112,16 +131,32 @@ _stage_impl() {
   shift
   if [ -z "${GITHUB_ACTIONS:-}" ]; then
     echo "==> ${label}"
+    set +e
     "$@"
-    return
+    local rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+      # Tail-proof failure marker: `set -e` exits the script right after
+      # this, and an operator tailing a long parity log loses the stage
+      # banner printed at the top — the failure must carry its own stage
+      # label (2026-11-08 backlog: both parity post-mortems lost the
+      # stage/test context to a `| tail`).
+      echo "!! FAILED stage: ${label} (failing tests above)" >&2
+    fi
+    return "$rc"
   fi
   set +e
-  "$@" >/tmp/t.log 2>&1
-  local rc=$?
+  # tee, not redirect: the full stage output belongs in the job log (the
+  # header has always said "tees to a log"; the former >/tmp/t.log form
+  # left the raw output unreachable outside the 12-line annotations).
+  "$@" 2>&1 | tee /tmp/t.log
+  local rc=${PIPESTATUS[0]}
   set -e
   if [ "$rc" -ne 0 ]; then
+    # Best-effort annotation: `|| true` keeps a no-match grep (pipefail
+    # would surface status 1) from masking the stage's real exit status.
     grep -E 'FAIL |FAILED|panicked at|^failures:' -A2 /tmp/t.log | head -12 | sed 's/^ *//' |
-      while read -r l; do [ -n "$l" ] && echo "::error::${label}: $l"; done
+      while read -r l; do [ -n "$l" ] && echo "::error::${label}: $l"; done || true
   fi
   return "$rc"
 }
@@ -135,7 +170,10 @@ run_stage() { # libtest runner (doc tests)
 run_stage_next() { # cargo-nextest runner (everything else)
   local label="$1"
   shift
-  _stage_impl "$label" cargo nextest run "$@"
+  # $TEST_JOBS_FLAG intentionally unquoted: empty unless the caller set
+  # INTERFLOW_TEST_JOBS (see its block above for why flag, not env).
+  # shellcheck disable=SC2086
+  _stage_impl "$label" cargo nextest run "$@" $TEST_JOBS_FLAG
 }
 
 if want_stage lib; then

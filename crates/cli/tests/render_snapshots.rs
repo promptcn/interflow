@@ -15,7 +15,6 @@
 
 use interflow_cli::render;
 use interflow_identity::manifest::Manifest;
-use interflow_identity::pack::PackKind;
 use std::path::{Path, PathBuf};
 
 /// Expose topology (public domain → LAN services) behind a frontend proxy,
@@ -125,34 +124,19 @@ host = "asr.example.com"
 service = "main/desktop/asr"
 "#;
 
-/// Mirrors the artifact section of `plan::apply` (everything but the packs,
-/// which carry issuance timestamps and are covered by the flow tests).
+/// Renders the derived tree exactly as `plan apply` does — one composition
+/// ([`render::derived_set`]), so a golden tree locks what apply writes,
+/// never a hand-kept mirror of it. The packs are not rendered here: they
+/// carry issuance timestamps and are covered by the flow tests.
 fn write_artifacts(manifest: &Manifest, manifest_text: &str, out: &Path) {
     let manifest_sha = interflow_util::sha256_hex(manifest_text.as_bytes());
-    let mut nodes: Vec<(PackKind, String, bool)> = Vec::new();
-    for node in manifest.mesh.hub.keys() {
-        nodes.push((PackKind::Hub, node.clone(), true));
+    for file in render::derived_set(manifest, &manifest_sha).expect("derived tree renders") {
+        let path = out.join(file.rel());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent directory");
+        }
+        std::fs::write(&path, &file.body).expect("derived file writes");
     }
-    for node in manifest.ingress.keys() {
-        nodes.push((PackKind::Ingress, node.clone(), false));
-    }
-    for node in manifest.agent.keys() {
-        nodes.push((
-            PackKind::Agent,
-            node.clone(),
-            manifest.agent_has_mesh_role(node),
-        ));
-    }
-    for (kind, node, mesh_role) in nodes {
-        render::write_node_unit(out, kind, &node, mesh_role, render::DEFAULT_INSTALL_ROOT)
-            .expect("node unit renders");
-    }
-    if render::has_registrar(manifest) {
-        render::write_registrar_unit(out, manifest, render::DEFAULT_INSTALL_ROOT, &manifest_sha)
-            .expect("registrar unit renders");
-    }
-    render::write_nginx_fragments(out, manifest, &manifest_sha).expect("nginx fragments render");
-    render::write_install_sh(out, manifest, &manifest_sha).expect("install.sh renders");
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
@@ -183,7 +167,7 @@ fn copy_tree(from: &Path, to: &Path) {
 fn normalize_vintage(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("# rendered by interflow-cli ") {
+        if let Some(rest) = line.strip_prefix(render::VINTAGE_PREFIX) {
             out.push_str("# rendered by interflow-cli <BUILD_TAG>");
             if let Some((_, tail)) = rest.split_once(" from ") {
                 out.push_str(" from ");

@@ -39,3 +39,7 @@ address = "127.0.0.1:3000"
 [[route]]
 host = "app.example.com"
 service = "demo/lan-agent/web"
+# max_body_size = "25m"  # optional: the request-body ceiling this host's
+#                       # rendered vhost carries (nginx size syntax: digits
+#                       # with an optional k / m / g). Match the backend's
+#                       # own upload limit; unset renders the default, 100m.

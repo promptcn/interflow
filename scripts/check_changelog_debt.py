@@ -35,14 +35,17 @@ have (a bump in progress — commit it) are all failures, never passes.
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-HEADING_RE = re.compile(r"(?m)^## \[([^\]]+)\]")
+# The bump-commit lookup (and the git plumbing it needs) is shared with the
+# version contract's epoch rule: scripts/lib/changelog_history.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+from changelog_history import commit_introducing, git, top_version  # noqa: E402
+
 ENTRY_LINE_RE = re.compile(r"^\+\s*- \S")
 
 # Paths that are not product surfaces: touching them owes no changelog
@@ -87,43 +90,10 @@ def is_product_path(path: str) -> bool:
     return top not in PRODUCT_EXCLUDED_DIRS
 
 
-def git(root: Path, *args: str) -> str:
-    """Run git, returning stdout; an OSError/CalledProcessError propagates to
-    the caller's fail-closed handling."""
-    result = subprocess.run(
-        ["git", "-C", str(root), *args],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout
-
-
-def heading_count(text: str, version: str) -> int:
-    return len(re.findall(rf"(?m)^## \[{re.escape(version)}\]", text))
-
-
-def top_version(text: str) -> str | None:
-    versioned = [h for h in HEADING_RE.findall(text) if h.strip().lower() != "unreleased"]
-    return versioned[0] if versioned else None
-
-
 def find_bump_commit(root: Path, version: str) -> str | None:
-    """The newest commit where the '## [version]' heading went 0 -> 1."""
-    shas = git(root, "log", "--format=%H", "--", "CHANGELOG.md").split()
-    for sha in shas:
-        content = git(root, "show", f"{sha}:CHANGELOG.md")
-        if heading_count(content, version) < 1:
-            continue
-        parent = f"{sha}^"
-        try:
-            parent_content = git(root, "show", f"{parent}:CHANGELOG.md")
-        except RuntimeError:
-            parent_content = ""  # root commit, or parent predates the file
-        if heading_count(parent_content, version) == 0:
-            return sha
-    return None
+    """The newest commit where the '## [version]' heading went 0 -> 1
+    (scripts/lib/changelog_history.py owns the walk)."""
+    return commit_introducing(root, version)
 
 
 def check(root: Path) -> tuple[int, list[str]]:

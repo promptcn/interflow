@@ -530,8 +530,14 @@ pub struct HubState {
     pub tls_plane: SharedTlsPlane,
     /// Hot-reloadable runtime limits.
     pub limits: HubLimits,
-    /// Authentication rate limiter (None means disabled).
+    /// Authentication rate limiter (None means disabled). CONNECTION
+    /// level, IP-keyed: the handshake-flood duty.
     pub rate_limiter: Option<Arc<AuthRateLimiter>>,
+    /// The REQUEST-level limiter, identity-keyed (None means disabled):
+    /// past mTLS every caller is an authenticated principal, and keying
+    /// by identity gives each its own bucket — the loopback-shared-bucket
+    /// 429 fix (2026-11-29).
+    pub identity_rate_limiter: Option<Arc<interflow_core::security::IdentityRateLimiter>>,
     /// Active stream count per source agent (for `max_streams_per_agent`).
     pub stream_counts: SharedStreamCounts,
     /// Audit log sink (no-op in disabled mode).
@@ -587,6 +593,12 @@ pub struct HubState {
     /// the Prometheus face being enabled, and an upgrade-acceptance window
     /// is exactly "this number did not move".
     pub evicted_total: Arc<AtomicU64>,
+    /// Unix seconds of this process's start — the snapshot's restart
+    /// evidence. The lifetime-scoped counters (`evicted_total`, CRL
+    /// failures) reset with the process; a diff that sees them DECREASE
+    /// reads this field to say "counter reset by hub restart" instead of
+    /// misreading the reset as a steady window.
+    pub started_unix: i64,
     /// The stream-proposal queue (the kube-CSR-shaped self-service face);
     /// `None` when the hub carries no policy channel — proposals need a
     /// serving policy to validate against.
@@ -632,6 +644,28 @@ pub struct HubState {
     pub proxy_policy: Arc<interflow_core::security::ProxyProtocolPolicy>,
     /// Connection tracker (per-client + global caps).
     pub conn_tracker: Arc<ConnTracker>,
+    /// TLS handshake failure ledger (`hub::accept`): per effective IP, the
+    /// warn-once gate's keyed state upgraded into the observation face —
+    /// each row carries the current episode's cause, first/last failure
+    /// instants, the suppressed repeat count and the peer's cumulative
+    /// total, and RECOVERY IS A VISIBLE TRANSITION (the row is marked, its
+    /// evidence kept; the next failure warns fresh). The snapshot renders
+    /// it as `handshake_failures` so journal silence stays explainable —
+    /// "retired" vs "silenced" reads from one capture (2026-11-16: the
+    /// counter-only promise went to a dead recorder and a live loop was
+    /// judged retired for 19 hours). Without the warn-once half one
+    /// mis-anchored observer logs one WARN every ~20s forever (home-win,
+    /// 2026-11-13: 34,655 DecryptError lines in nine days, zero signal).
+    /// Bounded by construction: keyed by client IP, sheds concluded rows
+    /// first, wholesale reset as the last resort.
+    pub tls_handshake_failures: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                std::net::IpAddr,
+                crate::hub::accept::TlsHandshakeFailureEntry,
+            >,
+        >,
+    >,
     /// Background task group: connection-level tasks attach here so the
     /// shutdown drain waits for all of them to close out.
     pub tasks: TaskTracker,

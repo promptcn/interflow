@@ -6,7 +6,7 @@ resolver = "2"
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ license = "Apache-2.0"
 # Shared dependencies — declared once here; members inherit with `foo.workspace = true`
 # ============================================================================
 [workspace.dependencies]
+regex = "1.13"
 tokio = { version = "1.53", features = ["full"] }
 tokio-util = "0.7.19"
 serde = { version = "1.0", features = ["derive"] }
@@ -29,13 +30,20 @@ tar = "0.4"
 # Home-directory lookup for tilde expansion in config paths (core) and the
 # profile directory (expose)
 dirs = "6"
+# Unix process accounting for the doctor footer: getrusage by SCOPE — a
+# command's own peak RSS against the peak of the children it reaped, which
+# is what `/usr/bin/time -v` folds into one number (wait4 reports
+# RUSAGE_BOTH). Safe wrappers over the libc the tree already carries; the
+# workspace's no-unsafe invariant stays intact. Unix-only crate: members
+# take it under [target.'cfg(unix)'.dependencies].
+nix = { version = "0.31", default-features = false }
 # Cross-platform advisory file locks (flock / LockFileEx) — the audit
 # ledger's single-writer guard across processes
 fs2 = "0.4"
 # Machine-owned state storage (issuer bookkeeping db, GUI prefs db). Bundled
 # builds the bundled SQLite amalgamation via cc — the workspace's first C
 # dependency, exercised through the zig (musl) / xwin (windows) cross paths.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
 # Line diff for `plan diff` (declaration vs applied snapshot) — pure Rust.
 similar = "3.2"
 # ---- Cross-crate externals: one version decision per dependency, members
@@ -44,6 +52,9 @@ similar = "3.2"
 serde_json = "1.0.150"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+# GUI log-file layer: daily rotation + non-blocking writer. Only src-tauri
+# consumes it; declared here per the one-version-per-dependency rule.
+tracing-appender = "0.2"
 tempfile = "3"
 clap = { version = "4.6", features = ["derive"] }
 time = "0.3"
@@ -59,6 +70,7 @@ hyper-util = "0.1.20"
 http = "1.4"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 ipnetwork = "0.21.1"
+zeroize = "1.8"
 criterion = { version = "0.8", default-features = false, features = ["async_tokio"] }
 
 # Internal crates — path + version dual specs, declared once here so members
@@ -69,18 +81,18 @@ criterion = { version = "0.8", default-features = false, features = ["async_toki
 # is pinned to the workspace version by check_version_contract.py, so it
 # cannot drift the way the v0.11.0 bump's 39 stale member-manifest pins did
 # (fixed in c458728). scripts/bump_version.py moves it with every bump.
-interflow-buildinfo = { path = "crates/buildinfo", version = "0.12.0" }
-interflow-certs = { path = "crates/certs", version = "0.12.0" }
-interflow-cli = { path = "crates/cli", version = "0.12.0" }
-interflow-contract = { path = "crates/contract", version = "0.12.0" }
-interflow-core = { path = "crates/core", version = "0.12.0" }
-interflow-expose = { path = "crates/expose", version = "0.12.0" }
-interflow-identity = { path = "crates/identity", version = "0.12.0" }
-interflow-mesh = { path = "crates/mesh", version = "0.12.0" }
-interflow-registrar = { path = "crates/registrar", version = "0.12.0" }
-interflow-renewal = { path = "crates/renewal", version = "0.12.0" }
-interflow-testkit = { path = "crates/testkit", version = "0.12.0" }
-interflow-util = { path = "crates/util", version = "0.12.0" }
+interflow-buildinfo = { path = "crates/buildinfo", version = "0.13.0" }
+interflow-certs = { path = "crates/certs", version = "0.13.0" }
+interflow-cli = { path = "crates/cli", version = "0.13.0" }
+interflow-contract = { path = "crates/contract", version = "0.13.0" }
+interflow-core = { path = "crates/core", version = "0.13.0" }
+interflow-expose = { path = "crates/expose", version = "0.13.0" }
+interflow-identity = { path = "crates/identity", version = "0.13.0" }
+interflow-mesh = { path = "crates/mesh", version = "0.13.0" }
+interflow-registrar = { path = "crates/registrar", version = "0.13.0" }
+interflow-renewal = { path = "crates/renewal", version = "0.13.0" }
+interflow-testkit = { path = "crates/testkit", version = "0.13.0" }
+interflow-util = { path = "crates/util", version = "0.13.0" }
 
 # ============================================================================
 # Lints — applied uniformly via [workspace.lints]; sub-crates inherit with `[lints] workspace = true`

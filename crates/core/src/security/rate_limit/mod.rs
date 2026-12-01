@@ -12,6 +12,7 @@
 
 mod store;
 
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 
@@ -61,13 +62,13 @@ impl RateLimitScope {
 
 /// A keyed GCRA limiter over the bounded store: quota and decisions are
 /// governor's, keying and lifecycle are ours.
-struct KeyedLimiter<C: Clock = DefaultClock> {
-    inner: RateLimiter<ClientKey, BoundedStore<ClientKey, C>, C, NoOpMiddleware<C::Instant>>,
+struct KeyedLimiter<K: Hash + Eq + Clone, C: Clock = DefaultClock> {
+    inner: RateLimiter<K, BoundedStore<K, C>, C, NoOpMiddleware<C::Instant>>,
     /// The store's effective bound (the configured one after rounding).
     max_tracked: usize,
 }
 
-impl KeyedLimiter<DefaultClock> {
+impl KeyedLimiter<ClientKey, DefaultClock> {
     /// A limiter enforcing `quota` over at most `max_tracked` clients,
     /// reporting under `label`.
     fn new(quota: Quota, max_tracked: usize, label: &'static str) -> Self {
@@ -75,8 +76,8 @@ impl KeyedLimiter<DefaultClock> {
     }
 }
 
-impl<C: Clock + Clone> KeyedLimiter<C> {
-    /// [`Self::new`] on an injected clock — the test seam (a fake clock
+impl<K: Hash + Eq + Clone, C: Clock + Clone> KeyedLimiter<K, C> {
+    /// Construction on an injected clock — the test seam (a fake clock
     /// makes rotation and debt deterministic).
     fn with_clock(quota: Quota, max_tracked: usize, clock: C, label: &'static str) -> Self {
         let store = BoundedStore::new(quota, max_tracked, clock.clone(), label);
@@ -92,7 +93,16 @@ impl<C: Clock + Clone> KeyedLimiter<C> {
     const fn max_tracked_clients(&self) -> usize {
         self.max_tracked
     }
+}
 
+impl KeyedLimiter<String> {
+    /// A string-keyed limiter (the identity-keyed request gate).
+    fn keyed(quota: Quota, max_tracked: usize, label: &'static str) -> Self {
+        Self::with_clock(quota, max_tracked, DefaultClock::default(), label)
+    }
+}
+
+impl<C: Clock + Clone> KeyedLimiter<ClientKey, C> {
     /// Whether one event from `ip` is within quota.
     fn check(&self, ip: IpAddr) -> bool {
         self.inner.check_key(&ClientKey::from(ip)).is_ok()
@@ -104,10 +114,83 @@ impl<C: Clock + Clone> KeyedLimiter<C> {
     }
 }
 
+impl<C: Clock + Clone> KeyedLimiter<String, C> {
+    /// Whether one event from `identity` is within quota.
+    fn check_identity(&self, identity: &str) -> bool {
+        self.inner.check_key(&identity.to_owned()).is_ok()
+    }
+}
+
+/// The request-level, identity-keyed limiter — the layering half of the
+/// 2026-11-29 control-plane 429 fix
+///
+/// The connection-level gates stay IP-keyed (they guard the handshake
+/// flood, pre-identity); the REQUEST level sits past mTLS, where every
+/// caller is an authenticated principal — keying it by identity gives
+/// each principal its own bucket. Keying by IP there instead shared one
+/// bucket across every same-IP caller: the edge's loopback self-dials
+/// (no PROXY-protocol preamble) all landed in one `127.0.0.1` bucket
+/// whose 30/min quota sat BELOW the principals' combined steady demand
+/// (~26/min of control reports each + stream establishment), producing
+/// five months of clustered 429s.
+///
+/// The quota default reflects the key's precision, the §11.24 precedent
+/// (when the edge's new-connection key became the real client, its
+/// 30/min default rose to 600): one identity's legitimate envelope is
+/// ~26 control reports/min plus stream establishment bursts — 600/min
+/// leaves generous headroom while still throttling a runaway principal.
+pub struct IdentityRateLimiter {
+    quota: u32,
+    inner: KeyedLimiter<String>,
+}
+
+impl IdentityRateLimiter {
+    /// Constructs an identity-keyed limiter allowing
+    /// `per_identity_per_minute` per minute. 0 means disabled
+    /// ([`Self::check`] always returns true — construction returns `None`).
+    #[must_use]
+    pub fn new(per_identity_per_minute: u32) -> Option<Self> {
+        if per_identity_per_minute == 0 {
+            return None;
+        }
+        let nz = NonZeroU32::new(per_identity_per_minute)?;
+        Some(Self {
+            quota: per_identity_per_minute,
+            inner: KeyedLimiter::keyed(Quota::per_minute(nz), MAX_TRACKED_CLIENTS, "hub_identity"),
+        })
+    }
+
+    /// The configured per-identity-per-minute quota.
+    #[must_use]
+    pub const fn quota(&self) -> u32 {
+        self.quota
+    }
+
+    /// The `Retry-After` this quota implies: the whole burst is the
+    /// per-minute quota, so the longest wait for the next token is one
+    /// refill interval — `60 / quota` seconds, at least 1.
+    #[must_use]
+    pub const fn retry_after_secs(&self) -> u64 {
+        // u64::from is not const-callable on this toolchain; the widening
+        // is exact either way.
+        let quota = self.quota as u64;
+        let quota = if quota == 0 { 1 } else { quota };
+        let secs = 60 / quota;
+        if secs < 1 { 1 } else { secs }
+    }
+
+    /// Checks whether `identity` is still within quota. Returns `false`
+    /// to mean over-limit, reject.
+    #[must_use]
+    pub fn check(&self, identity: &str) -> bool {
+        self.inner.check_identity(identity)
+    }
+}
+
 /// Per-client rate limiter for the hub and the edge's public entrances.
 pub struct AuthRateLimiter {
     quota: u32,
-    inner: KeyedLimiter,
+    inner: KeyedLimiter<ClientKey>,
 }
 
 impl AuthRateLimiter {
@@ -176,8 +259,8 @@ impl AuthRateLimiter {
 /// deterministically rejected (governor's `NotEnoughCapacity` — the burst
 /// capacity can never hold it), not "wait for refill".
 pub struct UdpIngressLimiter {
-    packets: Option<KeyedLimiter>,
-    bytes: Option<KeyedLimiter>,
+    packets: Option<KeyedLimiter<ClientKey>>,
+    bytes: Option<KeyedLimiter<ClientKey>>,
 }
 
 impl UdpIngressLimiter {

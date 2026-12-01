@@ -117,7 +117,7 @@ pub struct StageReport {
 /// one `install.sh`, one `stage-manifest.json`, and the deterministic
 /// tar+sha256 pair beside the tree. See the [module docs](self) for the
 /// gates.
-pub fn stage(opts: &StageOptions) -> Result<StageReport> {
+pub async fn stage(opts: &StageOptions) -> Result<StageReport> {
     let hosts = resolve_hosts(opts)?;
     let face = ReadFace::load(&opts.manifest, &opts.issuer)?;
     let manifest = &face.manifest;
@@ -138,7 +138,8 @@ pub fn stage(opts: &StageOptions) -> Result<StageReport> {
     // executes, read with no hub dial. Only the full-render fork refuses:
     // it is the one fork that changes pack bytes. The fork is the
     // manifest's, so one decision covers every staged node.
-    let (fork, _) = classify_fork(&face.inputs(&opts.issuer, &opts.out), || None)?;
+    let gate = classify_fork(&face.inputs(&opts.issuer, &opts.out), || async { None }).await?;
+    let fork = gate.fork;
     let mut lines = Vec::new();
     match &fork {
         ApplyFork::FullRender(reason) => return Err(refuse_full_render(&nodes, reason)),
@@ -169,9 +170,11 @@ pub fn stage(opts: &StageOptions) -> Result<StageReport> {
     // The nginx fragments — rendered fresh by THIS build from the CURRENT
     // declaration (never copied from dist, whose renderer vintage may lag
     // this CLI by any number of versions). The union of the staged ingress
-    // nodes' vhosts plus the shared set, once; the dist copies are compared
-    // and any lag is named: dist's role here is apply's record, not the
-    // material source.
+    // nodes' vhosts plus the shared set, once. Dist's role here is apply's
+    // record, not the material source — and the gate's reading of the
+    // derived tree says how far that record lags: the same probe diff
+    // narrates from and apply converges on, so the sentinel's "the next
+    // apply refreshes dist" is the gate's own promise, not a guess.
     let manifest_sha = face.manifest_sha256();
     let ingress_nodes: Vec<String> = nodes
         .iter()
@@ -180,19 +183,16 @@ pub fn stage(opts: &StageOptions) -> Result<StageReport> {
         .collect();
     let fragments =
         if !ingress_nodes.is_empty() && manifest.public_tls.mode == PublicTlsMode::FrontendProxy {
-            let set = render::nginx_fragment_set(manifest, &manifest_sha, Some(&ingress_nodes))?;
-            let drifted: Vec<String> = set
-                .iter()
-                .filter(|piece| {
-                    std::fs::read(opts.out.join(&piece.rel))
-                        .map_or(true, |bytes| bytes != piece.body.as_bytes())
-                })
-                .map(|piece| piece.rel.clone())
+            let lagging: Vec<String> = gate
+                .derived
+                .nginx_lagging()
+                .into_iter()
+                .map(str::to_owned)
                 .collect();
-            if !drifted.is_empty() {
-                lines.push(narration::stage_fragments_re_rendered(&drifted));
+            if !lagging.is_empty() {
+                lines.push(narration::stage_fragments_re_rendered(&lagging));
             }
-            set
+            render::nginx_fragment_set(manifest, &manifest_sha, Some(&ingress_nodes))?
         } else {
             Vec::new()
         };
@@ -429,9 +429,10 @@ fn build_tree(
     // the current declaration), written at their own relative paths.
     render::write_fragments(staging, fragments)?;
 
-    // install.sh — rendered fresh from the manifest (a pure function; on
-    // the staged fork it is byte-identical to the copy in dist), so the
-    // shipped script always carries the current fail-closed semantics.
+    // install.sh — rendered fresh from the manifest (a pure function — the
+    // same body every apply converges dist's copy onto, so the two agree
+    // wherever the declaration is applied), so the shipped script always
+    // carries the current fail-closed semantics.
     render::write_install_sh(staging, manifest, manifest_sha)?;
 
     // The staging manifest itself — every file, sha256 each, sorted,

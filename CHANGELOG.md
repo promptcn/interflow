@@ -14,6 +14,669 @@ the first public release carrying this changelog.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-01
+
+### Added
+
+- CLI: `doctor journal [--since -30m] [--unit <name>]… [--first-seen-since
+  <when>] [--max-journal-bytes <n>] [--noise <file>] [--all-levels]
+  [--profile]` reads the host's unit journal once (`journalctl -o json`) and
+  aggregates WARN/ERROR lines by normalized message template, answering the
+  question every post-acceptance sweep actually asks: is this line NEW (first
+  seen inside the window — this batch's regression) or STOCK (present for
+  months, with the first-seen instant and the total count)? Exempt entries
+  ride a noise list: minimal code defaults (scanner TLS handshakes,
+  superseded re-registrations) plus the operator's
+  `~/.config/interflow/journal-noise.toml` (`[[noise]]` blocks with `label`
+  + `pattern`; `ignore_defaults = true` replaces the defaults).
+  `--all-levels` lifts the default warning-and-worse gate;
+  `--first-seen-since` bounds the lookback behind the first-seen/total stats
+  (default: the whole journal, exact origins) and `--max-journal-bytes`
+  (default 2 GiB) makes a runaway journal self-fail with a prescription
+  instead of being killed by the host's OOM killer; `--profile` adds a
+  four-stage wall-time and row-form breakdown (`read` / `parse` /
+  `normalize` / `fold`, plus plain / escaped / byte-array / dropped counts)
+  with zero overhead when disabled. Unparseable or incomplete rows are never
+  dropped silently: the parser classifies every non-foldable row into a typed
+  reason (`malformed-json`, `unsupported-message`, `missing-message`,
+  `empty-message`, `missing-timestamp`, `invalid-timestamp`) before the level
+  gate, so `scanned == parsed + dropped` holds identically under the default
+  gate and `--all-levels`; the footer reports `scanned N journal lines
+  (parsed P, dropped D · X MB) in Ys`, and whenever `D > 0` prints `⚠ D
+  row(s) were not folded (<kind ×n>, …) — they are invisible to NEW/STOCK`
+  beside an inspection `journalctl` command for the active `--unit` filter
+  (an all-dropped stream is never misreported as all-info). `doctor link
+  --upgrade-check` closes with a one-line pointer to the face — the hand-run
+  `journalctl | grep` that caught what green verdicts missed twice on
+  2026-11-29 is now a named step.
+- CLI: `doctor link --upgrade-check` accepts `--probe-offsets <a,b,c>` —
+  three non-decreasing second offsets, each ≤ 180, defaulting to the
+  production 0/+60/+180 triple. Narrowing the acceptance window (a
+  quick check, a test) is now a deliberate, named choice instead of an
+  unshrinkable wait.
+- CLI: `interflow-cli upgrade gui --dmg … --agent …` — the macOS
+  counterpart of the Windows installer's finish-page Run checkbox: quit
+  the old GUI (graceful — engines down, start intent preserved) → swap
+  the `.app` from the DMG → relaunch (nodes auto-resume per persisted
+  start intent) → bounded-wait the leg's re-registration with the build
+  tag the bundled binary itself embeds (read from the image, so a stale
+  or ambiguous image cannot pass the gate). The exit code is the
+  acceptance: a leg that never comes back is named, not silenced —
+  "remember to reopen the GUI" lives in the tool, not in the operator.
+  `--dry-run` prints the plan and touches nothing. The new
+  `just upgrade-gui` recipe resolves the staged DMG from `just dmg` by
+  its exact tauri-generated name (single-sourced with build-dmg.sh in
+  `scripts/lib/staged_dmg.sh`).
+- CLI: the deployment tree `upgrade gui` acts on resolves itself instead
+  of defaulting `--manifest`/`--issuer` to CWD-relative paths. An
+  optional positional deployment root (e.g.
+  `just upgrade-gui ~/interflow-deployments/<realm> --agent <name>`)
+  hands the tree's `interflow.toml`/`issuer/` on as absolute paths;
+  without it the tree resolves from the current directory outward, then
+  by a roster fact — the pin is the named agent: the one discovered tree
+  whose manifest roster declares that agent (bare or `workspace/`-qualified,
+  matched by the same rule `status wait` reads), and the plan says so
+  ("resolved from roster: declared in <tree>"). Zero or multiple declarers
+  are judgment errors that name the candidates (or their absence), never a
+  guess and never a fall-through to the single-tree rung below; a missing
+  `--agent` is refused with the tree's own legs listed. The plan says which
+  tree resolved and from where. Previously the recipe's adapter script
+  `cd`'d to the repo root before invoking the CLI, which made those
+  CWD-relative defaults unbeatable: the command's first run always died on
+  a not-found manifest, and the operator had to hand-assemble three paths to
+  get around it. The adapter now owns only the repo layout (the staged DMG's
+  exact name) and no longer moves the working directory; the
+  tree-resolution vocabulary lives beside the deployment-folder probes the
+  GUI already shares. The roster question is owned by `interflow-identity`:
+  a section-scoped reading of the `[agent]` table whose entries deserialize
+  as `AgentConfig` (one definition of the entry shape, lenient to newer
+  unrelated sections, cross-locked to the strict manifest parse by tests),
+  and the bare/qualified naming rule is one shared predicate that
+  `status wait` and tree resolution both call.
+- CLI: `interflow-cli status wait --agent … --build …` — the bounded leg
+  gate as its own surface, usable for any leg after `node install` on a
+  server: poll until the named leg is online carrying the expected
+  build; a timeout exits non-zero naming the leg and its last reading
+  (bare names that collide across workspaces are reported, not silently
+  first-matched). `--manifest`/`--issuer` are optional and, unpassed,
+  resolve the tree the same way (CWD outward, then the roster's unique
+  declaration).
+- CLI/GUI: `interflow-cli deployment forget <path>` and its GUI twin —
+  the explicit local inverse of open/import for a machine's copy of a
+  deployment (symmetric with `node retire` as install's inverse). The
+  folder is ARCHIVED, never deleted: renamed to
+  `.retired-<name>-<YYYY-MM-DDTHHMMSS>` beside itself (an atomic
+  same-filesystem rename; under the deployments root that is exactly
+  `~/interflow-deployments/.retired-…`), so regret is moving the folder
+  back and the entry reappears. Discovery skips dot-prefixed entries
+  (an archived folder still contains its manifest, so the shape alone
+  would re-list what was just retired) and no longer lets a pack inside
+  an archive claim a node; opening a `.retired-*` folder through the GUI
+  Open door is refused with the regret path named. When the forgotten
+  copy is the open scope, the close rides the same action — the tree's
+  watcher stopped with its in-flight cycle joined, remembered current
+  cleared, tray refreshed (the watcher quiets BEFORE the rename: a
+  Windows rename needs a handle-free tree; a rename failure leaves the
+  remembered current standing). Sealed imports, managed
+  packs and running nodes are untouched by construction.
+- A tree that reads as the operator's source original (an issuer store
+  with a configured backup) is refused without an explicit escalation:
+  the CLI names `--allow-operator` (the `--allow-downgrade` discipline);
+  the GUI confirm flow escalates to a second, danger-toned dialog in the
+  user's language before passing the same flag. The guard is enforced in
+  the shared core, so both faces pass through the same door.
+- Machine roles, first-class: every `deployment_list` row now carries
+  `role` — `operator` (issuer + configured backup), `participant`
+  (packs, no issuer), `stranded` (everything else issuer-less, e.g. the
+  self-minted dead-anchor shape) — inferred from pure disk shape by the
+  shared core, with an observation override: the machine's latest hub
+  verdict is now recorded in app state (the watcher writes each cycle,
+  the fleet read writes each dial), and a recorded trust-mismatch
+  against a folder strands it regardless of disk shape, without
+  `deployment_list` dialing anything. The GUI switcher and onboarding
+  rows render the role as a badge (product vocabulary, localized
+  judgment basis on hover) with the stranded form carrying a lit exit
+  action.
+- Diagnosis-prescription pairing: the fleet page's trust-mismatch banner
+  gains "Remove this copy & go node-mode" (forget the open scope; the
+  shell then flips to node-mode or the import door on its own), and the
+  never-configured banner and overview hint gain a direct "Import a node
+  pack…" action (one shared dialog at the app level). Unreachable and
+  material-unusable keep their plain sentences — their cures are
+  hub-side or restore-side, never a button away.
+- Retirement narrative, backend-born: `.retired-*` archives under the
+  deployments root are narrated once at startup (new
+  `deployment_retired` notice kind, dismissal keyed on the archive's own
+  name — the event, never a format epoch; moving the folder back makes
+  the notice's source disappear). The immediate receipt in the switcher
+  states where the copy went and how to regret.
+
+### Changed
+
+- identity (breaking): `.iflowpack` sealed packs and `issuer-*` store checkpoints are
+  now IFSEAL containers (magic `IFSEAL1`, versioned in the magic; HPKE
+  file-key stanzas + ChaCha20-Poly1305 payload; scrypt stanza carries its
+  salt and parameters). Backup checkpoints are named `issuer-*.ifseal`
+  (legacy `issuer-*.age` files stay listed and retention-prunable, but
+  opening one refuses with a legacy-format error pointing at a
+  pre-envelope release). Backup identities are now `ifseal1-sk-…` /
+  `ifseal1-pk-…` strings — re-run `backup init` with a fresh identity when
+  you deploy this release; checkpoints written by older releases remain
+  readable only by them. Sealed packs are rebuilt per release anyway —
+  re-seal with `pack publish` before distributing. The envelope code is
+  zero-copy on open and zeroizes the file key on scope exit.
+- CLI: `node install` restarts the units its cross-unit disk-swap
+  detection names — the DEFAULT now, because a unit on a swapped disk
+  has no reason to keep running the old bytes and every finding since
+  the detection's first deployment was acted on by hand.
+  `--no-restart-units` is the explicit opt-out (findings print with the
+  exact restart commands); `--restart-units` remains accepted as a
+  no-op for command history.
+- CLI: `node install` restates the engine's own boot narration — the
+  `serving policy gen N` line (already in the journal when systemd
+  returns ready) and the `watcher armed … build=… watermark=…` line,
+  waiting up to 15 s for the watcher's first tick, which trails ready
+  by one watch interval. The operator's immediate
+  `journalctl | grep build=` used to miss it every time; the
+  same-batch machine check is now part of the install's own output. A
+  journal that cannot be read degrades to a check-later hint, never a
+  failure.
+- scripts: `upgrade-gui.sh` execs `target/release/interflow-cli` directly
+  instead of `cargo run --release --locked`. Same-origin between the
+  swapping CLI and the DMG is enforced by the CLI's own build-tag gate
+  (it compares the DMG's embedded tag with its own and refuses on
+  mismatch, naming both strings), so the compile added nothing but a
+  full rebuild whose fingerprint state depends on what ran before it —
+  `just dmg` → `just upgrade-gui` rebuilt every time (16m11s / 6m58s on
+  2026-11-29). A missing binary is a prescription, not a build trigger:
+  "build it first: cargo build --release --bin interflow-cli".
+- GUI: every quit path (tray Quit, Cmd+Q, an AppleScript `quit` — how
+  `upgrade gui` asks the app to step aside) funnels through one exit
+  drain: engines down with start intent preserved, final state events
+  flushed, then the process exits. Previously only tray Quit drained —
+  Cmd+Q hard-killed the process with engines mid-flight.
+- core/mesh/cli/gui: every subscriber assembly now runs for real against a
+  capture writer in CI and its output lines are shape-asserted — one
+  contract for all four faces: `[<N>]<RFC3339µs>  LEVEL  target: message`
+  (journal prefix only when `JOURNAL_STREAM` is connected, target always
+  present, ANSI only when the policy says so). Function-level formatter
+  tests prove the formatter works; ONLY these prove every call site still
+  gets what it wants — the class of bug where a public function was
+  correct but an assembly point silently lost a knob twice in one day.
+  The pack/CLI node assemblies (byte-identical twins) collapse into one
+  exported core constructor (`build_journal_subscriber`), the format
+  policy gains its parameterized form (`priority_prefixed_format_with`),
+  and the GUI's file face gets the same single-source treatment.
+  Mutation gates verified both ways: removing the shared event_format
+  fails to COMPILE (the constructor's return type names the wrapper);
+  forcing ANSI on turns the mesh/cli goldens red while core/gui stay
+  green; a dead knob before `event_format` leaves every golden green.
+- cli, ci: the `doctor journal` memory tests fold a committed sample of
+  real `journalctl -o json` rows — 155 rows from the production journal,
+  sanitized, 23–36 fields and 1–2.5 KB each — instead of hand-written
+  four-field rows of ~190 bytes, the fixture gap that let the same blind
+  spot through three times. A new `musl` CI job builds the CLI's unit
+  tests with the release toolchain and runs them on the production libc
+  (`scripts/musl-test.sh` runs the same executables in an amd64 alpine
+  container on a dev machine); the environment-axis contract gains the
+  `target-libc` axis.
+- Build: the Rust toolchain is pinned to an exact version
+  (`rust-toolchain.toml`, 1.99.1), and every CI job, the release builds
+  and the Docker image install that version from the file — the compiler
+  that passed CI is the compiler that ships. The Docker image's builder
+  moved from `rust:1.97` to the pinned version.
+
+### Fixed
+
+- cli: a frontend-proxy vhost now serves TLS 1.2 as well as 1.3. The
+  rendered fragment pinned `ssl_protocols TLSv1.3`, which refused every
+  client with no TLS 1.3 to offer — at the handshake, before any HTTP
+  existed. Third-party pushers are exactly such clients (Aliyun CAMS
+  pushes as Apache HttpClient 4.5.9 on Java 8u152, a build that
+  predates TLS 1.3), so their webhooks never reached the application
+  and nothing on that side could show why. 1.2 is admitted on the
+  vhost's terms only: the fragment now also renders `ssl_ciphers` —
+  six ECDHE + AES-GCM/ChaCha20 suites, forward secrecy and AEAD for
+  every 1.2 connection, where nginx's default `HIGH:!aNULL:!MD5` also
+  admits static-RSA key exchange and CBC. `plan apply` re-renders
+  `dist/nginx/`; swap the fragments and reload to take it. A
+  real-nginx protocol-version gate now holds all three properties by
+  handshake: a TLS 1.2-only visitor is served, a TLS 1.3-only visitor
+  is served, a TLS 1.2 handshake offering only CBC suites is refused.
+- CLI: every vhost rendered under `[public_tls] mode = "frontend-proxy"`
+  now carries a `client_max_body_size`, so uploads no longer fail with
+  `413` above 1 MB. The renderer used to emit no directive, leaving
+  nginx's own default of 1 MB in place: any larger upload was refused at
+  the front proxy, before it ever reached the tunnel, whatever the
+  backend accepted. An undeclared route renders `100m`; a route may
+  declare its own ceiling with `max_body_size` (nginx size syntax —
+  digits with an optional `k` / `m` / `g`), matched to the backend's
+  upload limit.
+- CLI: a `max_body_size` that is not a size, nginx's `0` ("no ceiling"),
+  or a ceiling declared under another public-TLS mode is refused when the
+  manifest is read — never at `nginx -t`. The ceiling is parsed once into
+  a typed value and reaches the nginx fragment only: it is never signed
+  into the policy or a Credential Pack, so editing it re-renders no pack.
+  `plan validate` states the ceiling each route will render, and a
+  respelling that keeps the value (`25M`, `25600K`) changes nothing that
+  is served.
+- CLI/GUI: the route dialog takes a route's `max_body_size` and the route
+  list shows it, the default marked as such. A form round-trip never
+  rewrites the operator's own spelling of an equal ceiling, and keeps the
+  comment beside it.
+- Tests: the rendered fragments are gated by a real nginx — `nginx -t`
+  over the whole set, and uploads through a live nginx in front of the
+  edge and an agent. A body above nginx's default passes at the declared
+  and at the default ceiling; one byte over is answered `413` without
+  reaching the backend. A further end-to-end test sends bodies up to
+  100 MiB through the tunnel itself. CI installs nginx so the nginx
+  gates run; they skip where the binary is absent. One existing
+  handshake-deadline test now polls its counter instead of reading it
+  once: the edge closes the stalled connection a moment before it
+  increments the counter, and under a loaded run the test could read in
+  between. The upload gate's log assertion tolerates the 413's teardown
+  aftermath by family — reset-by-peer, broken-pipe or connection-abort
+  while proxying — matched case-insensitively, because the errno text
+  nginx prints is capitalized and a case-sensitive match never fires.
+- CLI/GUI: `plan apply` now converges the derived tree — the systemd
+  units, the nginx fragment set and `install.sh` — on every fork, before
+  anything is minted. The policy-only fast path used to skip it entirely,
+  so under `[public_tls] mode = "frontend-proxy"` adding a public host
+  left the vhost fragments stale: policy and nodes were live, yet the
+  front proxy never received a `server` block for the new host and
+  nothing said so (the only way out was `--force-rerender`, which the GUI
+  cannot reach). These artifacts are a pure function of the declaration,
+  not identity material, so "no pack re-rendered, no identity re-signed"
+  now bounds the pack face only. A tree left stale before this change
+  heals on the next apply — an unchanged declaration no longer reports
+  "nothing to do" while the fragments lag.
+- CLI: when the fragment set the front proxy serves changes, `plan diff`
+  promises it and `plan apply` prints the handoff: the copy commands (the
+  glob form — `cp -r <dir> <existing dir>` nests the source directory on
+  the second run), `nginx -t && nginx -s reload`, and the `doctor
+  ingress` verification. A change that only re-stamps an artifact's
+  provenance line is written silently; a converged tree prints nothing
+  and rewrites nothing.
+- CLI: the managed directories `dist/nginx` and `dist/systemd` now follow
+  set semantics — a file the renderer named that the declaration no
+  longer renders is removed and named in the handoff. Files the renderer
+  does not name are never touched, and the deployed
+  `/etc/nginx/interflow` stays the operator's to reconcile with
+  `doctor ingress --nginx-dir`.
+- CLI/identity: the identity face now covers everything a pack bakes in.
+  An agent's role (expose or mesh — which engine the node runs, which
+  endpoint it dials) and the set of workspaces its trust bundle anchors
+  are derived from the mesh rule lists, so a role flip or a rule naming a
+  peer in a new workspace used to be classified as a policy-only edit:
+  the node kept its old-role pack, or held a signed authorization for a
+  peer it could not verify. Both are identity edits now and take the full
+  render. Two new pack-tree probes name a tree whose packs baked a role
+  or a trust scope the declaration left behind, so such a tree re-renders
+  on the next apply instead of serving the old shape.
+- GUI: the last-publish card states the front-proxy step on its own line
+  (a structured field on the apply report, never parsed from narration)
+  instead of summarizing the publish as "hot" alone.
+- identity: every pack write goes through one publish primitive — render
+  into staging, validate there, swap in whole. `plan apply` and
+  `rotate --out` used to rewrite a pack directory file by file with the
+  digest manifest last: for the whole write window the pack failed every
+  loader, a render that died midway left a live pack mixed old and new,
+  and a file the new render no longer issued (a departed workspace's
+  ingress credential) survived beside the new content, blessed into the
+  new manifest. A staged tree is built from scratch, an invalid one never
+  reaches its target, and the swap rolls back if its second rename fails.
+- identity/CLI: the node-local lineage travels whole across every
+  install. `node install`, the GUI's update and an in-place `rotate` now
+  carry the audit ledger (`audit.jsonl` and its rotated segments) to the
+  new install beside `state/`; it used to be buried in `.previous` and
+  deleted at the next swap.
+- CLI: `rotate --out` onto an existing pack replaces it atomically and
+  keeps the previous install as `<pack>.previous`; the output says so and
+  names the restart that adopts the new generation instead of the generic
+  distribution step. An existing directory that is not a pack is refused,
+  never replaced wholesale.
+- CLI: `node install` stops an active unit before the swap and starts it
+  after, so nothing reads or writes the directory while it is replaced.
+- renewal: the lifecycle loop takes the pack the node started on and
+  watches its directory against it. A pack replaced under a running node
+  (an in-place rotate, a full-render apply) used to be adopted silently
+  for the registrar, the trust anchors and the leaf TTL while the engine
+  kept its old material, and nothing said the node was behind its own
+  disk. The move is published on a pack-watch face and announced once;
+  until a restart the loop keeps serving the pack the engine runs. An
+  unreadable or foreign install still fails closed, naming the condition.
+- renewal: the loop's clean exit carries its reason — new credentials, or
+  a CRL update. The GUI used to report every restart as a renewal.
+- renewal: the offline tier checks expiry and its pack directory on the
+  same one-minute tick as the online loop instead of hourly; an expired
+  credential is refused within a minute.
+- identity: a `state/policy` bundle the loader rejects (older than the
+  embedded snapshot, or unverifiable) is reported as data instead of
+  being logged on every load. One standing condition used to be
+  re-announced every minute by the renewal loop and every five minutes by
+  the GUI; the lifecycle loop now logs it once per change, and the GUI's
+  policy face and `identity inspect` / `doctor` show it.
+- GUI: a running node whose pack directory moved on says so on its card —
+  the generation on disk, or that the same generation was re-rendered —
+  with an Apply action that validates the directory and restarts onto it.
+  A rollback is shown but never offered. Which pack a node is on is read
+  from the pack itself, so the card can no longer go stale after an
+  out-of-band change, and publishing no longer copies a node's own
+  directory onto itself.
+- identity/CLI: ownership is a typed, required argument of the publish
+  primitive (`Ownership`, beside `BackupPolicy`) and settles in staging
+  after the lineage carry. `sudo node install` used to chown the staged
+  tree before `publish()` — but the carry of `state/` and the audit
+  ledger runs inside the publish, so everything it copied (as root)
+  landed root-owned on the live tree: the hub's audit sink died on
+  EACCES at startup, with `state/policy` writes next in line. The settle
+  can no longer be ordered before the carry, and the system layout can
+  no longer publish without answering who owns the tree.
+- core: the audit sidecar-lock failure line is typed by errno — EACCES
+  names ownership ("belongs to another user; check the install tree's
+  ownership"), and only `WouldBlock` says "held by another writer". The
+  blanket wording sent the 2026-11-29 operator hunting a second writer
+  that did not exist.
+- mesh/CLI: `upgrade-check` sees the audit face. The hub snapshot
+  reports `audit_enabled` (additive, optional, no format-version bump)
+  and a sixth verdict line fails the acceptance when the hub's audit
+  chain is disabled — a green verdict beside a dead audit chain was the
+  false-acceptance shape of 2026-11-29.
+- CI: the uid fork is representable at last — a root-container job runs
+  the real system-layout `node install` and asserts the carried lineage
+  lands owned by the service user (file-by-file uid, plus the service
+  user's own write verdict on the audit sidecar lock — the exact face
+  the hub's EACCES died on).
+- identity: the SHA256SUMS reconciliation exempts operating-system
+  metadata by fixed name — `.DS_Store`, `._*` AppleDouble sidecars,
+  `Thumbs.db`, `desktop.ini` — files a desktop file browser drops into a
+  directory it merely displays. They are not issuer content and not a
+  tampering vector, but the 60-second lifecycle reload treated them as
+  corruption: browsing `dist/packs` in Finder killed a running node
+  within a minute (2026-11-29). The exemption is never silent — the
+  loaded pack carries what was ignored, and the renewal loop announces
+  it once per distinct set. Everything else unlisted still fails closed;
+  the exemption is four names, not "any dotfile" (`.previous` and
+  staging directories are dot-prefixed pack machinery).
+- GUI: node failure verdicts carry the full error source chain, not the
+  Display headline. A card that stops at "configuration error: credential
+  pack error" sent the operator log-diving for the one line naming the
+  file; the card and the log now both read
+  "…: credential pack file `.DS_Store` is absent from SHA256SUMS …".
+- mesh: the hub snapshot reports `process_started_unix` (additive,
+  optional, no format-version bump) — the direct restart evidence.
+- CLI: `status diff` and `upgrade-check`'s steady-window verdict name a
+  hub restart between the captures instead of misreading it. The
+  eviction counter is monotonic for the hub process's lifetime, so
+  `evictions 1 → 0` across an upgrade's own restart meant "the newer
+  picture is a younger process" — the diff printed a bogus reading (a
+  decrease labeled `steady window`) and stayed silent about the restart.
+  Now: `counter reset by hub restart` on the eviction line, a dedicated
+  `hub restarted between the captures` line (process-start evidence, or
+  the backwards counter on older hubs), and the verdict judges what the
+  post-restart process actually evicted.
+- core: audit segment names are collision-aware. Every process's chain
+  starts at sequence 1, so two process lifetimes sealing their ledgers
+  within the same second computed the SAME segment name and the second
+  rename buried the first's segment — one lifetime's audit records,
+  silently gone (found by the new cross-install replay test on its
+  first run; the production trigger is a sub-second restart loop). A
+  collision now appends an `r2`/`r3`… retry suffix; retention parsing
+  and segment ordering are unchanged.
+- core/mesh: the hub's REQUEST-level rate gate is keyed by mTLS identity
+  instead of the effective IP (the connection-level gates stay IP-keyed,
+  handshake-flood duty). The edge embeds the hub on loopback and its
+  per-workspace self-dials carry no PROXY preamble, so IP keying put
+  every principal in one 127.0.0.1 bucket whose 30/min quota sat below
+  their combined steady demand (~26 control reports/min each plus
+  stream establishment) — five months of clustered 429s on node-status,
+  stream-intent and liveness. New engine knob
+  `auth.identity_rate_limit_per_minute` (default 600; binary-swap
+  rollout, no pack re-render) sizes one principal's envelope, following
+  the quota-follows-key-precision precedent. The 429's `Retry-After` is
+  now derived from the quota's refill interval (was a hardcoded 60,
+  10-30× the real wait) and names the key in a hub-side warn.
+- mesh: the agent's three control-plane reporters and the liveness ping
+  respect `Retry-After` — a 429 spaces the next attempt by the hub's
+  own interval (announced once per pause/resume) and burns NO liveness
+  strike: the hub answered with a limit, the path did not go silent.
+  Net effect on a Mac reaching its own services through the tunnel:
+  strictly more headroom on both browser stream establishment (own
+  600/min identity bucket) and agent reporting — no tightening
+  anywhere.
+- cli: `doctor journal` no longer reads the unit journal into memory.
+  `journalctl -o json` output is now streamed line by line into the
+  template table (memory O(templates), never O(journal bytes)) — on a
+  1.9 GB host with a five-month journal the old whole-buffer read
+  peaked at 1.33 GB RSS and was OOM-killed. The `--since` window now
+  reaches the `journalctl` read itself via `--first-seen-since`
+  (lookback bounding the first-seen/total stats; default: the whole
+  journal, exact origins), and `--max-journal-bytes` (default 2 GiB)
+  makes a runaway journal self-fail with a prescription instead of
+  being killed by the host's OOM killer. All journalctl reads in the
+  CLI (the install-time boot narration included) now go through the
+  one streaming source.
+- cli: `doctor journal`'s scan footer reports time and memory by scope, so
+  a reading can no longer be misattributed. `/usr/bin/time -v` over a
+  five-month journal reports ~306 MB for the command — but `wait4` reports
+  `RUSAGE_BOTH`, so `time` prints the larger of the command and the
+  children it reaped: journalctl, mapping the journal files, peaks at
+  ~300 MB of file-backed page cache (0.8 MB anon) while the CLI itself
+  peaks at 6.5 MB (measured by polling `/proc/<pid>/status` during a full
+  scan). The footer now prints `peak RSS — this process 6.5 MB ·
+  journalctl 293.8 MB · a /usr/bin/time -v of this command reports the
+  larger of the two` and, on Unix, kernel-accounted CPU time the same way
+  (`CPU time — this process Xs · journalctl Ys`, `getrusage` with zero
+  per-row overhead — through the `nix` crate, the tree's first unix-only
+  direct dependency).
+- cli: two row shapes were missing from every template count and
+  first-seen — silently, since the face existed. A `MESSAGE` carrying a
+  quote, a backslash or a control character cannot be borrowed (1,059 in
+  the production journal), and `journalctl -o json` emits a MESSAGE as a
+  byte array when its text carries a control character other than tab or
+  newline — every engine line written before the ANSI policy fix (a third
+  of the rows in a production capture, 317 of 980). The fold now parses
+  every row form in one pass — a `DeserializeSeed` visitor reusing per-scan
+  byte and text scratch buffers, in-place timestamp/priority parsing,
+  slice-copy ANSI stripping and a 64 KiB stdout pipe `BufReader` — with
+  exact zero steady-state allocations on byte-array rows (914,232 → 1,969
+  allocations, −99.78%, on 100k production-shape rows under musl) and
+  −41% to −52% fold latency on the real-sample Criterion benchmark (now
+  wired into `just bench`). A byte-array MESSAGE decodes as its text with
+  the ANSI sequences stripped, so the colored row and the plain row of one
+  sentence fold into ONE template and first-seen holds across the two
+  eras. Those rows carry `PRIORITY=6` — the engines of that era wrote no
+  level prefix — so the default gate still leaves them out by design;
+  `--all-levels` readings and first-seen are what change.
+- cli: `host=` values now fold whole to `host=<host>` in the template
+  normalizer. The digit-eating pass (every run ≥ 1 digit → `<n>`, the face's
+  first normalizer) shredded scanner SNI domains into residue —
+  `xn--mnqs8dh4af1e.example` came back as `xn--mnqs<n>dh<n>af<n>e.com`, which
+  reads like a broken domain and made two distinct scanned hosts share a
+  mangled template. A key-tagged value is one variable: the whole token
+  folds (the `build=<build>` precedent), an IPv4 value keeps its richer
+  `host=<addr>[:<port>]` shape, and the key only matches at a token
+  boundary so `localhost=` never half-matches. The three scanner lines
+  from the report now collapse into one template; `strikes=<n>`,
+  `(tick #<n>)`, `429 Too Many Requests` normalization unchanged.
+- mesh: when the hub shuts down, the connected agents' connections close
+  because the hub closes its QUIC endpoint during the graceful drain —
+  those losses flowed back through the eviction funnel as
+  `quic_connection_closed` WARNs, counted in `evicted_total`, audited as
+  `AgentEvicted`, and every hub restart then listed two phantom NEW
+  templates in the default `doctor journal` run. A shutdown-window
+  departure is planned unavailability from the hub's side (the agent did
+  nothing wrong): it now takes the maintenance-departure treatment — INFO
+  line, its own `interflow_hub_agent_shutdown_departed` metric, its own
+  `ShutdownDeparture` audit kind, no eviction accounting. The shutdown
+  token (`HubState.shutdown`, cancelled before the drain starts) is the
+  flag; a `credential_revoked` in the same window stays a security event
+  and keeps the full eviction path. Real evictions (`timed out`,
+  `credential_revoked`) are unchanged: e2e_quic's eviction assertions and
+  the maintenance-exemption matrix hold.
+- identity/CLI: pack-internal config gained an evolution contract, closing
+  the incident where `metrics_listen` joined `node.toml` as an
+  always-required key — a new engine crash-looped 17 minutes on the
+  fleet's existing packs ("missing field") while the recovery re-render
+  left the local GUI's older engine refusing every Start ("unknown
+  field"). Optional scalars on the pack's TOML faces (`node.toml`,
+  `pack.toml`) now deserialize with a default: a pack without the key is
+  an older render and loads with the knob off — adding an optional field
+  is zero-migration, and rendered bytes are unchanged. Making a field
+  required stays a breaking change that must ride a `FORMAT_VERSION`
+  bump; census golden-set tests derive each struct's required-field set
+  from the serde definition itself (no hand-maintained lists) so quietly
+  dropping a default is red in CI. The old-engine direction stays
+  fail-closed by design; instead, `plan apply` and `rotate` now print a
+  version-skew verdict when the installed local GUI's engine predates
+  the render — "upgrade the local GUI first, then restart its legs" —
+  read from the bundle's embedded build tag, exactly-one-or-silent.
+- GUI: `deployment_forget` on Windows could fail with a bare
+  `IO error: 拒绝访问。 (os error 5)` — the archive rename ran while the
+  deployment's hub watcher was still mid-cycle, and a watcher cycle
+  holds the manifest/issuer files open inside the tree (Windows refuses
+  to rename a directory while any handle inside it exists; POSIX does
+  not, which is why the race was structurally invisible on macOS). The
+  order is now watcher-first everywhere it matters: the watcher is
+  matched BY ITS TREE, stopped through the new `Watcher::stop` (abort +
+  a 5s-budgeted join of the in-flight cycle), and only then does the
+  rename run. The same stop contract governs `hub_floor_watch_start`'s
+  pre-empt and `hub_floor_watch_stop` — a watcher leaves its app-state
+  slot only by a confirmed stop, and one that outlives the budget goes
+  back in with an honest "did not quiet down" error, so no unaccounted
+  cycle can hold a tree a later forget might rename (the
+  switch-then-forget variant of the same race).
+- CLI/GUI: the rename itself rides a bounded tolerance (200ms doubling,
+  ~3s ladder) for transient external holders — an antivirus scan, a sync
+  client — and a refusal that outlives it is the new
+  `InterflowError::Held` verdict carrying its prescription: retry, or
+  rename the folder to a `.retired-` prefix by hand (dot-prefixed
+  entries are invisible to discovery and opening). The GUI forget's
+  error face is a TYPED wire contract (`ForgetErrorDto`: kind + fully
+  localized cause/prescription + retryable), so the error dialog offers
+  Retry exactly when retrying is the prescription (locked tree, a
+  watcher that outlived its stop budget) and never on a guard refusal.
+- CI: the windows-smoke job gained the Node/dist toolchain and now
+  builds, lints (msvc clippy no longer excludes interflow-gui) and
+  tests the GUI crate on Windows — the locked-tree forget regression
+  (share-mode handle injection → TreeLocked verdict, retry ladder
+  exhausted) runs on the platform where it lives, closing the coverage
+  gap that let this race ship Mac-green.
+- GUI: control-plane buttons could stop responding permanently after
+  system sleep/wake cycles while the rest of the app stayed healthy. Root
+  cause (audit-corrected): each control call used to run on a dedicated
+  thread with its own throwaway tokio runtime; dropping that runtime
+  joins its blocking threads indefinitely, so one wedged post-sleep DNS
+  lookup hung the worker forever, and the caller's unbounded join consumed
+  one GUI worker thread per click. The control-plane call path is now
+  native async end to end (no per-call runtimes, no thread joins; hub
+  dials bounded by the existing mesh-layer timeouts), hub dials resolve
+  hostnames explicitly with a 5s named budget, every control call logs an
+  entry/completion pair naming the operation, endpoint and duration, and
+  the GUI additionally persists its log to a 7-day rotating file under the
+  local data dir so post-mortems no longer die with the process.
+- Tests: the GUI crate's test executable now runs on Windows. It imports
+  the common-controls v6 entry points through tao/wry, and the Windows
+  resource (the v6 manifest) was linked into the binary targets only —
+  without it the process died before `main` with
+  `STATUS_ENTRYPOINT_NOT_FOUND`, so `cargo test -p interflow-gui` could
+  not even list its tests there. `src-tauri/build.rs` now hands the
+  resource to every linking target of the crate exactly once — the
+  binaries keep icon, version info and manifest; the test harness gains
+  the manifest.
+
+### Security
+
+- Dependencies: RUSTSEC-2026-0620 is cleared from the tree, not exempted.
+  curve25519-dalek 4.1.3 (AVX-512 scalar-multiplication miscomputation on
+  attacker-chosen points) is gone. The signing path moved to the patched
+  line with ed25519-dalek 2.2.0 → 3.0.0 → curve25519-dalek 5.1.0 (the
+  identity call surface — ~15 sites across issuance, policy and pack-load —
+  compiles unchanged; the `rand_core` feature is dropped, 2.x carried it and
+  nothing used it, seed entropy comes from getrandom directly; getrandom
+  unifies on 0.4 across identity and registrar), and the remaining path
+  (x25519 through the sealed-pack/backup envelope) moved with it: the age
+  envelope is replaced by the in-house IFSEAL envelope on RFC 9180 HPKE
+  (hpke 0.15.2: DHKEM-X25519 + HKDF-SHA256 + ChaCha20-Poly1305, standard
+  construction with upstream test vectors — x25519-dalek 3.0.0 →
+  curve25519-dalek 5.1.0; scrypt for the passphrase stanza). Two deny.toml
+  exemptions retire because their paths left the tree entirely:
+  crypto-bigint (RUSTSEC-2026-0387, via age → p256) and basic-toml
+  (RUSTSEC-2026-0374, via age → fluent/i18n) — 59 transitive crates leave
+  the lock. `cargo deny check advisories` is green with no new exemption.
+- Dependencies: two RUSTSEC advisories disclosed against already-locked
+  versions, found red on a clean tree by a fresh advisory-db fetch (the
+  snapshot, not the code, decides this gate). Both are closed by
+  upgrading to the latest compatible release: url 2.5.8 → 2.5.9 (stack
+  overflow in `Url::origin()` on nested `blob:` URLs — reached through
+  reqwest in the renewal scheduler's HTTPS client and through the desktop
+  GUI's tauri stack) and cookie 0.18.2 → 0.18.3 (private-cookie nonces
+  could repeat across a `fork()` — reached only through the desktop GUI's
+  tauri stack; the fix draws nonces from the operating system).
+- Two unmaintained-class advisories have no fixed version to upgrade to
+  and are carried as documented deny.toml exemptions, each with its
+  removal condition. humantime is a direct dependency — the parser
+  behind the manifest's `leaf_ttl` and the registrar's `--leaf-ttl`,
+  whose accepted forms are a contract with existing manifests, so a
+  replacement needs a grammar-equivalence test first. chrono reaches the
+  runtime graph only through the ACME client (rustls-acme), besides the
+  soak runner's local-time stamps in the dev-only test kit.
+- Dependencies: quinn-udp 0.5.15 → 0.5.16 closes RUSTSEC-2026-0538: on
+  the one-datagram-per-recvmsg receive paths (Apple platforms without
+  `fast-apple-datapath`, the BSDs, Solaris/illumos) a datagram larger
+  than the receive buffer left a stale truncation flag that turned the
+  following `EAGAIN` into a busy non-blocking receive loop — a remote
+  sender could keep the socket-driving task busy before any QUIC packet
+  authentication. All engines embed the QUIC stack (mesh and expose data
+  planes); the fix rebuilds the receive header per call and checks errors
+  before the truncation flag.
+- Dependencies: rusqlite 0.40 → 0.42 (bundled SQLite 3.53.2 → 3.54.1)
+  closes RUSTSEC-2026-0459 / CVE-2026-119375: SQLite before 3.54.0 can
+  return uninitialized process memory from ordinary queries when a
+  database file is opened alongside a same-named `-wal` file with a
+  mismatched page size. The bundled SQLite ships only in the CLI (issuer
+  state db) and GUI (prefs db) binaries, both machine-owned local
+  databases; the hub/ingress data plane links no SQLite. Closed by
+  upgrade, not a deny exemption.
+
+### Migration
+
+- No format-epoch change: `FORMAT_VERSION` stays 3, and packs and signed
+  policies from 0.12.0 keep loading — no re-render is required. The usual
+  binary swap is the whole upgrade for most deployments; the items below are
+  the ones that ask something of the operator.
+- Sealed packs and backup checkpoints are IFSEAL containers now. Re-run
+  `backup init` with a fresh identity when you deploy this release:
+  identities are `ifseal1-sk-…` / `ifseal1-pk-…` strings, and checkpoints
+  written by older releases (`issuer-*.age`) open only in those releases —
+  this one refuses them with a legacy-format error pointing at a
+  pre-envelope release (they stay listed and retention-prunable). Re-seal
+  with `pack publish` before distributing sealed packs.
+- Front-proxy operators (`[public_tls] mode = "frontend-proxy"`): after
+  upgrading, the first `plan apply` re-renders every vhost fragment and
+  prints the front-proxy handoff. The vhosts now serve TLS 1.2 with a
+  forward-secret, AEAD-only cipher list and carry a `client_max_body_size`
+  (default `100m`; per route `max_body_size`), and the managed directories
+  `dist/nginx` and `dist/systemd` follow set semantics — a managed file the
+  declaration no longer renders is removed and named in the handoff. The
+  served configuration changes only once the fragments are copied and nginx
+  is reloaded; the deployed `/etc/nginx/interflow` stays the operator's to
+  reconcile with `doctor ingress --nginx-dir`. The first apply on each issuer
+  store prints one one-time "baseline digest cache refreshed" line.
+- Behavior changes to review before rolling out: `node install` restarts the
+  units its disk-swap detection names by default (`--no-restart-units` is
+  the explicit opt-out) and stops an active unit before the swap, starting
+  it after; a pack replaced under a running node is served only after a
+  restart — the renewal loop no longer adopts it silently, and the GUI
+  offers an Apply action that validates the directory and restarts onto it;
+  `upgrade-gui.sh` runs a pre-built `target/release/interflow-cli` instead
+  of compiling one (build it first); `doctor journal` self-fails above
+  `--max-journal-bytes` (default 2 GiB) instead of being OOM-killed.
+- Rollback stays per node: the `.previous` install kept by `node install`
+  (or `rotate --out`) for the pack, the previous dist's `install.sh` for the
+  binaries. Checkpoints written by this release are IFSEAL — older releases
+  cannot open them.
+
 ## [0.12.0] - 2026-11-08
 
 ### Changed (breaking — fleet roster epoch 3, 2026-11-04, full re-render)

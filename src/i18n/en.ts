@@ -22,6 +22,8 @@ export const EN = {
     "Stored preferences were written by an older build and were retired by this upgrade — remove prefs.db to start fresh, then import your node pack or open a current deployment.",
   "notice.deploymentGone":
     "The remembered deployment no longer opens as one — retired by an upgrade or moved. Open a current deployment or import a node pack.",
+  "notice.deploymentRetired":
+    "A deployment copy was retired on this machine: {name} now lives in the .retired-* archive under ~/interflow-deployments. Regret = move the folder back to its original name; the entry reappears.",
 
   // ---- shared words ---------------------------------------------------
   "common.cancel": "Cancel",
@@ -36,6 +38,7 @@ export const EN = {
   "common.generate": "Generate",
   "common.generatePassphraseTitle": "generate a 144-bit passphrase",
   "common.reset": "reset",
+  "common.retry": "Retry",
   "common.copy": "Copy",
   "common.copied": "Copied",
   "common.done": "Done",
@@ -68,6 +71,9 @@ export const EN = {
   "overview.failedCount": "{n} failed",
   "overview.policyStaleCount": "{n} policy stale",
   "overview.pendingCount": "{n} pending",
+  "overview.packChangedCount": "{n} pack changed",
+  "overview.packChangedTitle":
+    "These nodes still run the pack they started with while their directories hold other content",
   "overview.none": "no nodes yet",
   "overview.addNode": "+ Add node",
   "overview.allStoppedNotice": "All nodes are stopped — start them?",
@@ -86,6 +92,19 @@ export const EN = {
   "nodeCard.listens": "Listens on {addr}",
   "nodeCard.autoStart": "auto-start",
   "nodeCard.credentialsExpireTitle": "Credentials expire {time}",
+  "nodeCard.packAdvanced": "gen {to} on disk",
+  "nodeCard.packAdvancedTitle":
+    "The pack at this node's directory is now generation {to}; this node still runs generation {from}. Apply to restart onto it",
+  "nodeCard.packRewritten": "pack re-rendered",
+  "nodeCard.packRewrittenTitle":
+    "The pack at this node's directory was re-rendered at generation {gen}; this node still runs the previous content. Apply to restart onto it",
+  "nodeCard.packRolledBack": "older pack on disk",
+  "nodeCard.packRolledBackTitle":
+    "The pack at this node's directory is an older generation ({to}) than this node runs ({from}). The node keeps what it runs; a deliberate rollback goes through the CLI's --allow-downgrade",
+  "nodeCard.applyTitle":
+    "Restart onto the pack on disk (validated first; state and start intent are kept)",
+  "nodeDetail.packOnDisk": "Pack on disk",
+  "nodeDetail.applyFailed": "Could not restart onto the pack on disk: {error}",
 
   // ---- agent runtime preferences (add dialog + detail page share them) --
   "prefs.transport": "Transport",
@@ -134,6 +153,9 @@ export const EN = {
   "nodeDetail.policyGeneration": "Policy",
   "nodeDetail.policySourcePack": "pack",
   "nodeDetail.policySourceState": "state/policy",
+  "nodeDetail.policyRejected": "state/policy bundle rejected",
+  "nodeDetail.policyRejectedTitle":
+    "A bundle in state/policy was rejected — older than the embedded snapshot, or unverifiable — so the pack's embedded snapshot keeps serving. The node's log names the reason",
   "nodeDetail.policyHubGen": " · hub gen {gen}",
   "nodeDetail.policyStaleTitle":
     "The hub serves a policy generation below this node's watermark — re-apply to mint above it",
@@ -446,6 +468,8 @@ export const EN = {
     "public hostname → service identity (workspace/agent/service)",
   "form.addRoute": "+ route",
   "form.noRoutes": "no routes (required once an ingress exists)",
+  "form.routeMaxBody": "max body {size}",
+  "form.routeMaxBodyDefault": "max body {size} (default)",
 
   // ---- manifest edit dialogs ---------------------------------------------------
   "dialogs.serviceTitle": "Service {id} — {agent}",
@@ -467,6 +491,8 @@ export const EN = {
   "dialogs.newRouteTitle": "New route",
   "dialogs.routeHint":
     "The service reference is an identity, never an address; the control endpoint's host cannot double as a route host.",
+  "dialogs.maxBodySizeLabel": "Max body size",
+  "dialogs.phBlankMaxBodySize": "blank = default ({size})",
   "dialogs.hubTitle": "Hub {name}",
   "dialogs.newHubTitle": "New mesh hub",
   "dialogs.nameLabel": "Name",
@@ -545,6 +571,14 @@ export const EN = {
   "fleet.observedAt": "observed locally · updated {ago} ago",
   "fleet.degraded":
     "hub unreachable — showing this machine's agents' observation",
+  "fleet.hubNeverConfigured":
+    "no observation credential on this machine — agent-only machines: import the node pack (node-mode local observation works); showing this machine's agents' observation",
+  "fleet.hubMaterialUnusable":
+    "this machine's issuer material is incomplete or unreadable — restore it from backup or re-import the pack; showing this machine's agents' observation",
+  "fleet.hubTrustMismatch":
+    "this machine's trust anchor does not match the hub — re-import the current pack or switch to node mode; showing this machine's agents' observation",
+  "fleet.hubTrustMismatchAction": "Remove this copy & go node-mode",
+  "fleet.importPackAction": "Import a node pack…",
   "fleet.none":
     "The fleet appears here once a site link (mesh agent) node is running.",
   "fleet.unavailable":
@@ -621,6 +655,28 @@ export const EN = {
   "dep.switcher.open": "Open deployment…",
   "dep.switcher.hint": "One folder = one deployment (~/interflow-deployments)",
   "dep.switcher.title": "Deployments",
+  "dep.role.operator":
+    "issuer store with a configured backup — plausibly the realm's source original; forgetting it is an escalated action",
+  "dep.role.participant": "packs but no issuer — a participant's copy of the deployment",
+  "dep.role.stranded":
+    "no issuer of its own, or its own hub dial reports trust-mismatch — a copy that cannot speak for this machine; the exit is one click away",
+  "dep.forget.action": "Forget {name} on this machine…",
+  "dep.forget.title": "Forget this copy",
+  "dep.forget.body":
+    "{name} ({root}) is ARCHIVED out of this machine's deployment list — moved aside, never deleted.",
+  "dep.forget.unaffected":
+    "Sealed imports, managed packs and running nodes on this machine are untouched.",
+  "dep.forget.current": "This is the open scope — it closes in the same action.",
+  "dep.forget.regret":
+    "Regret = move the .retired-* folder back to its original name; the entry reappears.",
+  "dep.forget.confirm": "Forget this copy",
+  "dep.forget.operatorTitle": "This looks like the source original",
+  "dep.forget.operatorBody":
+    "{name} ({root}) carries an issuer store with a CONFIGURED BACKUP — the operator tree's signature. Forgetting it removes this machine's copy of the realm's signing capability; verify its backups restore elsewhere first.",
+  "dep.forget.operatorConfirm": "Forget the source original",
+  "dep.forget.errorTitle": "Forgetting failed",
+  "dep.forget.done":
+    "{name} retired — archived to {dest}. Regret = move it back to its original name.",
   "dep.sidebar.collapse": "Collapse sidebar",
   "dep.sidebar.expand": "Expand sidebar",
   "dep.onboarding.title": "Open a deployment to begin",
@@ -651,6 +707,8 @@ export const EN = {
   "dep.publish.noOp": "Already published",
   "dep.publish.updated": "{n} node(s) updated and restarted",
   "dep.publish.failed": "{n} node update(s) failed — retry from the node page",
+  "dep.publish.frontProxyHandoff":
+    "nginx fragments changed — copy the dist tree's nginx/ into the front proxy and reload nginx (the commands are in the apply output)",
   "dep.overview.fleet": "Members",
   "dep.overview.col.node": "Node",
   "dep.overview.col.here": "Here",
@@ -665,6 +723,12 @@ export const EN = {
   "dep.overview.proposals": "Stream requests",
   "dep.overview.hubUnreachable":
     "The hub is unreachable — online status and convergence unknown. Check the hub node or paths.",
+  "dep.overview.hubNeverConfigured":
+    "No observation credential on this machine — online status and convergence unknown. Agent-only machines: import the node pack (node-mode local observation works).",
+  "dep.overview.hubMaterialUnusable":
+    "This machine's issuer material is incomplete or unreadable — online status and convergence unknown. Restore it from backup or re-import the pack.",
+  "dep.overview.hubTrustMismatch":
+    "This machine's trust anchor does not match the hub — online status and convergence unknown. Re-import the current pack or switch to node mode.",
   "dep.overview.hubOpen": "Open the hub node",
   "dep.overview.converged": "fleet converged ✓",
   "dep.overview.catchingUp": "{n} node(s) catching up",
@@ -714,6 +778,8 @@ export const EN = {
   "dep.services.routes": "Public routes",
   "dep.services.col.host": "Host",
   "dep.services.col.service": "Service",
+  "dep.services.col.maxBodySize": "Max body",
+  "dep.services.maxBodyDefault": "(default)",
   "dep.services.routeAdd": "+ Add route",
   "dep.services.node": "Node services",
   "dep.services.col.node": "Node",

@@ -366,9 +366,10 @@ impl AppliedKind {
 /// anyone calls it an identity edit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppliedState {
-    /// sha256 of the manifest with its policy face emptied — the
-    /// identity/trust/dial face. Unchanged + policy changed = the
-    /// policy-only fast path.
+    /// sha256 of the manifest with its policy face emptied, plus the
+    /// pack-shape annex (each agent's role and trusted workspaces — what a
+    /// pack bakes in from the policy lists' shape) — the identity/trust/dial
+    /// face. Unchanged + policy changed = the policy-only fast path.
     pub stripped_manifest_digest: String,
     /// The live policy generation — CONTINUED at full render (minted above
     /// every observable watermark: this counter, the dist tree's signed
@@ -522,36 +523,52 @@ impl IssuerStore {
         Ok(path)
     }
 
-    /// Ensures the realm issuer CA and the policy signing key exist.
-    /// Idempotent: existing material is loaded, never silently replaced.
-    /// New material is only reported as created once the automatic backup
-    /// has captured it — an unbacked CA is exactly the loss the backup
-    /// system exists to prevent.
+    /// Ensures the realm issuer CA exists — the ONE legitimate mint point,
+    /// reserved for explicit write flows (`plan apply`/`rotate` first
+    /// touch). Idempotent: existing material is loaded, never silently
+    /// replaced. New material is only reported as created once the
+    /// automatic backup has captured it — an unbacked CA is exactly the
+    /// loss the backup system exists to prevent.
+    ///
+    /// Read paths (observation dials, doctor, proposals) must use
+    /// [`IssuerStore::try_realm_issuer`] instead: an empty directory here
+    /// mints a fresh random CA that verifies no existing hub — the
+    /// 2026-11-13 dead-trust-anchor lesson (a read path must never
+    /// bootstrap a realm).
     pub fn ensure_realm(&self) -> Result<()> {
+        if self.try_realm_issuer()?.is_some() {
+            self.checkpoint_best_effort();
+            return Ok(());
+        }
+        let material = build_ca(
+            "Interflow realm issuer",
+            CA_VALIDITY_DAYS,
+            CaProfile::Control,
+        )?;
+        self.write_private("realm-issuer.key", &material.key_pem)?;
+        std::fs::write(self.root.join("realm-issuer.crt"), &material.cert_pem).map_err(|e| {
+            Error::Io {
+                path: self.root.join("realm-issuer.crt").display().to_string(),
+                source: e,
+            }
+        })?;
+        self.checkpoint()?;
+        Ok(())
+    }
+
+    /// The read-only counterpart of [`IssuerStore::ensure_realm`]: answers
+    /// whether this store can present a realm issuer, without minting one.
+    /// `Ok(None)` = the store was never configured (no pair on disk — the
+    /// never-configured verdict's ground truth); `Err` = a pair is present
+    /// but incomplete or unloadable (material unusable). Writes nothing —
+    /// not even a backup checkpoint (the `StateDb::open_existing` Option
+    /// convention).
+    pub fn try_realm_issuer(&self) -> Result<Option<LoadedIssuer>> {
         let cert = self.root.join("realm-issuer.crt");
         let key = self.root.join("realm-issuer.key");
         match (cert.exists(), key.exists()) {
-            (true, true) => {
-                Self::load_issuer_at(&cert, &key)?;
-                self.checkpoint_best_effort();
-                Ok(())
-            }
-            (false, false) => {
-                let material = build_ca(
-                    "Interflow realm issuer",
-                    CA_VALIDITY_DAYS,
-                    CaProfile::Control,
-                )?;
-                self.write_private("realm-issuer.key", &material.key_pem)?;
-                std::fs::write(self.root.join("realm-issuer.crt"), &material.cert_pem).map_err(
-                    |e| Error::Io {
-                        path: self.root.join("realm-issuer.crt").display().to_string(),
-                        source: e,
-                    },
-                )?;
-                self.checkpoint()?;
-                Ok(())
-            }
+            (false, false) => Ok(None),
+            (true, true) => Self::load_issuer_at(&cert, &key).map(Some),
             (a, b) => Err(Error::issuance(format!(
                 "incomplete realm issuer pair under {} (cert exists: {a}, key exists: {b}) — \
                  restore the missing file or use a fresh issuer directory",
@@ -952,6 +969,39 @@ mod tests {
             hex::encode(raw)
         };
         assert_eq!(material.serial, read_back);
+    }
+
+    #[test]
+    fn try_realm_issuer_never_mints_and_never_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IssuerStore::open(dir.path());
+        // Never configured: Ok(None) — and the directory stays EMPTY, the
+        // read path's structural guarantee (2026-11-13: an ensure_* here
+        // minted a dead anchor no existing hub would ever verify).
+        assert!(store.try_realm_issuer().unwrap().is_none());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the read probe must leave zero files behind"
+        );
+        // Configured: the pair loads.
+        store.ensure_realm().unwrap();
+        assert!(store.try_realm_issuer().unwrap().is_some());
+        // Half a pair: present but unusable — an error, and still no
+        // write (the missing key is not recreated, the mint stays closed).
+        std::fs::remove_file(dir.path().join("realm-issuer.key")).unwrap();
+        let Err(err) = store.try_realm_issuer() else {
+            panic!("half pair must be an error, never a mint");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("incomplete realm issuer pair"),
+            "half pair must name itself: {err}"
+        );
+        assert!(!dir.path().join("realm-issuer.key").exists());
+        // The half pair also keeps ensure_realm refusing (idempotent
+        // guard: never silently replace partial material).
+        assert!(store.ensure_realm().is_err());
     }
 
     #[test]

@@ -64,6 +64,7 @@ bench: _gc-target
     cargo bench -p interflow-core --bench frame_codec --bench tunnel_dispatch --bench inner_tls_config
     cargo bench -p interflow-mesh --bench hub_relay --bench quic_send --bench e2e_throughput --bench e2e_throughput_multi --bench ping_pong_latency --bench udp_throughput
     cargo bench -p interflow-expose --bench expose_rps
+    cargo bench -p interflow-cli --bench journal_fold
 
 # QUIC vs h2 concurrent-stream loss comparison (scenario benchmark; see --help for options)
 bench-loss:
@@ -121,15 +122,41 @@ doc-surfaces:
 binary-roster:
     python3 scripts/check_binary_roster.py
 
-# Local CI-equivalent checks
-# deny rides the ci line (public ci.yml has the same job): the advisory-db
+# Local CI-equivalent checks: every stage the CI workflow runs that this
+# machine can reproduce, selected from the stage roster by
+# scripts/ci_stages.sh --daily (the daily and private stages of
+# scripts/lib/ci_stages.list — the same script ci.yml's jobs run, so the
+# local set and the public one cannot drift). The release-only cross-builds
+# (machete, the musl run) are `just ci-parity`. The individual recipes
+# above are dev-loop shortcuts into the same stages; `just ci` is what
+# "green" means.
+#
+# deny rides the daily set (public ci.yml has the same job): the advisory-db
 # snapshot decides red/green, not the tree's cleanliness — without it a
 # locally-green refactor can ship into advisories disclosed since the last
-# fetch (2026-10-17 and 2026-11-03 both bit exactly there). machete stays a
-# standalone recipe: it has no missing-tool auto-install fallback, and a
-# contributor without cargo-machete would get a hard red from `just ci`.
-ci: fmt-check lint test deny version-surface changelog-debt product-language doc-surfaces binary-roster
+# fetch (2026-10-17 and 2026-11-03 both bit exactly there). machete stays
+# out of the daily set on purpose: a missing tool must not turn a
+# contributor's daily run into a cargo install (the stage installs it on
+# demand where it does run — the export parity and ci.yml).
+ci: _gc-target
+    bash scripts/ci_stages.sh --daily
     @echo "Local CI passed"
+
+# Everything CI runs that this machine can reproduce — the export's own
+# parity set (scripts/ci_stages.sh --all-local): the daily stages plus the
+# release-only cross-builds (machete, the musl test run). What the exported
+# tree must pass before it is pushed anywhere.
+ci-parity:
+    bash scripts/ci_stages.sh --all-local
+
+# Install the commit-time guards (once per clone): core.hooksPath →
+# .githooks, whose pre-commit runs the hook-safe stages of the CI roster
+# (scripts/ci_stages.sh --hook — pure working-tree checks, seconds). Git
+# never version-controls hook configuration, so every clone opts in by
+# hand; where this ran, "enforced at commit time" is literally true.
+hooks:
+    git config core.hooksPath .githooks
+    @echo "commit-time guards installed: core.hooksPath=.githooks (a one-off bypass is git commit --no-verify)"
 
 # Release build (produces the binaries on the roster: scripts/lib/binaries.list)
 build-release:
@@ -167,6 +194,22 @@ example-public-domain-agent:
 # GUI DMG packaging (equivalent to ./scripts/build-dmg.sh, incl. fallback cleanup of create-dmg leaks)
 dmg:
     bash scripts/build-dmg.sh
+
+# macOS GUI leg upgrade in one command: quit old GUI → swap .app from the
+# staged DMG (just dmg) → relaunch (nodes auto-resume per persisted start
+# intent) → bounded-wait the leg's re-registration with the image's build
+# tag (non-zero exit names the missing leg). macOS counterpart of the
+# Windows installer's finish-page Run checkbox. e.g.
+#   just upgrade-gui --agent <name>
+# The tree resolves from the current directory outward, then by the one
+# tree whose manifest roster declares --agent, then from the single tree
+# under ~/interflow-deployments (zero or multiple candidates are named,
+# never guessed); name a root explicitly
+# (just upgrade-gui <deployment-root> --agent <name>) to override.
+# --dmg/--manifest/--issuer pass straight through.
+[no-cd]
+upgrade-gui *args:
+    bash "{{justfile_directory()}}/scripts/upgrade-gui.sh" {{args}}
 
 # Windows GUI NSIS installer, cross-compiled from this host (msvc ABI via cargo-xwin; no MSI off-Windows)
 nsis:

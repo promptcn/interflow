@@ -1,0 +1,75 @@
+# The public export's whitelist — the ONE list.
+#
+# scripts/export_public.sh copies exactly these paths into the public clone
+# (and refuses to run if one is missing); scripts/check_private_identifiers.py
+# scans exactly the same set — minus [excludes] — so a private identifier is
+# caught when it is written (`just ci`, the pre-commit hook), not on release
+# day at the export gate. A root file or directory that is not listed here
+# never exports: adding one means adding it here.
+#
+# Format: three sections, one path per line, `#` comments and blank lines
+# ignored. Parsed by bash 3.2 (awk) and by python — keep it plain.
+
+[files]
+README.md
+LICENSE
+SECURITY.md
+THREAT_MODEL.md
+CHANGELOG.md
+Cargo.toml
+Cargo.lock
+# the toolchain pin: the workflows read the channel from it (one compiler
+# for the tree that was tested and the release built from it)
+rust-toolchain.toml
+justfile
+rustfmt.toml
+clippy.toml
+deny.toml
+.gitleaks.toml
+Dockerfile
+.dockerignore
+.gitignore
+# line-ending policy for every checkout — without it a Windows checkout turns the
+# committed bindings into CRLF and the bindings-freshness test fails there
+.gitattributes
+package.json
+package-lock.json
+index.html
+vite.config.ts
+tsconfig.json
+
+[dirs]
+crates
+src
+src-tauri
+.github
+.cargo
+examples
+documentation
+# the commit-time hook: one call into scripts/ci_stages.sh --hook, which
+# runs whatever hook-safe stages exist in the tree — useful to a public
+# contributor too
+.githooks
+
+# rsync exclude patterns (unanchored: they match at any depth) — generated
+# or private state that never copies, and that the identifier guard skips
+# for the same reason: it cannot ship.
+[excludes]
+# OS noise
+.DS_Store
+# never in a source export
+node_modules
+target
+# Tests that read the private deployments/ tree are named private_*.rs
+# (placement enforced by scripts/check_private_tests.py in `just ci` and the
+# export preflight); the exporter drops them wholesale — one pattern, never a
+# per-file list. Their absence is asserted on the public tree by the
+# private-tests gate.
+private_*.rs
+# Certificate OUTPUT directories of the generic scenarios (unanchored, so
+# 'site-to-site/certs' also covers the engine example's dev-examples path);
+# a blanket `certs` match would also drop the source package at crates/certs.
+public-domain-to-lan/certs
+site-to-site/certs
+site-to-site/issuer
+site-to-site/dist

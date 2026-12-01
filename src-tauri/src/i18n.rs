@@ -62,6 +62,30 @@ pub struct Strings {
     /// `deployment_set_current` on a folder without `interflow.toml`.
     /// Placeholders: `{path}`.
     pub err_not_deployment: &'static str,
+    /// `deployment_set_current` on a `.retired-*` archive (the forget
+    /// verb's parking spot): regret is moving the folder back, and back
+    /// is the only way in. Placeholder: `{path}`.
+    pub err_retired_archive: &'static str,
+    /// `deployment_forget` on an operator tree without the explicit
+    /// confirm — the dialog flow passes the flag only after the escalated
+    /// step; reaching this error means something raced past it. The same
+    /// refusal in English (naming `--allow-operator`) guards the CLI face.
+    /// Placeholder: `{path}`.
+    pub err_operator_original: &'static str,
+    /// `deployment_forget` when the archive rename was refused by an open
+    /// handle inside the tree (Windows: access denied / sharing
+    /// violation) — the verdict half, placeholders `{path}`, `{err}` (the
+    /// io chain stays English — it is the diagnostic).
+    pub err_forget_tree_locked: &'static str,
+    /// The prescription paired with [`Strings::err_forget_tree_locked`]:
+    /// retry, or the manual `.retired-` rename escape hatch (dot-prefixed
+    /// entries are invisible to discovery/opening — the same door the
+    /// archive itself uses).
+    pub err_forget_tree_locked_rx: &'static str,
+    /// A watcher stop whose in-flight cycle outlived the quiesce budget —
+    /// the honest "still running" report, nothing was moved. Placeholder:
+    /// `{secs}`. Shared by forget, watch-start pre-empt and watch-stop.
+    pub err_watch_quiesce: &'static str,
     /// Hostname lookup failure. Placeholder: `{err}`.
     pub err_hostname: &'static str,
     /// The Downloads directory could not be resolved (seal-to-downloads).
@@ -89,6 +113,18 @@ pub const EN: Strings = Strings {
     err_not_found: "File not found: {path}",
     err_manifest_exists: "manifest already exists — refusing to overwrite: {path}",
     err_not_deployment: "not a deployment folder (no interflow.toml inside): {path}",
+    err_retired_archive: "{path} is a retired archive — move the folder back to its \
+                          original name to open it again",
+    err_operator_original: "{path} looks like the source original (an issuer store with a \
+                            configured backup) — forgetting it needs the explicit \
+                            confirmation",
+    err_forget_tree_locked: "{path} is held open by another process — commonly an antivirus \
+                             or sync-software scan, or an in-flight observation cycle: {err}",
+    err_forget_tree_locked_rx: "Retry, or exit the app and rename the folder to a `.retired-` \
+                                prefix (dot-prefixed entries are skipped by discovery and \
+                                opening)",
+    err_watch_quiesce: "the deployment's observation loop did not quiet down within {secs}s \
+                        — nothing was moved; try again",
     err_hostname: "hostname unavailable: {err}",
     err_downloads_dir: "cannot resolve the Downloads directory",
     err_unknown_node: "unknown node",
@@ -112,6 +148,11 @@ pub const ZH: Strings = Strings {
     err_not_found: "文件不存在:{path}",
     err_manifest_exists: "manifest 已存在——拒绝覆盖:{path}",
     err_not_deployment: "不是部署文件夹（缺少 interflow.toml）：{path}",
+    err_retired_archive: "{path} 是已退场的归档——把文件夹移回原名才能重新打开",
+    err_operator_original: "{path} 看起来是源正本（issuer 库且已配置备份）——退场它需要显式确认",
+    err_forget_tree_locked: "{path} 正被另一进程占用——常见为杀毒/同步软件扫描，或观测循环在飞：{err}",
+    err_forget_tree_locked_rx: "重试；或退出应用后将该文件夹改名为 `.retired-` 前缀（点前缀条目不参与发现与打开）",
+    err_watch_quiesce: "观测循环未在 {secs} 秒内静默——未移动任何内容；请重试",
     err_hostname: "无法获取主机名:{err}",
     err_downloads_dir: "无法定位「下载」目录",
     err_unknown_node: "未知节点",

@@ -12,8 +12,8 @@
 //! realm+kind+name (hubs/ingresses, whose workspace segment is `-`).
 
 use crate::contract::{
-    ChangeStateDto, FleetDto, FleetNodeDto, LocalFaceDto, NodeInfo, NodeKindDto, RemoteFaceDto,
-    ServiceFaceDto, StreamDto, StreamStatusDto,
+    ChangeStateDto, FleetDto, FleetNodeDto, HubObservationDto, LocalFaceDto, NodeInfo, NodeKindDto,
+    RemoteFaceDto, ServiceFaceDto, StreamDto, StreamStatusDto,
 };
 
 /// The principal segments of one local node, when it parses: `(realm,
@@ -108,10 +108,17 @@ fn converged(hub: &crate::contract::HubOverviewDto, applied: Option<u32>) -> Opt
 pub fn compose(
     summary: crate::contract::ManifestSummaryDto,
     change_state: ChangeStateDto,
-    hub: Option<crate::contract::HubOverviewDto>,
+    hub: HubObservationDto,
     nodes: Vec<NodeInfo>,
 ) -> FleetDto {
     let realm = summary.realm.id.clone();
+    // The joins read the PICTURE; the verdict (with its cause) rides to
+    // the view untouched. Only a `Reached` dial contributes a picture —
+    // every absent picture carries its own sentence.
+    let picture = match &hub {
+        HubObservationDto::Reached { overview } => Some(overview),
+        _ => None,
+    };
 
     // Declare→local resolution, computed once: every declared node that has
     // a face on this machine. The owned local-only list is what remains.
@@ -129,9 +136,7 @@ pub fn compose(
     let mut agent_locals = Vec::new();
     for agent in &summary.agents {
         let local = take_local(&mut local_only, |n| is_agent(n, &realm, agent));
-        let remote = hub
-            .as_ref()
-            .and_then(|h| remote_face(h, &agent.workspace, &agent.node));
+        let remote = picture.and_then(|h| remote_face(h, &agent.workspace, &agent.node));
         let kind = match agent.role {
             crate::contract::AgentRoleDto::Expose => NodeKindDto::ExposeAgent,
             _ => NodeKindDto::MeshAgent,
@@ -189,15 +194,14 @@ pub fn compose(
             // other reading: the local listener face says paused, or (a
             // remote source) the hub's reported pause set names the rule.
             let paused_locally = listener.is_some_and(|l| l.paused);
-            let paused_remotely = hub
-                .as_ref()
+            let paused_remotely = picture
                 .and_then(|h| remote_face(h, &agent.workspace, &agent.node))
                 .and_then(|r| r.paused_streams)
                 .is_some_and(|paused| paused.iter().any(|p| p == &rule.name));
             let status = if paused_locally || paused_remotely {
                 StreamStatusDto::Paused
             } else {
-                match (local, hub.as_ref()) {
+                match (local, picture) {
                     (Some(info), maybe_hub) => {
                         let applied = info.policy.as_ref().map(|p| p.generation);
                         let behind = maybe_hub
@@ -327,6 +331,7 @@ mod tests {
             agents: vec![agent_summary("laptop"), agent_summary("srv")],
             ingress: vec![],
             routes: vec![],
+            default_max_body_size: interflow_cli::render::DEFAULT_MAX_BODY_SIZE.to_string(),
             hubs: vec![],
             issues: vec![],
         }
@@ -355,6 +360,7 @@ mod tests {
             mesh_egress_rules: vec![],
             listen: None,
             generation: 3,
+            pack: None,
             credential: None,
             policy,
             peers: None,
@@ -445,6 +451,7 @@ mod tests {
                 Some(PolicyPlaneDto {
                     generation: 5,
                     source: crate::contract::PolicySourceDto::Pack,
+                    rejected: false,
                     hub_generation: Some(5),
                     pull: None,
                 }),
@@ -459,7 +466,7 @@ mod tests {
         let fleet = compose(
             summary(),
             ChangeStateDto::Applied { generation: 5 },
-            Some(hub),
+            HubObservationDto::Reached { overview: hub },
             nodes,
         );
 
@@ -538,6 +545,7 @@ mod tests {
                 Some(PolicyPlaneDto {
                     generation: 5,
                     source: crate::contract::PolicySourceDto::Pack,
+                    rejected: false,
                     hub_generation: Some(5),
                     pull: None,
                 }),
@@ -552,7 +560,7 @@ mod tests {
         let fleet = compose(
             summary(),
             ChangeStateDto::Applied { generation: 5 },
-            Some(hub),
+            HubObservationDto::Reached { overview: hub },
             nodes,
         );
         let laptop = fleet.streams.iter().find(|s| s.agent == "laptop").unwrap();
@@ -597,6 +605,7 @@ mod tests {
                 Some(PolicyPlaneDto {
                     generation: 4,
                     source: crate::contract::PolicySourceDto::Pack,
+                    rejected: false,
                     hub_generation: Some(5),
                     pull: None,
                 }),
@@ -611,7 +620,7 @@ mod tests {
         let fleet = compose(
             summary(),
             ChangeStateDto::Applied { generation: 5 },
-            Some(hub),
+            HubObservationDto::Reached { overview: hub },
             nodes,
         );
         assert_eq!(fleet.streams[0].status, StreamStatusDto::CatchingUp);
@@ -626,7 +635,7 @@ mod tests {
         let fleet = compose(
             summary(),
             ChangeStateDto::Applied { generation: 5 },
-            None,
+            HubObservationDto::Unreachable,
             vec![local_node("id-a", "laptop", none_extras)],
         );
         assert_eq!(fleet.streams[0].status, StreamStatusDto::Unknown);
@@ -641,6 +650,7 @@ mod tests {
                 Some(PolicyPlaneDto {
                     generation: 5,
                     source: crate::contract::PolicySourceDto::Pack,
+                    rejected: false,
                     hub_generation: Some(5),
                     pull: None,
                 }),
@@ -655,7 +665,7 @@ mod tests {
         let fleet = compose(
             summary(),
             ChangeStateDto::Applied { generation: 5 },
-            None,
+            HubObservationDto::NotRequested,
             nodes,
         );
         assert_eq!(fleet.streams[0].status, StreamStatusDto::Down);
@@ -672,7 +682,12 @@ mod tests {
     fn foreign_locals_stay_local_only() {
         let mut foreign = local_node("id-x", "laptop", none_extras);
         foreign.principal = Some("other/main/agent/laptop".into());
-        let fleet = compose(summary(), ChangeStateDto::NeverApplied, None, vec![foreign]);
+        let fleet = compose(
+            summary(),
+            ChangeStateDto::NeverApplied,
+            HubObservationDto::NotRequested,
+            vec![foreign],
+        );
         assert!(fleet.nodes.iter().all(|n| n.local.is_none()));
         assert_eq!(fleet.local_only.len(), 1);
         assert_eq!(fleet.local_only[0].id, "id-x");

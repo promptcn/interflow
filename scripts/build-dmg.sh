@@ -26,21 +26,17 @@ rm -rf target/release/bundle/dmg
 npm run tauri build
 
 # Provenance for what this run produced: select the image by its exact
-# tauri-generated name (never a glob), gate its content (the app binary
-# inside must carry this tree's BUILD_TAG), and record it — the DMG stays
-# where tauri put it; the manifest in artifacts/ records tree state +
-# source + sha256 so an unsigned local DMG is still attributable after the
-# fact. The version contract (scripts/check_version_contract.py) keeps
-# package.json == what tauri stamps into the name; tauri spells the arch
-# aarch64/x64 in DMG names.
-APP_VERSION="$(node -p "require('./package.json').version")"
-PRODUCT_NAME="$(node -p "require('./src-tauri/tauri.conf.json').productName")"
-case "$(uname -m)" in
-    arm64)  DMG_ARCH=aarch64 ;;
-    x86_64) DMG_ARCH=x64 ;;
-    *) echo "Error: unsupported architecture $(uname -m) for DMG naming." >&2; exit 1 ;;
-esac
-STAGED_DMG="target/release/bundle/dmg/${PRODUCT_NAME}_${APP_VERSION}_${DMG_ARCH}.dmg"
+# tauri-generated name (never a glob — scripts/lib/staged_dmg.sh is the
+# single source of that name, shared with scripts/upgrade-gui.sh), gate
+# its content (the app binary inside must carry this tree's BUILD_TAG),
+# and record it — the DMG stays where tauri put it; the manifest in
+# artifacts/ records tree state + source + sha256 so an unsigned local
+# DMG is still attributable after the fact. The version contract
+# (scripts/check_version_contract.py) keeps package.json == what tauri
+# stamps into the name; tauri spells the arch aarch64/x64 in DMG names.
+source scripts/lib/staged_dmg.sh
+PRODUCT_NAME="$(staged_product_name)"
+STAGED_DMG="$(staged_dmg_path)"
 if [ ! -f "$STAGED_DMG" ]; then
     echo "Error: expected this build's image at $STAGED_DMG — not found." >&2
     ls -l target/release/bundle/dmg >&2 2>/dev/null || true

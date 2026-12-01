@@ -8,8 +8,10 @@ mod doctor_biography;
 mod doctor_link;
 mod probe;
 mod status;
+mod upgrade;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use interflow_cli::doctor_journal;
 use interflow_cli::outln;
 use interflow_cli::plan;
 use interflow_cli::runtime;
@@ -128,6 +130,14 @@ enum Command {
         #[command(subcommand)]
         command: NodeOp,
     },
+    /// Deployment-copy lifecycle on THIS machine — the machine-local verb
+    /// the GUI's list never had: forget archives this machine's copy of a
+    /// deployment (never deletes it; the realm's source original lives on
+    /// the operator machine).
+    Deployment {
+        #[command(subcommand)]
+        command: DeploymentOp,
+    },
     /// The fleet's steady state: capture a snapshot from the running hub,
     /// diff two captures (the upgrade acceptance reading).
     Status {
@@ -138,6 +148,12 @@ enum Command {
     Pack {
         #[command(subcommand)]
         command: PackCommand,
+    },
+    /// Machine-local upgrade: swap a binary this machine runs and gate on
+    /// the fleet reading it come back (exit code is the acceptance).
+    Upgrade {
+        #[command(subcommand)]
+        command: upgrade::UpgradeCommand,
     },
     /// Export the realm Trust Bundle (public verification material).
     Trust {
@@ -378,11 +394,17 @@ enum NodeOp {
         #[arg(long)]
         passphrase: bool,
         /// Restart OTHER units found still running a replaced engine
-        /// binary after this install (换盘不换进程 detection). Without
-        /// this flag the findings are printed with the exact restart
-        /// commands instead.
-        #[arg(long)]
+        /// binary after this install (换盘不换进程 detection) — the
+        /// DEFAULT: a unit on a swapped disk has no reason to keep
+        /// running the old bytes. Kept as an accepted no-op for command
+        /// history from before the default flipped.
+        #[arg(long, action = clap::ArgAction::SetTrue)]
         restart_units: bool,
+        /// Do NOT restart other units found still running a replaced
+        /// engine binary — the explicit opt-out; the findings are printed
+        /// with the exact restart commands instead.
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        no_restart_units: bool,
         /// Allow installing a pack whose generation is LOWER than the
         /// target's current install — the deliberate, typed rollback path
         /// (the policy anti-rollback may still refuse the older material
@@ -688,6 +710,25 @@ enum IdentityCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum DeploymentOp {
+    /// Forget this machine's copy of one deployment: archive the folder as
+    /// `.retired-<name>-<timestamp>` beside itself — never deleted, regret
+    /// = move it back. The explicit inverse of open/import, symmetric with
+    /// `node retire` as install's inverse. Sealed imports, managed packs
+    /// and running nodes on this machine are untouched.
+    Forget {
+        /// The deployment folder (e.g. ~/interflow-deployments/<realm>).
+        path: PathBuf,
+        /// Allow forgetting a tree that looks like the source original (an
+        /// issuer store with a configured backup) — the deliberate, typed
+        /// operator-tree retirement path. Verify the store's backups
+        /// restore elsewhere first.
+        #[arg(long)]
+        allow_operator: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> interflow_core::error::Result<()> {
     let cli = Cli::parse();
@@ -760,7 +801,7 @@ async fn main() -> interflow_core::error::Result<()> {
                 issuer,
                 out,
             } => {
-                for line in plan::diff(&manifest, &issuer, &out)? {
+                for line in plan::diff(&manifest, &issuer, &out).await? {
                     outln!("{line}");
                 }
                 Ok(())
@@ -789,7 +830,8 @@ async fn main() -> interflow_core::error::Result<()> {
                     issuer_allow_shared,
                     &backup,
                     force_rerender,
-                )?
+                )
+                .await?
                 .lines
                 {
                     outln!("{line}");
@@ -813,7 +855,8 @@ async fn main() -> interflow_core::error::Result<()> {
                     out,
                     artifacts,
                     to,
-                })?
+                })
+                .await?
                 .lines
                 {
                     outln!("{line}");
@@ -823,7 +866,7 @@ async fn main() -> interflow_core::error::Result<()> {
         },
         Command::Proposals { command } => match command {
             ProposalsCommand::List { manifest, issuer } => {
-                match plan::list_proposals(&manifest, &issuer)? {
+                match plan::list_proposals(&manifest, &issuer).await? {
                     None => outln!("the manifest names no hub endpoint"),
                     Some(list) if list.is_empty() => outln!("queue empty — no proposals"),
                     Some(list) => {
@@ -862,7 +905,8 @@ async fn main() -> interflow_core::error::Result<()> {
                 issuer_allow_shared,
             } => {
                 let report =
-                    plan::approve_proposal(&manifest, &issuer, &out, &id, issuer_allow_shared)?;
+                    plan::approve_proposal(&manifest, &issuer, &out, &id, issuer_allow_shared)
+                        .await?;
                 for line in report.lines {
                     outln!("{line}");
                 }
@@ -874,7 +918,7 @@ async fn main() -> interflow_core::error::Result<()> {
                 manifest,
                 issuer,
             } => {
-                plan::reject_proposal(&manifest, &issuer, &id, &reason)?;
+                plan::reject_proposal(&manifest, &issuer, &id, &reason).await?;
                 outln!("rejected {id}: {reason}");
                 Ok(())
             }
@@ -891,7 +935,8 @@ async fn main() -> interflow_core::error::Result<()> {
                 root,
                 user,
                 passphrase,
-                restart_units,
+                restart_units: _,
+                no_restart_units,
                 allow_downgrade,
             } => {
                 let pass = read_passphrase(passphrase).ok();
@@ -901,7 +946,7 @@ async fn main() -> interflow_core::error::Result<()> {
                         root,
                         user,
                         passphrase: pass,
-                        restart_stale_units: restart_units,
+                        restart_stale_units: !no_restart_units,
                         allow_downgrade,
                     },
                 )?;
@@ -922,10 +967,31 @@ async fn main() -> interflow_core::error::Result<()> {
                 } else {
                     outln!("  service: not managed (non-system layout) — start manually if needed");
                 }
+                // The engine's own boot narration, restated: the serving
+                // line precedes ready; the watcher's first tick trails it
+                // by up to one interval — install already waited for it.
+                if report.service_started {
+                    if let Some(line) = &report.boot.serving_line {
+                        outln!("  boot: {line}");
+                    }
+                    if let Some(line) = &report.boot.watcher_line {
+                        outln!("        {line}");
+                    } else {
+                        outln!(
+                            "  · watcher first tick not seen within 15s — check later: \
+                             journalctl -u {} | grep 'watcher armed'",
+                            report.unit_path.file_name().map_or_else(
+                                || report.unit_path.display().to_string(),
+                                |n| n.to_string_lossy().into_owned()
+                            )
+                        );
+                    }
+                }
                 if !report.stale_processes.is_empty() {
                     outln!(
                         "⚠ {} running process(es) still use the OLD disk (binary replaced \
-                         underneath them) — node install restarts only this node's unit:",
+                         underneath them) — a unit on a swapped disk has no reason to keep \
+                         running the old bytes:",
                         report.stale_processes.len()
                     );
                     for finding in &report.stale_processes {
@@ -950,14 +1016,13 @@ async fn main() -> interflow_core::error::Result<()> {
                                 .map(|u| format!("systemctl restart {u}"))
                                 .collect();
                             outln!(
-                                "  restart them now: {} — or re-run this command with \
-                                 --restart-units",
+                                "  not restarted (--no-restart-units) — do it now: {}",
                                 commands.join(" && ")
                             );
                         }
                     } else {
                         outln!(
-                            "  restarted via --restart-units: {}",
+                            "  ✔ restarted onto the new disk: {}",
                             report.restarted_units.join(", ")
                         );
                     }
@@ -1069,29 +1134,36 @@ async fn main() -> interflow_core::error::Result<()> {
                 issuer,
             } => {
                 interflow_cli::streams::stream_pause_resume(&manifest, &issuer, &agent, &name, true)
+                    .await
             }
             StreamCommand::Resume {
                 agent,
                 name,
                 manifest,
                 issuer,
-            } => interflow_cli::streams::stream_pause_resume(
-                &manifest, &issuer, &agent, &name, false,
-            ),
+            } => {
+                interflow_cli::streams::stream_pause_resume(
+                    &manifest, &issuer, &agent, &name, false,
+                )
+                .await
+            }
         },
         Command::Maintenance { command } => match command {
             MaintenanceCommand::On {
                 agent,
                 manifest,
                 issuer,
-            } => interflow_cli::streams::maintenance_on_off(&manifest, &issuer, &agent, true),
+            } => interflow_cli::streams::maintenance_on_off(&manifest, &issuer, &agent, true).await,
             MaintenanceCommand::Off {
                 agent,
                 manifest,
                 issuer,
-            } => interflow_cli::streams::maintenance_on_off(&manifest, &issuer, &agent, false),
+            } => {
+                interflow_cli::streams::maintenance_on_off(&manifest, &issuer, &agent, false).await
+            }
         },
-        Command::Status { command } => command.run(),
+        Command::Status { command } => command.run().await,
+        Command::Upgrade { command } => command.run().await,
         Command::Pack { command } => match command {
             PackCommand::Seal {
                 pack,
@@ -1132,7 +1204,25 @@ async fn main() -> interflow_core::error::Result<()> {
                 passphrase,
             } => {
                 let pass = read_passphrase(passphrase)?;
-                let installed = install(&sealed, &out, &pass).map_err(runtime::pack_error)?;
+                if out.exists() {
+                    return Err(interflow_core::error::InterflowError::config(format!(
+                        "install target {} already exists — move it aside first",
+                        out.display()
+                    )));
+                }
+                // Unpack into staging, then publish: an install target is
+                // never a half-unpacked tree, and nothing lands until the
+                // unpacked pack validates.
+                let staging =
+                    interflow_identity::pack::publish::stage(&out).map_err(runtime::pack_error)?;
+                install(&sealed, staging.path(), &pass).map_err(runtime::pack_error)?;
+                let installed = interflow_identity::pack::publish::publish(
+                    staging,
+                    &out,
+                    interflow_identity::pack::publish::BackupPolicy::Discard,
+                    interflow_identity::pack::publish::Ownership::Caller,
+                )
+                .map_err(runtime::pack_error)?;
                 outln!(
                     "installed {} ({}, generation {}, digest {})",
                     out.display(),
@@ -1215,7 +1305,7 @@ async fn main() -> interflow_core::error::Result<()> {
                 }
             }
         }
-        Command::Doctor { command } => command.run(),
+        Command::Doctor { command } => command.run().await,
         Command::Rotate {
             manifest,
             issuer,
@@ -1249,11 +1339,32 @@ async fn main() -> interflow_core::error::Result<()> {
                 reason.as_reason(),
                 manifest.as_deref(),
                 include_active_credentials,
-            )? {
+            )
+            .await?
+            {
                 outln!("{line}");
             }
             Ok(())
         }
+        Command::Deployment { command } => match command {
+            DeploymentOp::Forget {
+                path,
+                allow_operator,
+            } => {
+                let report = interflow_cli::deployment::forget(
+                    &interflow_cli::deployment::DeploymentForget {
+                        path,
+                        allow_operator,
+                    },
+                )?;
+                outln!("✔ forgot deployment {}", report.name);
+                outln!("  role on this machine: {}", report.role.as_str());
+                outln!("  copy: archived to {}", report.archived_to.display());
+                outln!("  regret: move the folder back to its original name");
+                outln!("  untouched: sealed imports, managed packs, running nodes");
+                Ok(())
+            }
+        },
         Command::Issuer { command } => run_issuer(command),
     }
 }

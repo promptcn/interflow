@@ -14,18 +14,12 @@ use interflow_identity::pack::render::{AgentCredentialPack, HubCredentialPack};
 use interflow_mesh::agent::AgentClient;
 use interflow_mesh::config::TransportKind;
 use interflow_mesh::hub::HubServer;
+use interflow_mesh::hub::server::HubReady;
 use interflow_mesh::pack::{build_agent_config, build_hub_config};
-use std::path::Path;
+use interflow_testkit::net::{ephemeral_tcp_listener, free_port};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// The wildcard form both passes validation and really binds: the hub
 /// opens the UDP face on every interface while agents dial the loopback
@@ -59,6 +53,91 @@ target_addr = "127.0.0.1:{echo_port}"
 "#
     ))
     .unwrap()
+}
+
+/// A booted QUIC site: everything the tests consume is attempt-scoped.
+struct QuicSite {
+    hub_port: u16,
+    listen_v1: u16,
+    listen_v2: u16,
+    manifest_v2: Manifest,
+    hub_dir: PathBuf,
+    pack_dir_a: PathBuf,
+    pack_dir_b: PathBuf,
+    shutdown: tokio_util::sync::CancellationToken,
+    hub_task: tokio::task::JoinHandle<()>,
+    ready: HubReady,
+}
+
+/// Site assembly with port re-roll (the doctrine-compliant recipe for
+/// manifest-signed ports — see `interflow_testkit::net`): the pack model
+/// signs ports into the manifest BEFORE any listener exists, so the hub's
+/// binds race the kernel's ephemeral allocator. A lost race kills the boot
+/// (the hub task ends before readiness); instead of failing the run, the
+/// whole site re-draws its ports, re-signs, re-renders (fixed filenames —
+/// same dirs overwrite cleanly), and boots again. The echo port is drawn
+/// OUTSIDE (bound `:0` and held before the manifest is built — zero
+/// window).
+async fn boot_quic_site(issuer: &IssuerStore, dir: &Path, echo_port: u16) -> QuicSite {
+    let mut last_err = String::new();
+    for _ in 0..10 {
+        let hub_port = free_port();
+        let listen_v1 = free_port();
+        let listen_v2 = free_port();
+        let manifest_v1 = quic_manifest(hub_port, listen_v1, echo_port);
+        let manifest_v2 = quic_manifest(hub_port, listen_v2, echo_port);
+        let hub_dir = dir.join("packs/hub-central");
+        HubCredentialPack::render(issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+        let pack_dir_a = dir.join("packs/agent-lan-a");
+        AgentCredentialPack::render(issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+        let pack_dir_b = dir.join("packs/agent-lan-b");
+        AgentCredentialPack::render(issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let _ = hub.run_until_signalled(shutdown, ready_tx).await;
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(ready)) => {
+                return QuicSite {
+                    hub_port,
+                    listen_v1,
+                    listen_v2,
+                    manifest_v2,
+                    hub_dir,
+                    pack_dir_a,
+                    pack_dir_b,
+                    shutdown,
+                    hub_task: task,
+                    ready,
+                };
+            }
+            Ok(Err(_)) => {
+                // The bind-failure signature: the hub task ended before
+                // readiness (an AddrInUse the signed port lost to a
+                // concurrent `:0` binder).
+                last_err = String::from(
+                    "hub task ended before readiness (port lost to a concurrent binder?)",
+                );
+            }
+            Err(_) => {
+                shutdown.cancel();
+                let _ = task.await;
+                last_err = String::from("hub not ready within 2s");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("quic site never came up: {last_err}");
 }
 
 /// The signed fields survive the whole chain and land on the engine
@@ -138,14 +217,12 @@ async fn wait_connected(agent: &interflow_mesh::agent::AgentHandle) {
 #[tokio::test]
 async fn pack_quic_tunnel_forwards_tcp_over_the_wire() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let echo_port = free_port();
-    let listen_port = free_port();
 
-    // The service behind lan-b: a plain TCP echo server.
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", echo_port))
-        .await
-        .unwrap();
+    // The service behind lan-b: a plain TCP echo server, doctrine form:
+    // bind `:0`, read the ACTUAL port — it feeds the manifest after the
+    // listener exists, so there is no free-port window to race (the
+    // 2026-11-08 parity incident died exactly here).
+    let (echo, echo_port) = ephemeral_tcp_listener().await.unwrap();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -174,23 +251,19 @@ async fn pack_quic_tunnel_forwards_tcp_over_the_wire() {
     issuer.ensure_workspace("beta").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest = quic_manifest(hub_port, listen_port, echo_port);
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
-
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    let ready = ready_rx.await.unwrap();
+    // Site assembly with port re-roll: the manifest signs ports before any
+    // listener exists, so the hub's binds race the ephemeral allocator —
+    // a lost race kills the boot and the site re-draws (boot_quic_site).
+    let QuicSite {
+        hub_port,
+        listen_v1: listen_port,
+        pack_dir_a,
+        pack_dir_b,
+        shutdown,
+        hub_task,
+        ready,
+        ..
+    } = boot_quic_site(&issuer, dir.path(), echo_port).await;
     assert_eq!(
         ready.quic,
         Some(format!("0.0.0.0:{hub_port}").parse().unwrap()),
@@ -253,15 +326,11 @@ async fn pack_quic_tunnel_forwards_tcp_over_the_wire() {
 #[tokio::test]
 async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let echo_port = free_port();
-    let listen_v1 = free_port();
-    let listen_v2 = free_port();
 
-    // The service behind lan-b: a plain TCP echo server.
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", echo_port))
-        .await
-        .unwrap();
+    // The service behind lan-b: a plain TCP echo server, doctrine form
+    // (bind `:0`, read the actual port — feeds the manifests after the
+    // listener exists, no free-port window).
+    let (echo, echo_port) = ephemeral_tcp_listener().await.unwrap();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -290,24 +359,20 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
     issuer.ensure_workspace("beta").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest_v1 = quic_manifest(hub_port, listen_v1, echo_port);
-    let manifest_v2 = quic_manifest(hub_port, listen_v2, echo_port);
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
-
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+    // Site assembly with port re-roll (both manifest generations re-signed
+    // per attempt — they must carry the ports that actually booted).
+    let QuicSite {
+        hub_port,
+        listen_v1,
+        listen_v2,
+        manifest_v2,
+        hub_dir,
+        pack_dir_a,
+        pack_dir_b,
+        shutdown,
+        hub_task,
+        ..
+    } = boot_quic_site(&issuer, dir.path(), echo_port).await;
 
     // The REAL start path: `AgentClient::start` spawns the policy watcher
     // intrinsically from the config's policy plane — the same path the CLI

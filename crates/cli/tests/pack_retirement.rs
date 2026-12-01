@@ -86,16 +86,18 @@ fn apply(dir: &Path, extra: &[&str]) -> Run {
     run_ok(&args)
 }
 
-/// Rewrites a pack's pack.toml into the pre-canonical vintage: the
-/// constant-field batch of 2026-10-10 made `workspace` (among others)
-/// always-present, so dropping the line reproduces exactly the retirement
-/// shape found in the field — content-equivalent, strict-unloadable.
+/// Rewrites a pack's pack.toml into a shape the strict loader refuses:
+/// dropping a REQUIRED constant field (`identity_mode`, always-present
+/// since the 2026-10-10 batch) reproduces the unparseable retirement
+/// shape found in the field. (The optional scalars — `workspace` among
+/// them — no longer produce this shape by design: absence is legal since
+/// the pack-config evolution contract of 2026-11-16.)
 fn deprecate_pack_format(pack_dir: &Path) {
     let path = pack_dir.join("pack.toml");
     let text = std::fs::read_to_string(&path).expect("pack.toml");
     let legacy = text
         .lines()
-        .filter(|line| !line.starts_with("workspace"))
+        .filter(|line| !line.starts_with("identity_mode"))
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(&path, format!("{legacy}\n")).unwrap();

@@ -14,7 +14,7 @@
 use crate::config::{
     AclConfig, AclRule, AgentConfig, AgentInfo, AgentTlsConfig, AuthConfig, EgressRule,
     EgressTarget, HubConfig, HubQuicConfig, HubTlsConfig, HubTransportConfig, IngressRule,
-    InnerTlsConfig, PolicyPlaneConfig, ServerConfig, TenantConfig, TransportKind,
+    InnerTlsConfig, MetricsConfig, PolicyPlaneConfig, ServerConfig, TenantConfig, TransportKind,
 };
 use crate::hub::HubServer;
 use interflow_core::config::AuditConfig;
@@ -42,14 +42,16 @@ fn config_error(context: impl Into<String>) -> InterflowError {
 /// section).
 pub fn init_pack_logging() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .with_ansi(interflow_core::telemetry::ansi_enabled())
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let _ = interflow_core::telemetry::build_journal_subscriber(
+        std::io::stdout,
+        interflow_core::telemetry::ansi_enabled(),
+        interflow_core::telemetry::journal_connected(),
+        filter,
+    )
+    .try_init();
 }
 
 const fn stream_proto(protocol: MeshProtocol) -> StreamProto {
@@ -192,6 +194,11 @@ pub fn build_hub_config(
         },
         auth: AuthConfig {
             rate_limit_per_minute: Default::default(),
+            // The identity-keyed request gate rides its code default
+            // (600/min/identity) — an engine-memory knob, not pack
+            // material; a re-deployed binary picks it up without a
+            // re-render.
+            identity_rate_limit_per_minute: Default::default(),
             max_tracked_clients: interflow_core::security::MAX_TRACKED_CLIENTS,
             tenants,
         },
@@ -205,7 +212,22 @@ pub fn build_hub_config(
         security: Default::default(),
         heartbeat: Default::default(),
         transport,
-        metrics: Default::default(),
+        // The Prometheus face is the manifest's opt-in (the 2026-11-16
+        // rail): a rendered `metrics_listen` means enabled, bound exactly
+        // there — validation upstream already rejected port-0 forms; this
+        // leg is parse only. Absent = off (the small-fleet default; the
+        // snapshot face carries the observation duty either way).
+        metrics: match &pack.node_config.metrics_listen {
+            Some(raw) => MetricsConfig {
+                enabled: true,
+                listen_addr: raw.parse().map_err(|e| {
+                    config_error(format!("hub metrics_listen address {raw:?} is invalid"))
+                        .with_source(e)
+                })?,
+                ..MetricsConfig::default()
+            },
+            None => MetricsConfig::default(),
+        },
         audit: AuditConfig {
             enabled: true,
             path: Some(pack_dir.join("audit.jsonl").display().to_string()),
@@ -771,10 +793,18 @@ pub async fn run_hub(pack_dir: &Path) -> Result<()> {
     tracing::info!(
         node = %pack.metadata.node,
         generation = pack.policy.generation,
-        origin = if pack.policy_from_state_channel { "state lineage" } else { "pack snapshot" },
+        origin = if pack.policy_origin.from_state_channel() {
+            "state lineage"
+        } else {
+            "pack snapshot"
+        },
         "serving policy gen {} (from {})",
         pack.policy.generation,
-        if pack.policy_from_state_channel { "state lineage" } else { "pack snapshot" },
+        if pack.policy_origin.from_state_channel() {
+            "state lineage"
+        } else {
+            "pack snapshot"
+        },
     );
     let plane = crate::hub::server::build_runtime_tls_plane(&config)?;
     // Composition root: the hub process's one audit writer, spawned from
@@ -867,16 +897,12 @@ pub async fn run_hub(pack_dir: &Path) -> Result<()> {
     }
 
     // The renewal loop's watchdog row: the loop's own cadence anchors the
-    // silence judgment (the 60s CRL-poll cap online; the 1h expiry check
-    // offline), and the loop attests each pass through the TickWatch —
-    // its liveness level, not an external poller's guess.
-    let online_identity =
-        pack.metadata.identity_mode != interflow_identity::manifest::IdentityMode::Offline;
-    let renewal_interval_secs = if online_identity {
-        interflow_renewal::CRL_POLL.as_secs()
-    } else {
-        3600
-    };
+    // silence judgment, and the loop attests each pass through the
+    // TickWatch — its liveness level, not an external poller's guess. The
+    // loop's one pacing fact covers both tiers: the pack watch runs offline
+    // too, and an expired offline credential now fails closed within a
+    // minute rather than an hour.
+    let renewal_interval_secs = interflow_renewal::LIFECYCLE_TICK.as_secs();
     hub_state_handle.watchdog.register(
         "renewal",
         renewal_interval_secs,
@@ -890,15 +916,21 @@ pub async fn run_hub(pack_dir: &Path) -> Result<()> {
         );
     });
 
+    // The loop serves the pack this hub started on and watches the
+    // directory against it (interflow_renewal::PackWatchFace).
+    let pack_face = std::sync::Arc::new(interflow_renewal::PackWatchFace::new(
+        pack.metadata.generation,
+    ));
     tokio::select! {
         result = &mut hub_run => result,
-        result = interflow_renewal::renewal_scheduler_with_watch(
-            pack_dir,
+        reason = interflow_renewal::renewal_scheduler_with_watch(
+            std::sync::Arc::new(pack),
             None,
             Some(crl_hook),
+            pack_face,
             crl_face,
             Some(renewal_watch),
-        ) => result,
+        ) => reason.map(|_| ()),
     }
 }
 
@@ -975,10 +1007,14 @@ pub async fn run_agent(pack_dir: &Path) -> Result<()> {
 
     // Renewal scheduler runs beside the engine: its completion (renewal or
     // CRL update) is a clean restart cycle; signals exit with the
-    // conventional codes.
-    let scheduler_pack_dir = pack_dir.to_owned();
+    // conventional codes. It serves the pack this agent started on and
+    // watches the directory against it (interflow_renewal::PackWatchFace).
+    let pack_face = std::sync::Arc::new(interflow_renewal::PackWatchFace::new(
+        pack.metadata.generation,
+    ));
+    let boot = std::sync::Arc::new(pack);
     let mut scheduler = tokio::spawn(async move {
-        interflow_renewal::renewal_scheduler(&scheduler_pack_dir, renewal_face).await
+        interflow_renewal::renewal_scheduler(boot, pack_face, renewal_face).await
     });
     tokio::select! {
         () = wait_for_shutdown_signal() => {
@@ -1354,5 +1390,112 @@ service = "alpha/desktop/web"
             None,
             "an implicit port cannot be assumed for UDP"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // 装配点金集 ②（(internal design notes)）:
+    // init_pack_logging 的装配经 core 单出处的 build_journal_subscriber
+    // 构造（生产传 io::stdout + env 推导旋钮），金集传捕获 writer + 固定
+    // 旋钮真跑一次——event_format 整枚替换之类的装配错误在这里红，函数级
+    // 测试测不出来。形状规约与 core/mesh/cli/GUI 四面同一份。
+    // -------------------------------------------------------------------
+
+    /// Same shape spec as core's assembly golden: `[<N>]ts␠␠LEVEL␠target:
+    /// message`, RFC3339-µs timestamp (27 bytes), two-space ts→level
+    /// separator, target always present, no ANSI when the policy says off.
+    fn assert_plain_shape(line: &str, journal: bool, level: &str, target: &str, message: &str) {
+        if journal {
+            assert!(
+                line.starts_with('<') && line.contains('>'),
+                "journal-connected line must open with the priority prefix: {line:?}"
+            );
+        } else {
+            assert!(
+                !line.starts_with('<'),
+                "terminal line must not carry a priority prefix: {line:?}"
+            );
+        }
+        assert!(
+            !line.contains("\x1b["),
+            "ANSI-off policy violated: {line:?}"
+        );
+        let body = journal
+            .then(|| line.find('>').map(|i| &line[i + 1..]))
+            .flatten()
+            .unwrap_or(line);
+        let ts = body.split(' ').next().expect("ts is the first token");
+        assert_eq!(ts.len(), 27, "RFC3339 micros shape: {line:?}");
+        assert!(ts.ends_with('Z'), "UTC timestamp: {line:?}");
+        assert!(
+            body[27..].starts_with("  "),
+            "ts→level separator is exactly two spaces: {line:?}"
+        );
+        assert!(body[29..].starts_with(level), "level word: {line:?}");
+        assert!(
+            body.ends_with(&format!("{target}: {message}")),
+            "target: message tail missing: {line:?}"
+        );
+    }
+
+    #[test]
+    fn init_pack_logging_assembly_golden() {
+        use interflow_core::telemetry::build_journal_subscriber;
+        for journal in [false, true] {
+            let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for CaptureWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            // MakeWriter: a fresh writer per line group, appending to the
+            // shared buffer.
+            struct CaptureMW(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+            impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureMW {
+                type Writer = CaptureWriter;
+                fn make_writer(&self) -> Self::Writer {
+                    CaptureWriter(self.0.clone())
+                }
+            }
+            let subscriber = build_journal_subscriber(
+                CaptureMW(capture.clone()),
+                false,
+                journal,
+                tracing_subscriber::EnvFilter::new("info"),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "interflow_mesh::pack", "hello info");
+                tracing::warn!(target: "interflow_mesh::pack", "hello warn");
+            });
+            let bytes = capture.lock().unwrap().clone();
+            let lines: Vec<String> = String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(lines.len(), 2, "one line per event: {lines:?}");
+            assert_plain_shape(
+                &lines[0],
+                journal,
+                "INFO",
+                "interflow_mesh::pack",
+                "hello info",
+            );
+            assert_plain_shape(
+                &lines[1],
+                journal,
+                "WARN",
+                "interflow_mesh::pack",
+                "hello warn",
+            );
+            if journal {
+                assert!(lines[0].starts_with("<6>"), "INFO → 6: {:?}", lines[0]);
+                assert!(lines[1].starts_with("<4>"), "WARN → 4: {:?}", lines[1]);
+            }
+        }
     }
 }

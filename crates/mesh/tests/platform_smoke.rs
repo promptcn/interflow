@@ -27,6 +27,7 @@ use interflow_core::protocol::StreamProto;
 use interflow_mesh::agent::AgentClient;
 use interflow_mesh::agent::handle::AgentHandle;
 use interflow_mesh::config::{AgentConfig, EgressRule, EgressTarget, IngressRule};
+use interflow_testkit::net::free_port;
 use interflow_testkit::{agent_config, hub_config, spawn_hub, wait_agent_connected, wait_for_tcp};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -35,14 +36,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn certs() -> &'static interflow_testkit::certs::TestCerts {
     static C: std::sync::OnceLock<interflow_testkit::certs::TestCerts> = std::sync::OnceLock::new();
     C.get_or_init(|| interflow_testkit::certs::TestCerts::generate("e2e", "platform-smoke"))
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn egress_config(hub_port: u16, echo: SocketAddr) -> AgentConfig {

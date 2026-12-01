@@ -41,6 +41,53 @@ fn expect_chunk(buf: &[u8], want_seq: u32) {
     }
 }
 
+/// The silent-window assertion, straggler-proof.
+///
+/// The phase flip is asynchronous to the backend's send task: chunks the
+/// backend produced BEFORE observing the flip can still land on the wire
+/// right after it — under scheduler load (a loaded parallel test run),
+/// several ticks' worth. Those stragglers are legitimate seq continuation,
+/// not broken silence. Consume them (whole chunks, seq-validated, advancing
+/// `want`) until the connection stays quiet for `quiet`; then hold the
+/// remainder of `window` quiet. A backend that keeps producing AFTER the
+/// flip never quiesces and outlives `window` — that failure is asserted
+/// here. (The 2026-11-08 export-parity flake: the old "no bytes for the
+/// whole window" form reddened healthy runs whenever a starved backend
+/// task delivered a pre-flip chunk inside the window.)
+async fn assert_silence_honored(
+    sock: &mut TcpStream,
+    chunk_bytes: usize,
+    want: &mut u32,
+    quiet: Duration,
+    window: Duration,
+) {
+    let flip_at = Instant::now();
+    loop {
+        match tokio::time::timeout(quiet, read_chunk(sock, chunk_bytes)).await {
+            Err(_) => break, // quiet for a full poll: caught up with pre-flip production
+            Ok(buf) => {
+                expect_chunk(&buf, *want);
+                *want += 1;
+                assert!(
+                    flip_at.elapsed() < window,
+                    "sending never stopped after the Silent flip (stragglers kept arriving \
+                     for {:?})",
+                    flip_at.elapsed()
+                );
+            }
+        }
+    }
+    let hold = window.saturating_sub(flip_at.elapsed());
+    let mut probe = [0u8; 1];
+    let r = tokio::time::timeout(hold, sock.read(&mut probe)).await;
+    assert!(
+        r.is_err(),
+        "no bytes should arrive during the silent window (quiet held only {:?} of {:?})",
+        flip_at.elapsed(),
+        window
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn silence_then_burst_keeps_seq_and_pattern() {
     let chunk = 64;
@@ -49,35 +96,48 @@ async fn silence_then_burst_keeps_seq_and_pattern() {
     sock.set_nodelay(true).expect("nodelay");
 
     // 1) Normal phase: seq 0..=4 strictly increasing, pattern all correct
-    for want in 0..5u32 {
+    let mut want = 0u32;
+    while want < 5 {
         expect_chunk(&read_chunk(&mut sock, chunk).await, want);
+        want += 1;
     }
 
-    // 2) Silent phase: 500ms of zero bytes at a 20ms interval = proof sending stopped
+    // 2) Silent phase: within 500ms of the flip, sending stops and STAYS
+    //    stopped (pre-flip stragglers consumed first — see the helper)
     backend.set_phase(BackendPhase::Silent);
-    let mut probe = [0u8; 1];
-    let r = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut probe)).await;
-    assert!(
-        r.is_err(),
-        "no bytes should arrive during the silent window"
-    );
+    assert_silence_honored(
+        &mut sock,
+        chunk,
+        &mut want,
+        Duration::from_millis(100),
+        Duration::from_millis(500),
+    )
+    .await;
 
-    // 3) Recovery + burst=8: arrives back-to-back immediately, seq strictly consecutive from 5
+    // 3) Recovery + burst=8: arrives back-to-back, seq strictly consecutive.
+    //    The 2s budget is calibrated to catch "the burst machinery is broken
+    //    / nothing arrives" — NOT sub-second latency: 8 chunks at the broken
+    //    paced shape (20ms each = 160ms) would still fit a 500ms budget, so
+    //    a tight one buys no discriminating power, only load sensitivity
+    //    (the 2026-11-08 export-parity flake class: a starved runner blew it).
     backend.set_burst_chunks(8);
     backend.set_phase(BackendPhase::Normal);
     let t0 = Instant::now();
-    for want in 5..13u32 {
+    for _ in 0..8u32 {
         expect_chunk(&read_chunk(&mut sock, chunk).await, want);
+        want += 1;
     }
     assert!(
-        t0.elapsed() < Duration::from_millis(500),
-        "the burst must arrive immediately after recovery (actual {:?})",
+        t0.elapsed() < Duration::from_secs(2),
+        "the burst must arrive after recovery without waiting out the ticker (actual {:?})",
         t0.elapsed()
     );
 
-    // 4) Ticker recovery: subsequent chunks continue with seq 13, 14 (no reset, no gaps)
-    expect_chunk(&read_chunk(&mut sock, chunk).await, 13);
-    expect_chunk(&read_chunk(&mut sock, chunk).await, 14);
+    // 4) Ticker recovery: subsequent chunks continue with no reset, no gaps
+    expect_chunk(&read_chunk(&mut sock, chunk).await, want);
+    want += 1;
+    expect_chunk(&read_chunk(&mut sock, chunk).await, want);
+    want += 1;
 
     // 5) Default burst=0 (unset): after a second silence→recovery the ticker resumes sending,
     //    seq stays consecutive
@@ -85,19 +145,20 @@ async fn silence_then_burst_keeps_seq_and_pattern() {
     backend.set_phase(BackendPhase::Silent);
     tokio::time::sleep(Duration::from_millis(120)).await;
     backend.set_phase(BackendPhase::Normal);
-    let mut want = 15u32;
     // The ticker idles during silence; after recovery at most one period is skipped —
     // receive two chunks to verify continuity
     let buf = read_chunk(&mut sock, chunk).await;
     let (_, seq) = decode_chunk(&buf);
     want = want.max(seq);
     expect_chunk(&buf, want);
-    expect_chunk(&read_chunk(&mut sock, chunk).await, want + 1);
+    want += 1;
+    expect_chunk(&read_chunk(&mut sock, chunk).await, want);
+    want += 1;
 
     // Read-side discard semantics: writing something into the connection must not break the
     // backend (the SSE backend does not echo; this only verifies the connection is alive)
     sock.write_all(b"ping").await.expect("write probe");
-    expect_chunk(&read_chunk(&mut sock, chunk).await, want + 2);
+    expect_chunk(&read_chunk(&mut sock, chunk).await, want);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -108,25 +169,39 @@ async fn phase_flip_is_broadcast_to_all_connections() {
     let mut b = TcpStream::connect(addr).await.expect("connect b");
 
     // Both connections start from seq 0 independently (per-connection counters)
-    expect_chunk(&read_chunk(&mut a, chunk).await, 0);
-    expect_chunk(&read_chunk(&mut b, chunk).await, 0);
+    let mut want_a = 0u32;
+    let mut want_b = 0u32;
+    expect_chunk(&read_chunk(&mut a, chunk).await, want_a);
+    want_a += 1;
+    expect_chunk(&read_chunk(&mut b, chunk).await, want_b);
+    want_b += 1;
 
-    // Global silence: both connections stop sending at once
+    // Global silence: both connections stop sending at once (straggler-proof
+    // window — same form as the anchor test above)
     backend.set_phase(BackendPhase::Silent);
-    let mut probe = [0u8; 1];
-    for sock in [&mut a, &mut b] {
-        let r = tokio::time::timeout(Duration::from_millis(300), sock.read(&mut probe)).await;
-        assert!(
-            r.is_err(),
-            "the broadcast silence must stop both connections"
-        );
-    }
+    assert_silence_honored(
+        &mut a,
+        chunk,
+        &mut want_a,
+        Duration::from_millis(100),
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_silence_honored(
+        &mut b,
+        chunk,
+        &mut want_b,
+        Duration::from_millis(100),
+        Duration::from_millis(300),
+    )
+    .await;
 
     // Global recovery + burst: both connections burst at once, seq consecutive on each
     backend.set_burst_chunks(2);
     backend.set_phase(BackendPhase::Normal);
-    for sock in [&mut a, &mut b] {
-        expect_chunk(&read_chunk(sock, chunk).await, 1);
-        expect_chunk(&read_chunk(sock, chunk).await, 2);
+    for (sock, want) in [(&mut a, &mut want_a), (&mut b, &mut want_b)] {
+        expect_chunk(&read_chunk(sock, chunk).await, *want);
+        *want += 1;
+        expect_chunk(&read_chunk(sock, chunk).await, *want);
     }
 }

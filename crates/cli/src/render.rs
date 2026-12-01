@@ -19,10 +19,11 @@
 //! one-line include per context.
 
 use interflow_buildinfo::BUILD_TAG;
+use interflow_identity::body_size::BodySizeLimit;
 use interflow_identity::manifest::{IngressConfig, Manifest, PublicTlsMode, RouteConfig};
 use interflow_identity::pack::PackKind;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default server-side install root (`node install --root` overrides it).
 pub const DEFAULT_INSTALL_ROOT: &str = "/srv/interflow";
@@ -34,6 +35,15 @@ pub const NGINX_INTERNAL_HTTPS_LISTEN: &str = "127.0.0.1:9443";
 /// Loopback listener the rendered registrar unit serves on (fronted by the
 /// nginx stream fragment when the deployment converges on a single 443).
 pub const REGISTRAR_LISTEN: &str = "127.0.0.1:18666";
+/// The `client_max_body_size` a route's vhost carries when `[[route]]`
+/// declares no `max_body_size`.
+///
+/// nginx's own default is 1m, and a server block that carries no directive
+/// inherits it: every upload above 1 MB behind a rendered vhost was answered
+/// 413 before it reached the tunnel
+/// 100m is the ceiling the hand-written vhosts carried before the renderer
+/// took them over; a backend with a different limit declares its own.
+pub const DEFAULT_MAX_BODY_SIZE: BodySizeLimit = BodySizeLimit::from_mib(100);
 
 /// Server-side install path of a node pack.
 pub fn installed_pack_dir(root: &str, kind: PackKind, node: &str) -> String {
@@ -83,6 +93,11 @@ pub const fn node_engine_binary(kind: PackKind, mesh_role: bool) -> &'static str
 // build their expected lines from these functions, so the wording cannot
 // drift between renderer and tests.
 
+/// The opening of every vintage line — the one token that marks a line as
+/// provenance. [`strip_vintage`] keys on it, so "differs only in its
+/// vintage" is a judgment the renderer and its consumers share.
+pub const VINTAGE_PREFIX: &str = "# rendered by interflow-cli ";
+
 /// The provenance comment every manifest-derived artifact carries right
 /// under its description line.
 ///
@@ -90,14 +105,30 @@ pub const fn node_engine_binary(kind: PackKind, mesh_role: bool) -> &'static str
 /// manifest file's exact bytes — the same input `plan apply`/`plan stage`
 /// rendered from).
 pub fn vintage_comment(manifest_sha256: &str) -> String {
-    format!("# rendered by interflow-cli {BUILD_TAG} from manifest sha256:{manifest_sha256}\n")
+    format!("{VINTAGE_PREFIX}{BUILD_TAG} from manifest sha256:{manifest_sha256}\n")
 }
 
 /// The build-only provenance line for artifacts rendered without manifest
 /// bytes at hand — `node install` re-derives units from the pack, and the
 /// build tag is the whole vintage that path owns.
 pub fn build_vintage_comment() -> String {
-    format!("# rendered by interflow-cli {BUILD_TAG}\n")
+    format!("{VINTAGE_PREFIX}{BUILD_TAG}\n")
+}
+
+/// The text without its vintage lines.
+///
+/// What the artifact DOES, stripped of where it came from. Two renders of
+/// the same declaration by different builds differ only in these lines;
+/// comparing the stripped forms is how a consumer tells a change the
+/// servers must receive from a re-stamp.
+pub fn strip_vintage(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.starts_with(VINTAGE_PREFIX))
+        .fold(String::with_capacity(text.len()), |mut out, line| {
+            out.push_str(line);
+            out.push('\n');
+            out
+        })
 }
 
 /// systemd unit for a node pack — a pure function of the manifest fields.
@@ -209,12 +240,47 @@ fn loopback_target(listen: &str) -> String {
     }
 }
 
+/// The front proxy's own machine facts, as opposed to what the declaration
+/// says: the ports it listens on and where it keeps certificates.
+///
+/// Every fragment is a function of the declaration AND of this layout.
+/// Production ever passes one value ([`NginxLayout::deployed`]); a test that
+/// stands up a real nginx passes its own — free ports, a scratch certificate
+/// directory — through the very same renderer, so what it runs is what ships
+/// down to the layout, with no text edited in between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NginxLayout {
+    /// The loopback listener the stream layer dispatches business SNI to
+    /// and the vhosts terminate TLS on (`ip:port`).
+    pub internal_https_listen: String,
+    /// What the stream layer's public listener binds (`443` — every
+    /// interface; an `ip:port` narrows it).
+    pub public_tls_listen: String,
+    /// What the plain-HTTP listener binds (ACME challenges + redirect).
+    pub plain_http_listen: String,
+    /// Where the vhosts' certificates live: `<dir>/<host>.crt` and `.key`.
+    pub certs_dir: PathBuf,
+}
+
+impl NginxLayout {
+    /// The layout the rendered fragments are written for.
+    pub fn deployed() -> Self {
+        Self {
+            internal_https_listen: NGINX_INTERNAL_HTTPS_LISTEN.to_owned(),
+            public_tls_listen: "443".to_owned(),
+            plain_http_listen: "80".to_owned(),
+            certs_dir: PathBuf::from("/etc/nginx/certs"),
+        }
+    }
+}
+
 /// `nginx/stream/interflow-stream.conf` — SNI dispatch on the single public
 /// port.
 ///
 /// Business TLS terminates on the internal https listener, control and
 /// registrar server names pass through so their mTLS stays end-to-end.
 pub fn nginx_stream_fragment(
+    layout: &NginxLayout,
     manifest: &Manifest,
     manifest_sha256: &str,
 ) -> interflow_core::error::Result<String> {
@@ -245,6 +311,8 @@ pub fn nginx_stream_fragment(
         writeln!(map, "    {host:<width$}  {target};   # {note}")
             .expect("writing to a String cannot fail");
     }
+    let internal = &layout.internal_https_listen;
+    let public_tls_listen = &layout.public_tls_listen;
     Ok(format!(
         "# Generated by interflow-cli — single public port: 443 SNI dispatch.\n{vintage}\
          #\n\
@@ -268,10 +336,10 @@ pub fn nginx_stream_fragment(
          # preamble before their TLS handshake).\n\
          map $ssl_preread_server_name $interflow_backend {{\n\
          \x20   hostnames;\n\
-         \x20   default                 {NGINX_INTERNAL_HTTPS_LISTEN};   # business → internal TLS termination\n\
+         \x20   default                 {internal};   # business → internal TLS termination\n\
          {map}}}\n\
          \nserver {{\n\
-         \x20   listen 443;\n\
+         \x20   listen {public_tls_listen};\n\
          \x20   ssl_preread on;\n\
          \x20   proxy_protocol on;\n\
          \x20   proxy_pass $interflow_backend;\n\
@@ -316,12 +384,17 @@ pub fn nginx_shared_fragment(manifest_sha256: &str) -> String {
 }
 
 /// `nginx/http/interflow-http.conf` — port 80: ACME challenges + redirect.
-pub fn nginx_http_fragment(routes: &[RouteConfig], manifest_sha256: &str) -> String {
+pub fn nginx_http_fragment(
+    layout: &NginxLayout,
+    routes: &[RouteConfig],
+    manifest_sha256: &str,
+) -> String {
     let hosts: Vec<&str> = routes.iter().map(|r| r.host.as_str()).collect();
+    let plain_http_listen = &layout.plain_http_listen;
     format!(
         "# Generated by interflow-cli — port 80: ACME challenges + redirect.\n{vintage}\
          server {{\n\
-         \x20   listen 80;\n\
+         \x20   listen {plain_http_listen};\n\
          \x20   server_name {hosts};\n\
          \n\
          \x20   # Let's Encrypt HTTP-01 challenges (certbot --webroot -w /var/www/certbot);\n\
@@ -342,12 +415,21 @@ pub fn nginx_http_fragment(routes: &[RouteConfig], manifest_sha256: &str) -> Str
 /// `nginx/http/interflow-vhost-<ingress>.conf` — the business vhosts for one
 /// ingress: TLS termination on the internal listener, XFF restoration,
 /// unbuffered streaming and WebSocket upgrade.
+///
+/// Each server block also carries its route's request-body ceiling: the
+/// declared `max_body_size`, else [`DEFAULT_MAX_BODY_SIZE`]. It sits at
+/// server level, so every location of the vhost inherits it — nginx's own
+/// default there is 1m, which answered every larger upload 413 before the
+/// request reached the tunnel.
 pub fn nginx_vhost_fragment(
+    layout: &NginxLayout,
     node: &str,
     cfg: &IngressConfig,
     routes: &[RouteConfig],
     manifest_sha256: &str,
 ) -> String {
+    let internal = &layout.internal_https_listen;
+    let certs_dir = layout.certs_dir.display();
     let port = cfg
         .listen
         .rsplit_once(':')
@@ -355,17 +437,28 @@ pub fn nginx_vhost_fragment(
     let mut servers = String::new();
     for route in routes {
         let host = &route.host;
+        let max_body_size = route.max_body_size.unwrap_or(DEFAULT_MAX_BODY_SIZE);
         write!(
             servers,
             "server {{\n\
-             \x20   listen {NGINX_INTERNAL_HTTPS_LISTEN} ssl http2 proxy_protocol;\n\
+             \x20   listen {internal} ssl http2 proxy_protocol;\n\
              \x20   server_name {host};\n\
+             \n\
+             \x20   # Request-body ceiling — match the backend's own upload limit\n\
+             \x20   # (per route: [[route]] max_body_size; nginx's own default is 1m).\n\
+             \x20   client_max_body_size {max_body_size};\n\
              \n\
              \x20   # Fill in your public certificate (e.g. certbot's\n\
              \x20   # /etc/letsencrypt/live/<domain>/fullchain.pem).\n\
-             \x20   ssl_certificate     /etc/nginx/certs/{host}.crt;\n\
-             \x20   ssl_certificate_key /etc/nginx/certs/{host}.key;\n\
-             \x20   ssl_protocols TLSv1.3;\n\
+             \x20   ssl_certificate     {certs_dir}/{host}.crt;\n\
+             \x20   ssl_certificate_key {certs_dir}/{host}.key;\n\
+             \x20   # A public vhost serves any client, not only modern ones — third-party\n\
+             \x20   # pushers still arrive on TLS 1.2. 1.2 is admitted on the vhost's terms,\n\
+             \x20   # forward secrecy and AEAD only (the ciphers line governs 1.2 alone).\n\
+             \x20   ssl_protocols TLSv1.2 TLSv1.3;\n\
+             \x20   ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+             ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
+             ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;\n\
              \n\
              \x20   location / {{\n\
              \x20       limit_req zone=interflow_req burst=60 nodelay;\n\
@@ -623,12 +716,20 @@ echo "machine prepared — per node: interflow-cli node install --pack packs/<ki
     )
 }
 
-fn write_fragment(path: &Path, body: &str) -> interflow_core::error::Result<()> {
+/// Writes a rendered text file, creating its parent directories.
+pub(crate) fn write_fragment(path: &Path, body: &str) -> interflow_core::error::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, body)?;
     Ok(())
+}
+
+/// The systemd unit file name for one node — the one spelling the dist
+/// review copy ([`derived_set`]) and the server's `node install` share.
+#[must_use]
+pub fn unit_file_name(kind: PackKind, node: &str) -> String {
+    format!("interflow-{}-{node}.service", kind.as_str())
 }
 
 /// Writes `systemd/interflow-<kind>-<node>.service`.
@@ -639,9 +740,7 @@ pub fn write_node_unit(
     mesh_role: bool,
     root: &str,
 ) -> interflow_core::error::Result<()> {
-    let path = out_root
-        .join("systemd")
-        .join(format!("interflow-{}-{node}.service", kind.as_str()));
+    let path = out_root.join("systemd").join(unit_file_name(kind, node));
     write_fragment(&path, &node_unit(root, kind, node, mesh_role))
 }
 
@@ -656,10 +755,15 @@ pub fn write_registrar_unit(
     write_fragment(&path, &registrar_unit(manifest, root, manifest_sha256))
 }
 
-/// One rendered nginx fragment: its tree-relative path and its full body.
+/// One rendered nginx fragment: its tree-relative path, its full body, and
+/// — carried from the render, never re-derived from the path — the deployed
+/// directory it belongs to and its file name there.
+#[derive(Debug, Clone)]
 pub struct RenderedFragment {
     pub rel: String,
     pub body: String,
+    pub dir: FragmentDir,
+    pub file: String,
 }
 
 /// The nginx fragment set — the single composition `plan apply` (whole
@@ -669,33 +773,30 @@ pub struct RenderedFragment {
 /// dist face); `Some(&[nodes])` renders the shared set plus exactly those
 /// ingresses' vhosts (a staged host tree never carries another ingress's
 /// vhost; undeclared names render nothing — the callers gate declaration
-/// before composing). The set is a pure function of the manifest: same
-/// declaration + same build ⇒ same bytes, which is what makes stage's
-/// fresh render byte-comparable with the dist copies.
-fn fragment(rel: &str, body: String) -> RenderedFragment {
-    RenderedFragment {
-        rel: rel.to_owned(),
-        body,
-    }
-}
-
-pub fn nginx_fragment_set(
+/// before composing). The set is a pure function of the manifest and of
+/// [`NginxLayout`]: same declaration + same build ⇒ same bytes, which is
+/// what makes stage's fresh render byte-comparable with the dist copies.
+pub fn nginx_fragment_set_in(
+    layout: &NginxLayout,
     manifest: &Manifest,
     manifest_sha256: &str,
     ingress_nodes: Option<&[String]>,
 ) -> interflow_core::error::Result<Vec<RenderedFragment>> {
     let mut fragments = vec![
         fragment(
-            "nginx/stream/interflow-stream.conf",
-            nginx_stream_fragment(manifest, manifest_sha256)?,
+            FragmentDir::Stream,
+            "interflow-stream.conf",
+            nginx_stream_fragment(layout, manifest, manifest_sha256)?,
         ),
         fragment(
-            "nginx/http/interflow-shared.conf",
+            FragmentDir::Http,
+            "interflow-shared.conf",
             nginx_shared_fragment(manifest_sha256),
         ),
         fragment(
-            "nginx/http/interflow-http.conf",
-            nginx_http_fragment(&manifest.route, manifest_sha256),
+            FragmentDir::Http,
+            "interflow-http.conf",
+            nginx_http_fragment(layout, &manifest.route, manifest_sha256),
         ),
     ];
     let nodes: Vec<(&String, &IngressConfig)> = match ingress_nodes {
@@ -707,11 +808,41 @@ pub fn nginx_fragment_set(
     };
     for (node, cfg) in nodes {
         fragments.push(fragment(
-            &format!("nginx/http/interflow-vhost-{node}.conf"),
-            nginx_vhost_fragment(node, cfg, &manifest.route, manifest_sha256),
+            FragmentDir::Http,
+            &format!("interflow-vhost-{node}.conf"),
+            nginx_vhost_fragment(layout, node, cfg, &manifest.route, manifest_sha256),
         ));
     }
     Ok(fragments)
+}
+
+/// [`nginx_fragment_set_in`] for the deployed layout — the set `plan apply`,
+/// `plan stage` and `doctor` render.
+pub fn nginx_fragment_set(
+    manifest: &Manifest,
+    manifest_sha256: &str,
+    ingress_nodes: Option<&[String]>,
+) -> interflow_core::error::Result<Vec<RenderedFragment>> {
+    nginx_fragment_set_in(
+        &NginxLayout::deployed(),
+        manifest,
+        manifest_sha256,
+        ingress_nodes,
+    )
+}
+
+/// Assembles one fragment from its deployed location and its body.
+fn fragment(dir: FragmentDir, file: &str, body: String) -> RenderedFragment {
+    RenderedFragment {
+        rel: FragmentRel {
+            dir,
+            file: file.to_owned(),
+        }
+        .tree_rel(),
+        body,
+        dir,
+        file: file.to_owned(),
+    }
 }
 
 /// A deployed directory the nginx fragment set composes into: the staging
@@ -793,8 +924,11 @@ pub fn nginx_fragment_rel_paths(ingress_nodes: &[String]) -> Vec<FragmentRel> {
     rels
 }
 
-/// Writes a rendered fragment set under `out_root` at each fragment's own
-/// relative path.
+/// Writes a rendered fragment set under `out_root`.
+///
+/// Each fragment lands at its own relative path. This is the staging
+/// tree's writer — a fresh tree, so every file is new; the dist tree
+/// converges through [`derived_set`] instead.
 pub fn write_fragments(
     out_root: &Path,
     fragments: &[RenderedFragment],
@@ -803,21 +937,6 @@ pub fn write_fragments(
         write_fragment(&out_root.join(&piece.rel), &piece.body)?;
     }
     Ok(())
-}
-
-/// Writes the `nginx/` fragment set for frontend-proxy deployments.
-pub fn write_nginx_fragments(
-    out_root: &Path,
-    manifest: &Manifest,
-    manifest_sha256: &str,
-) -> interflow_core::error::Result<()> {
-    if manifest.public_tls.mode != PublicTlsMode::FrontendProxy {
-        return Ok(());
-    }
-    write_fragments(
-        out_root,
-        &nginx_fragment_set(manifest, manifest_sha256, None)?,
-    )
 }
 
 /// Writes `install.sh` at the dist root.
@@ -831,6 +950,209 @@ pub fn write_install_sh(
         &install_sh(manifest, manifest_sha256),
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The derived tree
+// ---------------------------------------------------------------------------
+
+/// A directory under the dist root whose contents this renderer names —
+/// every file it holds is one [`derived_set`] renders, so a file of the
+/// renderer's naming that the set no longer names is superseded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DerivedDir {
+    /// `systemd/` — the review copies of the node units.
+    Systemd,
+    /// `nginx/<dir>/` — the fragment set the front proxy serves.
+    Nginx(FragmentDir),
+}
+
+impl DerivedDir {
+    /// Every managed directory, in reconciliation order.
+    pub const ALL: [Self; 3] = [
+        Self::Systemd,
+        Self::Nginx(FragmentDir::Http),
+        Self::Nginx(FragmentDir::Stream),
+    ];
+
+    /// The directory's path relative to the dist root.
+    #[must_use]
+    pub const fn rel(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd",
+            Self::Nginx(dir) => match dir {
+                FragmentDir::Http => "nginx/http",
+                FragmentDir::Stream => "nginx/stream",
+            },
+        }
+    }
+}
+
+/// The file-name stem every artifact of the managed directories carries.
+const OWNED_ARTIFACT_STEM: &str = "interflow-";
+
+/// Where the nginx fragments are deployed on the front proxy — the root
+/// the handoff copies into and the deployed-directory reconciliation reads;
+/// its `http/` and `stream/` subdirectories are the copy targets.
+pub const DEPLOYED_NGINX_ROOT: &str = "/etc/nginx/interflow";
+
+/// Whether `file_name` is one THIS renderer names in `dir`.
+///
+/// The ownership rule that tells the derived tree's files from anything
+/// else lying in the same directory: `interflow-*.service` units,
+/// `interflow-*.conf` fragments. One source for the dist tree's pruning
+/// and the deployed nginx directory's reconciliation: a name either of
+/// them treats as interflow's, both do.
+#[must_use]
+pub fn is_owned_artifact(dir: DerivedDir, file_name: &str) -> bool {
+    let extension = match dir {
+        DerivedDir::Systemd => "service",
+        DerivedDir::Nginx(_) => "conf",
+    };
+    file_name.starts_with(OWNED_ARTIFACT_STEM)
+        && std::path::Path::new(file_name)
+            .extension()
+            .is_some_and(|ext| ext == extension)
+}
+
+/// What one derived file is — what a change to it means downstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedKind {
+    /// A systemd unit under `systemd/`: the review copy. `node install`
+    /// re-derives the unit on the server from the pack, so dist's copy
+    /// changing asks nothing of anyone.
+    Unit,
+    /// An nginx fragment: the set the front proxy serves, carried there by
+    /// hand. No hot-reload lane reaches it — a change the servers must
+    /// receive is an operator step.
+    NginxFragment,
+    /// `install.sh`: the machine bootstrap script.
+    InstallSh,
+}
+
+/// Where a derived file lives — its directory membership carried from the
+/// render, never re-derived from the path downstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DerivedPlace {
+    Systemd { file: String },
+    Nginx { dir: FragmentDir, file: String },
+    InstallSh,
+}
+
+impl DerivedPlace {
+    /// The managed directory this file sits in — `None` for `install.sh`,
+    /// the one derived file at the dist root.
+    #[must_use]
+    pub const fn managed_dir(&self) -> Option<DerivedDir> {
+        match self {
+            Self::Systemd { .. } => Some(DerivedDir::Systemd),
+            Self::Nginx { dir, .. } => Some(DerivedDir::Nginx(*dir)),
+            Self::InstallSh => None,
+        }
+    }
+
+    /// The file name inside its directory (or at the dist root).
+    #[must_use]
+    pub fn file(&self) -> &str {
+        match self {
+            Self::Systemd { file } | Self::Nginx { file, .. } => file,
+            Self::InstallSh => "install.sh",
+        }
+    }
+
+    /// The path relative to the dist root.
+    #[must_use]
+    pub fn rel(&self) -> String {
+        match self.managed_dir() {
+            Some(dir) => format!("{}/{}", dir.rel(), self.file()),
+            None => self.file().to_owned(),
+        }
+    }
+}
+
+/// One file of the derived tree.
+#[derive(Debug, Clone)]
+pub struct DerivedFile {
+    pub place: DerivedPlace,
+    pub body: String,
+}
+
+impl DerivedFile {
+    /// The path relative to the dist root.
+    #[must_use]
+    pub fn rel(&self) -> String {
+        self.place.rel()
+    }
+
+    /// What this file is.
+    #[must_use]
+    pub const fn kind(&self) -> DerivedKind {
+        match self.place {
+            DerivedPlace::Systemd { .. } => DerivedKind::Unit,
+            DerivedPlace::Nginx { .. } => DerivedKind::NginxFragment,
+            DerivedPlace::InstallSh => DerivedKind::InstallSh,
+        }
+    }
+}
+
+/// The derived tree in full.
+///
+/// Every deployment artifact that is a pure function of the declaration
+/// and carries no identity — the node units, the registrar unit, the
+/// nginx fragment set, `install.sh`. Cheap to render and never
+/// hot-reloaded, so `plan apply` converges it on EVERY fork; across the
+/// policy/identity separation only the packs are ever skipped. One
+/// composition: `plan apply`, its freshness probe and the render
+/// snapshots all read this list, so an artifact added here is written,
+/// probed and locked by the same change.
+pub fn derived_set(
+    manifest: &Manifest,
+    manifest_sha256: &str,
+) -> interflow_core::error::Result<Vec<DerivedFile>> {
+    let root = DEFAULT_INSTALL_ROOT;
+    let mut files = Vec::new();
+    let mut unit = |kind: PackKind, node: &str, mesh_role: bool| {
+        files.push(DerivedFile {
+            place: DerivedPlace::Systemd {
+                file: unit_file_name(kind, node),
+            },
+            body: node_unit(root, kind, node, mesh_role),
+        });
+    };
+    for node in manifest.mesh.hub.keys() {
+        unit(PackKind::Hub, node, true);
+    }
+    for node in manifest.ingress.keys() {
+        unit(PackKind::Ingress, node, false);
+    }
+    for node in manifest.agent.keys() {
+        let mesh_role = manifest.agent_has_mesh_role(node);
+        unit(PackKind::Agent, node, mesh_role);
+    }
+    if has_registrar(manifest) {
+        files.push(DerivedFile {
+            place: DerivedPlace::Systemd {
+                file: "interflow-registrar.service".to_owned(),
+            },
+            body: registrar_unit(manifest, root, manifest_sha256),
+        });
+    }
+    if manifest.public_tls.mode == PublicTlsMode::FrontendProxy {
+        for piece in nginx_fragment_set(manifest, manifest_sha256, None)? {
+            files.push(DerivedFile {
+                place: DerivedPlace::Nginx {
+                    dir: piece.dir,
+                    file: piece.file,
+                },
+                body: piece.body,
+            });
+        }
+    }
+    files.push(DerivedFile {
+        place: DerivedPlace::InstallSh,
+        body: install_sh(manifest, manifest_sha256),
+    });
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -1044,7 +1366,8 @@ service = "default/desktop/asr"
         // And the map itself: an IPv6 control endpoint lands whole.
         let manifest = Manifest::parse(FRONTEND_MANIFEST).expect("frontend manifest parses");
         let sha = interflow_util::sha256_hex(FRONTEND_MANIFEST.as_bytes());
-        let stream = nginx_stream_fragment(&manifest, &sha).expect("stream fragment renders");
+        let stream = nginx_stream_fragment(&NginxLayout::deployed(), &manifest, &sha)
+            .expect("stream fragment renders");
         assert!(
             stream.contains("example.com  127.0.0.1:16666"),
             "the SNI map keys on the endpoint's host: {stream}"
@@ -1149,6 +1472,134 @@ service = "default/desktop/asr"
         assert!(!unit.contains(&vintage));
     }
 
+    /// Every vhost carries a request-body ceiling, and carries its own: the
+    /// route's declared one, else the renderer default. The value is a typed
+    /// ceiling, so what lands in the directive is exactly what was declared
+    /// — canonical spelling, one token — at server level, where every
+    /// location inherits it.
+    #[test]
+    fn every_vhost_carries_its_own_body_size_ceiling() {
+        let sha = "sha256:fixture";
+        let layout = NginxLayout::deployed();
+        let mut manifest = Manifest::parse(FRONTEND_MANIFEST).expect("manifest parses");
+        let cfg = manifest
+            .ingress
+            .get("edge")
+            .cloned()
+            .expect("the edge ingress");
+
+        let undeclared = nginx_vhost_fragment(&layout, "edge", &cfg, &manifest.route, sha);
+        assert!(
+            undeclared.contains(&format!(
+                "    client_max_body_size {DEFAULT_MAX_BODY_SIZE};\n"
+            )),
+            "an undeclared route renders the default: {undeclared}"
+        );
+
+        manifest.route[0].max_body_size = Some("25M".parse().expect("a size"));
+        let declared = nginx_vhost_fragment(&layout, "edge", &cfg, &manifest.route, sha);
+        assert!(
+            declared.contains("    client_max_body_size 25m;\n"),
+            "a declared route renders its own ceiling: {declared}"
+        );
+        assert!(
+            !declared.contains(&DEFAULT_MAX_BODY_SIZE.to_string()),
+            "the default yields to the declaration: {declared}"
+        );
+
+        // Two routes, one ceiling declared: each server block carries its
+        // own, and nothing else's.
+        let two = format!(
+            "{FRONTEND_MANIFEST}[[route]]\nhost = \"tts.example.com\"\n\
+             service = \"main/desktop/app\"\nmax_body_size = \"2m\"\n"
+        );
+        let two = Manifest::parse(&two).expect("two-route manifest parses");
+        let cfg = two.ingress.get("edge").cloned().expect("the edge ingress");
+        let body = nginx_vhost_fragment(&layout, "edge", &cfg, &two.route, sha);
+        for (host, ceiling) in [
+            ("app.example.com", DEFAULT_MAX_BODY_SIZE.to_string()),
+            ("tts.example.com", "2m".to_owned()),
+        ] {
+            let block = body
+                .split("server {")
+                .find(|block| block.contains(&format!("server_name {host};")))
+                .expect("a server block per route");
+            assert_eq!(
+                block.matches("client_max_body_size").count(),
+                1,
+                "{host}: exactly one ceiling — {block}"
+            );
+            assert!(
+                block.contains(&format!("client_max_body_size {ceiling};")),
+                "{host}: — {block}"
+            );
+            // Server level: the directive precedes the first location.
+            assert!(
+                block.find("client_max_body_size") < block.find("location /"),
+                "{host}: the ceiling sits above the locations — {block}"
+            );
+        }
+    }
+
+    /// The layout is the whole of the front proxy's machine facts: a
+    /// different layout changes exactly those four things and nothing else.
+    /// Its render equals the deployed one with the four facts substituted —
+    /// so a real nginx standing up on a test layout runs the shipped
+    /// fragments down to the layout, not an approximation of them.
+    #[test]
+    fn the_layout_is_the_whole_difference_between_renders() {
+        let manifest = Manifest::parse(TWO_INGRESS_MANIFEST).expect("manifest parses");
+        let sha = "sha256:fixture";
+        let deployed = NginxLayout::deployed();
+        let scratch = NginxLayout {
+            internal_https_listen: "127.0.0.1:29443".to_owned(),
+            public_tls_listen: "127.0.0.1:2443".to_owned(),
+            plain_http_listen: "127.0.0.1:2080".to_owned(),
+            certs_dir: PathBuf::from("/scratch/certs"),
+        };
+        let relayout = |text: &str| {
+            text.replace(
+                deployed.internal_https_listen.as_str(),
+                &scratch.internal_https_listen,
+            )
+            .replace(
+                &format!("listen {};", deployed.public_tls_listen),
+                &format!("listen {};", scratch.public_tls_listen),
+            )
+            .replace(
+                &format!("listen {};", deployed.plain_http_listen),
+                &format!("listen {};", scratch.plain_http_listen),
+            )
+            .replace(
+                &format!("{}/", deployed.certs_dir.display()),
+                &format!("{}/", scratch.certs_dir.display()),
+            )
+        };
+        let shipped = nginx_fragment_set(&manifest, sha, None).expect("deployed set renders");
+        let on_scratch =
+            nginx_fragment_set_in(&scratch, &manifest, sha, None).expect("scratch set renders");
+        assert_eq!(shipped.len(), on_scratch.len());
+        for (shipped, on_scratch) in shipped.iter().zip(&on_scratch) {
+            assert_eq!(shipped.rel, on_scratch.rel, "the layout moves no file");
+            assert_eq!(
+                relayout(&shipped.body),
+                on_scratch.body,
+                "{}: only the layout facts differ",
+                shipped.rel
+            );
+        }
+        // The deployed layout is the documented one.
+        assert_eq!(deployed.internal_https_listen, NGINX_INTERNAL_HTTPS_LISTEN);
+        assert_eq!(
+            (
+                deployed.public_tls_listen.as_str(),
+                deployed.plain_http_listen.as_str()
+            ),
+            ("443", "80")
+        );
+        assert_eq!(deployed.certs_dir, PathBuf::from("/etc/nginx/certs"));
+    }
+
     /// The host-filtered set is the minimal face: the shared three plus
     /// exactly the named ingresses' vhosts — a staged tree never carries
     /// another ingress's vhost, and the shared bytes are identical
@@ -1176,5 +1627,169 @@ service = "default/desktop/asr"
                 assert_eq!(piece.body, same.body, "{}", piece.rel);
             }
         }
+    }
+
+    /// The derived set is one composition in a fixed order: every node's
+    /// unit, the registrar unit when the deployment runs one, the nginx
+    /// fragment set under a front proxy, and `install.sh` — nothing else.
+    #[test]
+    fn derived_set_is_the_whole_derived_tree() {
+        let sha = "sha256:fixture";
+        let front_proxy = Manifest::parse(TWO_INGRESS_MANIFEST).expect("manifest parses");
+        let rels: Vec<String> = derived_set(&front_proxy, sha)
+            .expect("derived set renders")
+            .iter()
+            .map(DerivedFile::rel)
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "systemd/interflow-ingress-backup.service",
+                "systemd/interflow-ingress-edge.service",
+                "systemd/interflow-agent-desktop.service",
+                "nginx/stream/interflow-stream.conf",
+                "nginx/http/interflow-shared.conf",
+                "nginx/http/interflow-http.conf",
+                "nginx/http/interflow-vhost-backup.conf",
+                "nginx/http/interflow-vhost-edge.conf",
+                "install.sh",
+            ]
+        );
+
+        // A mesh deployment with a registrar renders its hub unit, the
+        // registrar unit, and no fragment at all.
+        let with_registrar = format!(
+            "{}[registrar]\nendpoint = \"https://registrar.example.com\"\n",
+            MINIMAL_MANIFEST.replace(
+                "mode = \"offline\"",
+                "mode = \"registrar\"\nleaf_ttl = \"24h\"",
+            )
+        );
+        let mesh = Manifest::parse(&with_registrar).expect("manifest parses");
+        let rels: Vec<String> = derived_set(&mesh, sha)
+            .expect("derived set renders")
+            .iter()
+            .map(DerivedFile::rel)
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "systemd/interflow-hub-promptcn.service",
+                "systemd/interflow-agent-alpha.service",
+                "systemd/interflow-registrar.service",
+                "install.sh",
+            ]
+        );
+    }
+
+    /// Directory membership is carried from the render: every file's path
+    /// is its typed directory plus its typed name, and every file in a
+    /// managed directory is one the ownership predicate claims — so the
+    /// pruning that removes owned files the set does not name can neither
+    /// remove a file the set rendered nor miss one of the renderer's
+    /// strays.
+    #[test]
+    fn derived_set_paths_and_ownership_are_in_lockstep() {
+        let sha = interflow_util::sha256_hex(TWO_INGRESS_MANIFEST.as_bytes());
+        let manifest = Manifest::parse(TWO_INGRESS_MANIFEST).expect("manifest parses");
+        let files = derived_set(&manifest, &sha).expect("derived set renders");
+        let mut nginx = 0;
+        for file in &files {
+            let dir = match &file.place {
+                DerivedPlace::Systemd { file: _ } => {
+                    assert_eq!(file.kind(), DerivedKind::Unit);
+                    DerivedDir::Systemd
+                }
+                DerivedPlace::Nginx { dir, file: _ } => {
+                    assert_eq!(file.kind(), DerivedKind::NginxFragment);
+                    assert_eq!(
+                        file.rel(),
+                        format!("nginx/{}/{}", dir.as_str(), file.place.file())
+                    );
+                    nginx += 1;
+                    DerivedDir::Nginx(*dir)
+                }
+                DerivedPlace::InstallSh => {
+                    assert_eq!(file.kind(), DerivedKind::InstallSh);
+                    assert_eq!(file.place.managed_dir(), None);
+                    assert_eq!(file.rel(), "install.sh");
+                    continue;
+                }
+            };
+            assert_eq!(file.rel(), format!("{}/{}", dir.rel(), file.place.file()));
+            assert!(
+                is_owned_artifact(dir, file.place.file()),
+                "{}: the renderer's own file must be owned",
+                file.rel()
+            );
+        }
+        assert_eq!(nginx, 5, "shared three + both vhosts");
+    }
+
+    /// The ownership rule is the naming rule and nothing wider: the
+    /// operator's own files in the same directories are never interflow's.
+    #[test]
+    fn owned_artifact_is_exactly_the_renderers_naming() {
+        let http = DerivedDir::Nginx(FragmentDir::Http);
+        for name in [
+            "interflow-http.conf",
+            "interflow-vhost-edge.conf",
+            "interflow-vhost-a-b.conf",
+        ] {
+            assert!(is_owned_artifact(http, name), "{name}");
+        }
+        for name in [
+            "custom.conf",
+            "interflow-notes.txt",
+            "notes-interflow-vhost-edge.conf",
+            "interflow-http.conf.bak",
+            "INTERFLOW-http.conf",
+        ] {
+            assert!(!is_owned_artifact(http, name), "{name}");
+        }
+        assert!(is_owned_artifact(
+            DerivedDir::Systemd,
+            "interflow-registrar.service"
+        ));
+        assert!(is_owned_artifact(
+            DerivedDir::Systemd,
+            "interflow-agent-desktop.service"
+        ));
+        assert!(!is_owned_artifact(DerivedDir::Systemd, "custom.service"));
+        assert!(!is_owned_artifact(
+            DerivedDir::Systemd,
+            "interflow-agent.service.old"
+        ));
+    }
+
+    /// Stripping the vintage leaves what an artifact DOES: two renders of
+    /// the same content by different builds (or from differently-stamped
+    /// declarations) compare equal without their vintage lines, and any
+    /// other difference survives.
+    #[test]
+    fn strip_vintage_leaves_what_an_artifact_does() {
+        assert!(vintage_comment("abc").starts_with(VINTAGE_PREFIX));
+        assert!(build_vintage_comment().starts_with(VINTAGE_PREFIX));
+
+        let this_build = vintage_comment("abc");
+        let other_build = format!("{VINTAGE_PREFIX}0.0.0_other from manifest sha256:abc\n");
+        let a = format!(
+            "# Generated by interflow-cli — x\n{this_build}server {{\n    listen 443;\n}}\n"
+        );
+        let b = format!(
+            "# Generated by interflow-cli — x\n{other_build}server {{\n    listen 443;\n}}\n"
+        );
+        assert_ne!(a, b, "fixture: the vintage lines differ");
+        assert_eq!(strip_vintage(&a), strip_vintage(&b));
+        assert!(!strip_vintage(&a).contains("rendered by"));
+
+        let moved = b.replace("listen 443", "listen 8443");
+        assert_ne!(
+            strip_vintage(&a),
+            strip_vintage(&moved),
+            "a content difference survives the strip"
+        );
+        let with_unit_vintage = format!("{}[Unit]\n", build_vintage_comment());
+        assert_eq!(strip_vintage(&with_unit_vintage), "[Unit]\n");
     }
 }

@@ -17,7 +17,9 @@
     missing_docs
 )]
 
-use interflow_cli::manifest_edit::{self, ManifestEdit, MeshEgressEdit, MeshIngressEdit};
+use interflow_cli::manifest_edit::{
+    self, ManifestEdit, MeshEgressEdit, MeshIngressEdit, RouteEdit,
+};
 use interflow_identity::manifest::{Manifest, MeshProtocol};
 
 /// A fictional three-node mesh in the voice of a real operator file:
@@ -271,5 +273,111 @@ fn comment_dense_manifest_takes_structured_edits_with_comments_intact() {
     assert_eq!(
         egress, removed,
         "re-applying the same egress rule is a no-op"
+    );
+}
+
+/// A fictional portal behind a front proxy, in the same operator voice.
+/// Its one route declares a request-body ceiling, spelled the way the
+/// operator's app spells it and justified in a trailing comment — the two
+/// things a form round-trip must not rewrite.
+const FRONTED: &str = r#"# Portal front-proxy manifest — one public host, one LAN service.
+#
+# The front proxy terminates public TLS and forwards to the ingress; the
+# vhost fragments `interflow-cli plan apply` renders carry the limits the
+# proxy enforces before a request ever reaches the tunnel.
+
+[realm]
+id = "atlas-portal"
+control_endpoint = "tunnel.example.com:443"
+
+[public_tls]
+mode = "frontend-proxy"
+
+# Offline tier: single operator, long-lived leaves, manual rotate.
+[identity]
+mode = "offline"
+leaf_ttl = "90d"
+
+[ingress.edge]
+workspaces = ["main"]
+
+[workspace.main]
+
+[agent.home-server]
+workspace = "main"
+
+[[agent.home-server.services]]
+id = "portal"
+address = "127.0.0.1:9090"
+
+# The portal takes attachments up to 25 MB (the app's own limit, decided
+# 2026-02-14). The front proxy's ceiling matches it on purpose: the
+# proxy's own default is 1 MB, which answered every larger upload 413
+# before it reached the tunnel.
+[[route]]
+host = "portal.example.com"
+service = "main/home-server/portal"
+max_body_size = "25M"    # MiB, the way the app's config spells it
+"#;
+
+/// A route edit is a form round-trip for the ceiling too: what the form
+/// shows is what it resubmits, and an equal ceiling rewrites nothing — the
+/// operator's spelling and the comment justifying it stay. A real change
+/// keeps the comment; clearing the ceiling removes its line, and only the
+/// comment on that line with it.
+#[test]
+fn a_route_edit_keeps_the_operators_ceiling_spelling_and_comments() {
+    let summary = manifest_edit::summarize(FRONTED).unwrap();
+    assert!(summary.issues.is_empty(), "{:?}", summary.issues);
+    assert_eq!(
+        summary.default_max_body_size.to_string(),
+        "100m",
+        "the read model carries the ceiling an undeclared route renders"
+    );
+    let route = |max_body_size: Option<&str>| {
+        ManifestEdit::UpsertRoute(RouteEdit {
+            host: "portal.example.com".into(),
+            service: "main/home-server/portal".into(),
+            max_body_size: max_body_size.map(ToOwned::to_owned),
+        })
+    };
+
+    // The form shows `25m` (the canonical spelling of a document that says
+    // `25M`) and resubmits it: the document does not move.
+    let shown = summary.manifest.route[0]
+        .max_body_size
+        .map(|size| size.to_string());
+    assert_eq!(shown.as_deref(), Some("25m"));
+    let resubmitted = manifest_edit::apply_edit(FRONTED, &route(shown.as_deref())).unwrap();
+    assert_eq!(
+        resubmitted, FRONTED,
+        "a form round-trip leaves the operator's spelling and comment alone"
+    );
+
+    // A real change lands in place; the trailing comment survives it.
+    let changed = manifest_edit::apply_edit(FRONTED, &route(Some("2m"))).unwrap();
+    assert!(
+        changed.contains("max_body_size = \"2m\"    # MiB, the way the app's config spells it"),
+        "the new ceiling replaces the value, not the line: {changed}"
+    );
+    assert_eq!(
+        comment_lines(FRONTED),
+        comment_lines(&changed),
+        "every comment survives a changed ceiling"
+    );
+
+    // Clearing the ceiling (back to the renderer's default) removes the
+    // line — and only the comment standing on that line.
+    let cleared = manifest_edit::apply_edit(&changed, &route(None)).unwrap();
+    assert!(!cleared.contains("max_body_size"), "{cleared}");
+    let kept = comment_lines(FRONTED)
+        .into_iter()
+        .filter(|line| !line.contains("the way the app's config spells it"));
+    assert_eq!(comment_lines(&cleared), kept.collect::<Vec<_>>());
+    assert!(
+        manifest_edit::summarize(&cleared)
+            .unwrap()
+            .issues
+            .is_empty()
     );
 }

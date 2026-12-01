@@ -95,7 +95,7 @@ fn newest_backup(backup_dir: &Path) -> PathBuf {
         .filter_map(std::result::Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.extension().is_some_and(|e| e == "age")
+            p.extension().is_some_and(|e| e == "ifseal" || e == "age")
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("issuer-"))
@@ -343,7 +343,8 @@ fn count_versions(backup_dir: &Path) -> usize {
         .filter_map(std::result::Result::ok)
         .filter(|e| {
             let path = e.path();
-            path.extension().is_some_and(|ext| ext == "age")
+            path.extension()
+                .is_some_and(|ext| ext == "ifseal" || ext == "age")
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())

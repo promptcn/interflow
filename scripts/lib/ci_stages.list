@@ -1,0 +1,41 @@
+# The CI stage roster — the ONE list (binaries.list precedent).
+#
+# scripts/ci_stages.sh runs these stages; .github/workflows/ci.yml invokes
+# them by name; scripts/check_ci_stages.py holds the three in lockstep (a
+# stage without a workflow job, a workflow job without a stage, an inlined
+# `cargo clippy` in a job that should call the script — each reddens the
+# guard). The command lines live in ci_stages.sh, nowhere else.
+#
+# coverage — who runs the stage:
+#   daily     `just ci` + the export's local parity + ci.yml
+#   release   the export's local parity + ci.yml (slow cross-builds; `just
+#             ci-parity` runs them on demand)
+#   private   the private tree only — scripts/export_public.sh present is
+#             the marker; skipped in an exported tree, whatever scripts
+#             ship there (export_trim.py does, and its verify reads the
+#             private README/justfile)
+#   platform  ci.yml only — needs a runner a dev machine is not (a root
+#             container, Windows); proven on the staging branch before main
+# hook — y = a pure working-tree check, safe to run at commit time
+# (.githooks/pre-commit runs `ci_stages.sh --hook`)
+#
+# stage             | coverage | hook | what it runs
+guards              | daily    | y    | the shipped python guards: product language, version contract (incl. the Migration/epoch rules), version surface, binary roster, retired surfaces, CI stage roster
+changelog-debt      | daily    | n    | check_changelog_debt.py — judges committed history, so never at commit time
+guard-selftests     | daily    | n    | the guards' own red-path probes (--self-test): a guard whose teeth nobody re-checks dull silently; kept out of the commit path
+config-reference    | private  | y    | check_config_reference.py
+private-tests       | private  | y    | check_private_tests.py (deployments/ is private-only)
+private-identifiers | private  | y    | check_private_identifiers.py (the private names are its pattern data)
+unverified-axes     | private  | y    | check_unverified_axes.py (scans the private development-record archive)
+export-trim         | private  | y    | export_trim.py --verify (the private README/justfile are its input)
+fmt                 | daily    | n    | cargo fmt --all -- --check
+build-guard         | daily    | n    | build_guard.sh --self-test + the dirty-tree refusal probe against build-linux.sh
+clippy              | daily    | n    | cargo clippy over the workspace minus the GUI crate (the gui stage covers it)
+test                | daily    | n    | ci_test_stages.sh lib bins doc rest ambient-proxy
+test-mesh           | daily    | n    | ci_test_stages.sh mesh — the timing-sensitive tier, its own CI job
+gui                 | daily    | n    | npm ci / typecheck / build / test, then clippy and nextest for interflow-gui
+deny                | daily    | n    | cargo deny check — advisories, bans, licenses, sources
+machete             | release  | n    | cargo machete — deliberately outside `just ci`: a missing tool must not hard-red a contributor's daily run
+musl                | release  | n    | musl-test.sh — the CLI's unit tests built and run on the production libc
+node-install-root   | platform | n    | ci.yml only: the system-layout node install test, as root in a container
+windows-smoke       | platform | n    | ci.yml only: build, clippy and the Windows risk-class tests on the msvc target

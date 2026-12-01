@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::doctor_link::LinkArgs;
+use interflow_cli::host_reconcile::{
+    NodePlacement, PlacementFacts, installed_ingress_nodes, resolve_placement,
+};
 
 #[derive(Subcommand)]
 pub enum DoctorCommand {
@@ -21,8 +24,11 @@ pub enum DoctorCommand {
         #[arg(long)]
         pack: PathBuf,
         /// nginx public-certificate directory — the rendered vhosts
-        /// reference `/etc/nginx/certs/<host>.{crt,key}` by default;
-        /// override it when the deployed layout differs.
+        /// reference `/etc/nginx/certs/<host>.{crt,key}` by default.
+        /// Passing it explicitly declares the layout lives on THIS
+        /// machine (missing files stay a true red); omitted, a machine
+        /// with neither an install record nor any nginx layout for the
+        /// node is off-host and the check skips with a note.
         #[arg(long = "certs-dir")]
         certs_dir: Option<PathBuf>,
         /// The deployed nginx interflow fragment root (its `http/` and
@@ -31,6 +37,10 @@ pub enum DoctorCommand {
         /// are named before include order decides which vintage serves.
         #[arg(long = "nginx-dir")]
         nginx_dir: Option<PathBuf>,
+        /// Install root — the machine's own record of placed nodes (the
+        /// placement input; tests override).
+        #[arg(long, default_value = interflow_cli::render::DEFAULT_INSTALL_ROOT)]
+        root: PathBuf,
     },
     Agent {
         #[arg(long)]
@@ -59,10 +69,17 @@ pub enum DoctorCommand {
         #[arg(long)]
         pack: PathBuf,
         /// nginx public-certificate directory — the rendered vhosts
-        /// reference `/etc/nginx/certs/<host>.{crt,key}` by default;
-        /// override it when the deployed layout differs.
+        /// reference `/etc/nginx/certs/<host>.{crt,key}` by default.
+        /// Passing it explicitly declares the layout lives on THIS
+        /// machine (missing files stay a true red); omitted, a machine
+        /// with neither an install record nor any nginx layout for the
+        /// node is off-host and the check skips with a note.
         #[arg(long = "certs-dir")]
         certs_dir: Option<PathBuf>,
+        /// Install root — the machine's own record of placed nodes (the
+        /// placement input; tests override).
+        #[arg(long, default_value = interflow_cli::render::DEFAULT_INSTALL_ROOT)]
+        root: PathBuf,
     },
     /// Diagnose a pack's trust bundle (fingerprints, generation, CRLs).
     Trust {
@@ -95,6 +112,15 @@ pub enum DoctorCommand {
         #[command(flatten)]
         args: LinkArgs,
     },
+    /// The steady-window journal face: WARN/ERROR lines (by journald
+    /// PRIORITY; `--all-levels` opens the gate) aggregated by message
+    /// template with first-seen and totals over the WHOLE journal —
+    /// NEW (this window's regression) vs STOCK (present for months)
+    /// decided on the spot. Runs on the host whose journal it reads.
+    Journal {
+        #[command(flatten)]
+        args: crate::doctor_journal::JournalArgs,
+    },
     /// One agent's event biography from the hub's audit ledger — the
     /// incident timeline as one query (registered / evicted / policy
     /// pulls / pauses / maintenance…), newest first.
@@ -114,50 +140,74 @@ pub enum DoctorCommand {
 }
 
 impl DoctorCommand {
-    pub fn run(self) -> interflow_core::error::Result<()> {
+    pub async fn run(self) -> interflow_core::error::Result<()> {
         match self {
             Self::Ingress {
                 pack,
                 certs_dir,
                 nginx_dir,
-            } => check_node(
-                &pack,
-                PackKind::Ingress,
-                &certs_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_CERTS_DIR)),
-                &nginx_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_NGINX_DIR)),
-            ),
-            Self::Agent { pack } => check_node(
-                &pack,
-                PackKind::Agent,
-                &PathBuf::from(DEFAULT_CERTS_DIR),
-                &PathBuf::from(DEFAULT_NGINX_DIR),
-            ),
-            Self::Hub { pack } => check_node(
-                &pack,
-                PackKind::Hub,
-                &PathBuf::from(DEFAULT_CERTS_DIR),
-                &PathBuf::from(DEFAULT_NGINX_DIR),
-            ),
+                root,
+            } => {
+                // The origin travels with the path: an explicit --certs-dir
+                // is the operator declaring the layout local, the default
+                // only claims the conventional path — placement decides.
+                let certs_dir = match certs_dir.as_deref() {
+                    Some(dir) => CertsDir::Explicit(dir),
+                    None => CertsDir::Default(std::path::Path::new(DEFAULT_CERTS_DIR)),
+                };
+                check_node(
+                    &pack,
+                    PackKind::Ingress,
+                    certs_dir,
+                    &nginx_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_NGINX_DIR)),
+                    &root,
+                )
+                .await
+            }
+            Self::Agent { pack } => {
+                check_node(
+                    &pack,
+                    PackKind::Agent,
+                    CertsDir::Default(std::path::Path::new(DEFAULT_CERTS_DIR)),
+                    &PathBuf::from(DEFAULT_NGINX_DIR),
+                    std::path::Path::new(interflow_cli::render::DEFAULT_INSTALL_ROOT),
+                )
+                .await
+            }
+            Self::Hub { pack } => {
+                check_node(
+                    &pack,
+                    PackKind::Hub,
+                    CertsDir::Default(std::path::Path::new(DEFAULT_CERTS_DIR)),
+                    &PathBuf::from(DEFAULT_NGINX_DIR),
+                    std::path::Path::new(interflow_cli::render::DEFAULT_INSTALL_ROOT),
+                )
+                .await
+            }
             Self::Host { root } => check_host(&root),
             Self::Route {
                 host,
                 pack,
                 certs_dir,
-            } => check_route(
-                &host,
-                &pack,
-                &certs_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_CERTS_DIR)),
-            ),
+                root,
+            } => {
+                let certs_dir = match certs_dir.as_deref() {
+                    Some(dir) => CertsDir::Explicit(dir),
+                    None => CertsDir::Default(std::path::Path::new(DEFAULT_CERTS_DIR)),
+                };
+                check_route(&host, &pack, certs_dir, &root)
+            }
             Self::Trust { pack } => check_trust(&pack),
             Self::Issuer { dir, identity } => check_issuer_backup(&dir, identity.as_deref()),
             Self::Stale => check_stale_exec(),
-            Self::Link { args } => args.run(),
+            Self::Link { args } => args.run().await,
+            Self::Journal { args } => crate::doctor_journal::run(&args).await,
             Self::Biography {
                 agent,
                 since,
                 manifest,
                 issuer,
-            } => crate::doctor_biography::run(&agent, since.as_deref(), &manifest, &issuer),
+            } => crate::doctor_biography::run(&agent, since.as_deref(), &manifest, &issuer).await,
         }
     }
 }
@@ -343,11 +393,12 @@ fn check_issuer_backup(
     Ok(())
 }
 
-fn check_node(
+async fn check_node(
     pack_dir: &std::path::Path,
     expected: PackKind,
-    certs_dir: &std::path::Path,
+    certs_dir: CertsDir<'_>,
     nginx_dir: &std::path::Path,
+    root: &std::path::Path,
 ) -> interflow_core::error::Result<()> {
     outln!("Interflow doctor");
     // Load failures are diagnosed in identity terms.
@@ -378,6 +429,7 @@ fn check_node(
     );
     outln!();
     outln!("✔ Pack digest verified ({})", pack.pack_digest);
+    policy_origin_note(&pack);
 
     if !kind_ok {
         outln!();
@@ -482,13 +534,23 @@ fn check_node(
                 "acme" => outln!("✔ Public TLS: automatic ACME (ensure 80/443 reachable)"),
                 "frontend-proxy" => {
                     outln!("✔ Public TLS: frontend proxy (X-Forwarded-For enabled)");
+                    // Where the observer stands decides what the
+                    // host-local faces below may claim: off-host they skip
+                    // with a run-there note instead of prescribing on the
+                    // wrong machine. Resolved once, carried as an input.
+                    let placement = resolve_node_placement(&pack, certs_dir, root);
                     // Local reads before the dial: a failed XFF probe must
                     // never mask a certificate-material problem — and the
                     // fragment-set reconciliation must fire before anything
                     // trusts a superseded vintage to be the current one.
-                    cert_material_all_routes(&pack, certs_dir)?;
-                    nginx_fragment_reconciliation(&pack, pack_dir.parent(), nginx_dir)?;
-                    xff_precheck(&pack)?;
+                    cert_material_all_routes(&pack, certs_dir, placement)?;
+                    nginx_fragment_reconciliation(
+                        &pack,
+                        &root.join("packs"),
+                        nginx_dir,
+                        placement,
+                    )?;
+                    xff_precheck(&pack, placement).await?;
                 }
                 "manual" => {
                     outln!("  note: manual public TLS — certificates are your responsibility");
@@ -832,21 +894,6 @@ fn mark_all_unknown(face: &mut BTreeMap<String, AgentLeg>, reason: &str) {
     }
 }
 
-/// The all-`Unknown` face for the probes' agents — the never-fail floor of
-/// the blocking wrapper.
-fn unknown_face(probes: &[RouteProbe]) -> BTreeMap<String, AgentLeg> {
-    probes
-        .iter()
-        .filter_map(|p| p.agent.clone())
-        .map(|agent| {
-            (
-                agent,
-                AgentLeg::Unknown("the registration face could not run".to_owned()),
-            )
-        })
-        .collect()
-}
-
 /// The live registration face: resolves every probed route through the
 /// signed policy's typed service mapping (the same resolution the runtime
 /// dials by), then asks the ingress's own control endpoint — once per
@@ -937,32 +984,10 @@ async fn registration_face(
     face
 }
 
-/// Drives [`registration_face`] on a dedicated thread with its own
-/// current-thread runtime — the `ControlCredential::call` discipline, so
-/// the sync doctor consults the registry without nesting runtimes. Any
-/// failure (including a panicked thread) degrades to all-`Unknown`, never
-/// fails the precheck.
-fn registration_face_blocking(
+async fn xff_precheck(
     pack: &CredentialPack,
-    probes: &[RouteProbe],
-) -> BTreeMap<String, AgentLeg> {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return unknown_face(probes);
-                };
-                rt.block_on(registration_face(pack, probes))
-            })
-            .join()
-            .unwrap_or_else(|_| unknown_face(probes))
-    })
-}
-
-fn xff_precheck(pack: &CredentialPack) -> interflow_core::error::Result<()> {
+    placement: NodePlacement,
+) -> interflow_core::error::Result<()> {
     let Some(listen) = pack.node_config.listen.clone() else {
         return Ok(());
     };
@@ -976,7 +1001,19 @@ fn xff_precheck(pack: &CredentialPack) -> interflow_core::error::Result<()> {
     let probe_host = pack.policy.routes[0].host.clone();
     let armed = match probe_direct_no_xff(&listen, &probe_host) {
         DirectOutcome::Refused => {
-            outln!("    · skipped: nothing listening on {listen} — start the ingress and re-run");
+            match placement {
+                NodePlacement::OnThisHost => {
+                    outln!(
+                        "    · skipped: nothing listening on {listen} — start the ingress and re-run"
+                    );
+                }
+                NodePlacement::OffHost => {
+                    outln!(
+                        "    · skipped: nothing listening on {listen} — off-host, the frontend \
+                         proxy runs elsewhere"
+                    );
+                }
+            }
             return Ok(());
         }
         DirectOutcome::Denied => {
@@ -1005,9 +1042,20 @@ fn xff_precheck(pack: &CredentialPack) -> interflow_core::error::Result<()> {
     for route in &pack.policy.routes {
         let outcome = probe_via_proxy(&route.host, 443);
         if matches!(outcome, ProxyOutcome::Refused) {
-            outln!(
-                "    · proxy probe skipped: nothing on 127.0.0.1:443 — wire nginx in when ready"
-            );
+            match placement {
+                NodePlacement::OnThisHost => {
+                    outln!(
+                        "    · proxy probe skipped: nothing on 127.0.0.1:443 — wire nginx in \
+                         when ready"
+                    );
+                }
+                NodePlacement::OffHost => {
+                    outln!(
+                        "    · proxy probe skipped: nothing on 127.0.0.1:443 — off-host, nginx \
+                         runs on the frontend proxy host"
+                    );
+                }
+            }
             return Ok(());
         }
         probes.push(RouteProbe {
@@ -1044,7 +1092,7 @@ fn xff_precheck(pack: &CredentialPack) -> interflow_core::error::Result<()> {
                 // ingress itself which legs exist — its live registry is
                 // the authoritative word, and an offline agent makes every
                 // per-route backend check beneath it meaningless.
-                let face = registration_face_blocking(pack, &probes);
+                let face = registration_face(pack, &probes).await;
                 outln!();
                 for line in closed_sweep_lines(&probes, &face) {
                     outln!("    {line}");
@@ -1217,7 +1265,8 @@ fn insecure_client_config() -> rustls::ClientConfig {
 fn check_route(
     host: &str,
     pack_dir: &std::path::Path,
-    certs_dir: &std::path::Path,
+    certs_dir: CertsDir<'_>,
+    root: &std::path::Path,
 ) -> interflow_core::error::Result<()> {
     let pack =
         CredentialPack::load_runtime(pack_dir).map_err(interflow_cli::runtime::pack_error)?;
@@ -1330,29 +1379,37 @@ fn check_route(
     if pack.node_config.public_tls == "frontend-proxy" {
         // The route's public TLS terminates on this machine's nginx — the
         // certificate material is route trust material (a non-frontend
-        // pack carries an empty mode here and stays silent).
-        let deployed = if pack.metadata.kind == PackKind::Ingress {
-            deployed_vhost_cert_paths(&pack.metadata.node)
+        // pack carries an empty mode here and stays silent). Off-host the
+        // section is a run-there note, never a prescription executed on
+        // the wrong machine.
+        if resolve_node_placement(&pack, certs_dir, root) == NodePlacement::OffHost {
+            for line in off_host_cert_note_lines(&pack.metadata.node, certs_dir.path(), "") {
+                outln!("{line}");
+            }
         } else {
-            None
-        };
-        let resolved = resolve_cert_paths(host, deployed.as_deref(), certs_dir);
-        if resolved.diverges {
-            outln!(
-                "ℹ the deployed vhost fragment loads {} + {}, not the {} convention — the \
-                 fragment was hand-edited (or --certs-dir points elsewhere); checking what \
-                 nginx actually loads",
-                resolved.cert.display(),
-                resolved.key.display(),
-                certs_dir.display()
-            );
-        }
-        let now = interflow_identity::expiry::now_unix();
-        let ok = cert_material_section(host, &resolved, "", now);
-        if !ok {
-            return Err(interflow_core::error::InterflowError::config(
-                "certificate material problem",
-            ));
+            let deployed = if pack.metadata.kind == PackKind::Ingress {
+                deployed_vhost_cert_paths(&pack.metadata.node)
+            } else {
+                None
+            };
+            let resolved = resolve_cert_paths(host, deployed.as_deref(), certs_dir.path());
+            if resolved.diverges {
+                outln!(
+                    "ℹ the deployed vhost fragment loads {} + {}, not the {} convention — the \
+                     fragment was hand-edited (or --certs-dir points elsewhere); checking what \
+                     nginx actually loads",
+                    resolved.cert.display(),
+                    resolved.key.display(),
+                    certs_dir.path().display()
+                );
+            }
+            let now = interflow_identity::expiry::now_unix();
+            let ok = cert_material_section(host, &resolved, "", now);
+            if !ok {
+                return Err(interflow_core::error::InterflowError::config(
+                    "certificate material problem",
+                ));
+            }
         }
     }
     outln!();
@@ -1383,6 +1440,78 @@ const LETSENCRYPT_RENEWAL_DIR: &str = "/etc/letsencrypt/renewal";
 /// certificates live 90 days and renew around the 30-day mark — two weeks
 /// out is the last comfortable re-placement window.
 const CERT_RENEW_WARN_DAYS: i64 = 14;
+
+/// Where `--certs-dir` came from — the origin is a placement fact, not a
+/// detail to erase at dispatch: an explicit directory is the operator
+/// declaring the layout lives on THIS machine (missing files stay a true
+/// red), the default only claims the conventional path.
+#[derive(Debug, Clone, Copy)]
+enum CertsDir<'a> {
+    Default(&'a std::path::Path),
+    Explicit(&'a std::path::Path),
+}
+
+impl CertsDir<'_> {
+    const fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Default(path) | Self::Explicit(path) => path,
+        }
+    }
+    const fn is_explicit(&self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+}
+
+/// Resolves where the observer stands relative to `pack`'s node: the
+/// machine's own records (the install root where `node install` lands
+/// packs, the node's deployed vhost fragment, the conventional certs
+/// directory) plus the operator's `--certs-dir` declaration. One
+/// resolution per doctor run, carried into every host-local face as an
+/// input — "no file at the path" then has exactly one meaning left.
+/// (internal design notes)
+fn resolve_node_placement(
+    pack: &CredentialPack,
+    certs_dir: CertsDir<'_>,
+    root: &std::path::Path,
+) -> NodePlacement {
+    let facts = PlacementFacts {
+        certs_dir_explicit: certs_dir.is_explicit(),
+        certs_dir_present: certs_dir.path().is_dir(),
+        node_installed_here: installed_ingress_nodes(&root.join("packs"))
+            .contains(&pack.metadata.node),
+        node_vhost_fragment_here: deployed_vhost_cert_paths(&pack.metadata.node).is_some(),
+    };
+    resolve_placement(&facts)
+}
+
+/// The off-host note for the certificate-material face: the verdict names
+/// the node and the records it consulted; the guidance says where the
+/// material lives and how to check a local layout anyway. Never a certbot
+/// prescription — that would run on the wrong machine. Pure: the unit
+/// matrix asserts on the returned lines.
+fn off_host_cert_note_lines(node: &str, certs_dir: &std::path::Path, indent: &str) -> Vec<String> {
+    vec![
+        format!(
+            "{indent}· off-host — ingress node {node} is not placed on this machine: no \
+             installed pack record, no {certs} directory, no deployed vhost fragment for it",
+            certs = certs_dir.display(),
+        ),
+        format!(
+            "{indent}  the certificate material lives on the frontend proxy host — run \
+             doctor ingress there, or pass --certs-dir to check a local layout"
+        ),
+    ]
+}
+
+/// The off-host note for the fragment-set face's nothing-deployed skip —
+/// the same run-there guidance instead of "wire the fragments in", which
+/// would instruct the wrong machine.
+fn off_host_fragment_note_lines(node: &str, indent: &str) -> Vec<String> {
+    vec![format!(
+        "{indent}· off-host — ingress node {node} is not placed on this machine; the \
+         fragments live on the frontend proxy host — run doctor ingress there"
+    )]
+}
 
 /// One certificate file pair, resolved to what nginx actually loads.
 struct ResolvedCertPaths {
@@ -1470,7 +1599,7 @@ fn nginx_directive(line: &str) -> Option<(&str, &str)> {
 
 /// The deployed nginx interflow root — the `--nginx-dir` default; its
 /// `http/` and `stream/` subdirectories are deployment.md's copy targets.
-const DEFAULT_NGINX_DIR: &str = "/etc/nginx/interflow";
+const DEFAULT_NGINX_DIR: &str = interflow_cli::render::DEPLOYED_NGINX_ROOT;
 
 /// One `server` block found in a deployed http fragment: the file it lives
 /// in, its listen address, and every name it declares.
@@ -1498,9 +1627,12 @@ fn deployed_http_servers(http_dir: &std::path::Path) -> Vec<DeployedServer> {
             path.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| {
-                    name.starts_with("interflow-")
-                        && std::path::Path::new(name).extension()
-                            == Some(std::ffi::OsStr::new("conf"))
+                    interflow_cli::render::is_owned_artifact(
+                        interflow_cli::render::DerivedDir::Nginx(
+                            interflow_cli::render::FragmentDir::Http,
+                        ),
+                        name,
+                    )
                 })
         })
         .collect();
@@ -1547,17 +1679,24 @@ fn deployed_http_servers(http_dir: &std::path::Path) -> Vec<DeployedServer> {
     out
 }
 
-/// The deployed `interflow-*.conf` file names under one fragment directory.
-fn deployed_conf_names(dir: &std::path::Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// The deployed fragment file names under one directory — exactly the
+/// names the renderer owns there ([`interflow_cli::render::is_owned_artifact`]),
+/// the same rule that decides what the dist tree may prune.
+fn deployed_conf_names(
+    dir: interflow_cli::render::FragmentDir,
+    path: &std::path::Path,
+) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(path) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
         .flatten()
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
         .filter(|name| {
-            name.starts_with("interflow-")
-                && std::path::Path::new(name).extension() == Some(std::ffi::OsStr::new("conf"))
+            interflow_cli::render::is_owned_artifact(
+                interflow_cli::render::DerivedDir::Nginx(dir),
+                name,
+            )
         })
         .collect();
     names.sort();
@@ -1609,28 +1748,40 @@ enum FragmentReconciliation {
     Findings(Vec<FragmentFinding>),
 }
 
-/// The fragment-set reconciliation. `packs_root` (the pack directory's
-/// parent) is the host's own record of which ingress nodes are installed
-/// here — the vhost set a render would produce for THIS machine. Conflicts
+/// The fragment-set reconciliation. `packs_root` (the install root's
+/// `packs/` — where `node install` lands packs) is the host's own record
+/// of which ingress nodes are installed here, the vhost set a render
+/// would produce for THIS machine (a pack copy beside the inspected
+/// directory is a build artifact, never an install record). Conflicts
 /// (the same `listen` + `server_name` in two files) are red: nginx ignores
 /// the later file's block, so one of them is silently not serving.
 fn nginx_fragment_reconciliation(
     pack: &CredentialPack,
-    packs_root: Option<&std::path::Path>,
+    packs_root: &std::path::Path,
     nginx_dir: &std::path::Path,
+    placement: NodePlacement,
 ) -> interflow_core::error::Result<()> {
     outln!("  nginx fragment set:");
     let findings = match fragment_set_reconciliation(
         &pack.metadata.node,
         &pack.policy.routes,
-        packs_root,
+        Some(packs_root),
         nginx_dir,
     ) {
         FragmentReconciliation::NothingDeployed => {
-            outln!(
-                "    · nothing deployed under {} — wire the fragments in when ready",
-                nginx_dir.display()
-            );
+            match placement {
+                NodePlacement::OffHost => {
+                    for line in off_host_fragment_note_lines(&pack.metadata.node, "    ") {
+                        outln!("{line}");
+                    }
+                }
+                NodePlacement::OnThisHost => {
+                    outln!(
+                        "    · nothing deployed under {} — wire the fragments in when ready",
+                        nginx_dir.display()
+                    );
+                }
+            }
             return Ok(());
         }
         FragmentReconciliation::Findings(findings) => findings,
@@ -1684,7 +1835,7 @@ fn fragment_set_reconciliation(
 
     let mut findings = Vec::new();
     for (dir, dir_path) in &dir_paths {
-        let deployed = deployed_conf_names(dir_path);
+        let deployed = deployed_conf_names(*dir, dir_path);
         if deployed.is_empty() && !dir_path.is_dir() {
             continue;
         }
@@ -2033,23 +2184,52 @@ fn cert_material_section(
 /// Every route the ingress terminates, each with its certificate material
 /// — every ingress's vhost serves the full route list, so this is the
 /// machine's whole public hostname surface. Local reads; called before
-/// the XFF dial so a probe failure cannot mask material problems.
+/// the XFF dial so a probe failure cannot mask material problems. Off-host
+/// (neither the machine's records nor the operator claim the node here)
+/// the section is a run-there note — a missing file then means nothing
+/// about the real proxy host.
 fn cert_material_all_routes(
     pack: &CredentialPack,
-    certs_dir: &std::path::Path,
+    certs_dir: CertsDir<'_>,
+    placement: NodePlacement,
 ) -> interflow_core::error::Result<()> {
-    let deployed = deployed_vhost_cert_paths(&pack.metadata.node);
+    cert_material_all_routes_in(
+        &pack.metadata.node,
+        &pack.policy.routes,
+        certs_dir,
+        placement,
+        deployed_vhost_cert_paths(&pack.metadata.node).as_deref(),
+    )
+}
+
+/// [`cert_material_all_routes`]'s core — the pack handle dissolved into
+/// the facts the section reads, the deployed vhost blocks injected: the
+/// unit-testable surface for the off-host cell (same file world,
+/// different observer).
+fn cert_material_all_routes_in(
+    node: &str,
+    routes: &[interflow_identity::policy::PolicyRoute],
+    certs_dir: CertsDir<'_>,
+    placement: NodePlacement,
+    deployed: Option<&[(String, std::path::PathBuf, std::path::PathBuf)]>,
+) -> interflow_core::error::Result<()> {
     let now = interflow_identity::expiry::now_unix();
     outln!("  Certificate material (frontend proxy):");
+    if placement == NodePlacement::OffHost {
+        for line in off_host_cert_note_lines(node, certs_dir.path(), "    ") {
+            outln!("{line}");
+        }
+        return Ok(());
+    }
     let mut ok = true;
-    for route in &pack.policy.routes {
-        let resolved = resolve_cert_paths(&route.host, deployed.as_deref(), certs_dir);
+    for route in routes {
+        let resolved = resolve_cert_paths(&route.host, deployed, certs_dir.path());
         if resolved.diverges {
             outln!(
                 "    ℹ the deployed vhost fragment loads {} + {}, not the {} convention — checking what nginx actually loads",
                 resolved.cert.display(),
                 resolved.key.display(),
-                certs_dir.display()
+                certs_dir.path().display()
             );
         }
         ok &= cert_material_section(&route.host, &resolved, "    ", now);
@@ -2138,6 +2318,7 @@ pub fn identity_inspect(
         None => outln!("Registrar: none (offline tier — rotate with `interflow-cli rotate`)"),
     }
     outln!("Pack digest: {}", summary.pack_digest);
+    policy_origin_note(&pack);
     if expert {
         outln!("Embedded Trust / Policy generation: {}", summary.generation);
         outln!();
@@ -2167,6 +2348,26 @@ pub fn identity_inspect(
         outln!("Policy signature: {} bytes", pack.policy_signature.len());
     }
     Ok(())
+}
+
+/// The `⚠` advisory for a rejected `state/policy` bundle. The loader
+/// reports the rejection as data (`PolicyOrigin`) and logs nothing: the
+/// node's lifecycle loop announces it once on the transition, and every
+/// one-shot inspector says it here — what serves, why the bundle did not,
+/// and the way out.
+fn policy_origin_note(pack: &CredentialPack) {
+    if let interflow_identity::PolicyOrigin::Rejected { reason } = &pack.policy_origin {
+        outln!(
+            "⚠ state/policy bundle rejected — the embedded snapshot (generation {}) keeps \
+             serving",
+            pack.policy.generation
+        );
+        outln!("  {reason}");
+        outln!(
+            "  Fix: delete `state/policy` (the embedded snapshot already serves), or let a \
+             newer signed bundle land — a hub policy pull, or `interflow-cli plan apply`"
+        );
+    }
 }
 
 /// `spiffe://promptcn/main/agent/desktop` → `promptcn/main/agent/desktop`.
@@ -2417,6 +2618,91 @@ mod tests {
         ));
     }
 
+    /// The off-host note is the operator-facing contract of the false-red
+    /// fix: it names the node and the records it consulted, points at the
+    /// frontend proxy host, and offers --certs-dir as the local-layout
+    /// escape hatch — and NEVER prescribes certbot, which would run on
+    /// the wrong machine.
+    /// (internal design notes)
+    #[test]
+    fn off_host_note_names_the_machine_not_the_prescription() {
+        let lines =
+            off_host_cert_note_lines("ecs-edge", std::path::Path::new("/etc/nginx/certs"), "    ");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let note = lines.join("\n");
+        assert!(note.contains("off-host"), "{note}");
+        assert!(note.contains("ecs-edge"), "the node is named: {note}");
+        assert!(
+            note.contains("/etc/nginx/certs"),
+            "the probed directory is named: {note}"
+        );
+        assert!(
+            note.contains("frontend proxy host"),
+            "where the material lives: {note}"
+        );
+        assert!(
+            note.contains("run doctor ingress there"),
+            "the run-there guidance: {note}"
+        );
+        assert!(
+            note.contains("--certs-dir"),
+            "the local-layout escape hatch: {note}"
+        );
+        assert!(
+            !note.contains("certbot"),
+            "off-host prescribes running elsewhere, never certbot here: {note}"
+        );
+
+        let fragment = off_host_fragment_note_lines("ecs-edge", "    ").join("\n");
+        assert!(fragment.contains("off-host"), "{fragment}");
+        assert!(fragment.contains("ecs-edge"), "{fragment}");
+        assert!(fragment.contains("run doctor ingress there"), "{fragment}");
+        assert!(
+            !fragment.contains("wire the fragments"),
+            "off-host never tells the wrong machine to wire fragments: {fragment}"
+        );
+    }
+
+    /// The section-level off-host cell: placement decides before any file
+    /// is classified — OffHost is a skip (Ok) over the very same absent
+    /// directory where OnThisHost is a true red (Err). Same file world,
+    /// different observer: the axis the pre-fix matrix lacked.
+    /// (internal design notes)
+    #[test]
+    fn cert_section_off_host_skips_where_true_missing_stays_red() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let certs_dir = dir.path().join("nginx-certs");
+        let routes = &[interflow_identity::policy::PolicyRoute {
+            host: "asr.example.com".to_owned(),
+            service: "mesh/asr/asr".to_owned(),
+        }];
+        // Off-host: nothing claims the node here — a note, never an Err.
+        assert!(
+            cert_material_all_routes_in(
+                "ecs-edge",
+                routes,
+                CertsDir::Default(&certs_dir),
+                NodePlacement::OffHost,
+                None,
+            )
+            .is_ok(),
+            "off-host is a skip, never a fake red"
+        );
+        // On-host over the same absent directory: true missing — the red
+        // that prescribes certbot on the RIGHT machine stays.
+        assert!(
+            cert_material_all_routes_in(
+                "ecs-edge",
+                routes,
+                CertsDir::Default(&certs_dir),
+                NodePlacement::OnThisHost,
+                None,
+            )
+            .is_err(),
+            "on-host true missing keeps its red"
+        );
+    }
+
     /// The deployed-fragment reconciliation: the fragment's own
     /// ssl_certificate lines are nginx's truth; a divergence from the
     /// convention is flagged; a hand-edited fragment stays parseable; no
@@ -2627,7 +2913,6 @@ mod tests {
     }
 
     /// The third-cause matrix
-    ///:
     /// the registry's own word is prepended, the offline agent's routes
     /// lose their backend-check instruction, and the registered agents'
     /// routes keep theirs.

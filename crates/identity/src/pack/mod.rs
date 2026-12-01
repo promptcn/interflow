@@ -11,12 +11,18 @@
 //! age-encrypted tar of that directory.
 //! Submodules by lifecycle stage:
 //! - [`render`]: manifest -> pack directories (plan apply / pack issue);
+//! - [`publish`]: staged render/copy -> atomically swapped into a target
+//!   directory (the one write path every installer, rotate and apply uses);
 //! - [`load`]: directory -> validated [`CredentialPack`];
+//! - [`stamp`]: pack content identity as a value (the baseline every "did
+//!   the pack on disk move?" question compares against);
 //! - [`sealed`]: age-encrypted `.iflowpack` distribution (seal / install).
 
 pub mod load;
+pub mod publish;
 pub mod render;
 pub mod sealed;
+pub mod stamp;
 
 use crate::PrincipalPath;
 use crate::policy::RuntimePolicy;
@@ -24,6 +30,8 @@ use crate::trust::TrustBundle;
 use crate::{Error, Result};
 use interflow_contract::Generation;
 use serde::{Deserialize, Serialize};
+pub use stamp::PackStamp;
+use stamp::PolicyOrigin;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -54,11 +62,22 @@ impl std::fmt::Display for PackKind {
     }
 }
 
-/// Canonical optional-string serde for the pack's machine formats: the key
-/// is **always written** (`None` renders as `""`) and **always required**
-/// (a missing key is a pre-canonical pack — fail closed with a re-render
-/// error, never a silent default). One byte-form per state: there is no
-/// "absent ≡ engine default" ambiguity left.
+/// Canonical optional-string serde for the pack's machine formats. Two
+/// halves, deliberately split by direction:
+///
+/// - **Write side, one byte-form per state**: the key is always written
+///   (`None` renders as `""`) — a rendered pack never omits it, so there is
+///   no "absent ≡ engine default" ambiguity in anything this tree renders.
+/// - **Read side, absence is legal `None`**: fields carrying this helper
+///   must also carry `#[serde(default)]` — a pack *without* the key is an
+///   older render, and an optional knob is an additive change: newer
+///   engines parse older packs with the knob off, zero re-render, zero
+///   restart. Promoting a field to required (dropping the default) is a
+///   breaking change that must ride a FORMAT_VERSION bump / paired-window
+///   batch — the golden-set census tests enforce the split mechanically.
+///   ((internal design notes); write-
+///   side doctrine:
+///   (internal design notes) §1)
 mod canonical_opt_string {
     pub fn serialize<S: serde::Serializer>(
         value: &Option<String>,
@@ -86,7 +105,7 @@ pub struct PackMetadata {
     /// Ingress packs serve the workspaces listed in the runtime policy
     /// (`ingress_authorizations`) and carry one credential per workspace;
     /// they render `workspace = ""`.
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub workspace: Option<String>,
     pub node: String,
     /// Rotation generation shared by this pack and its Trust Bundle / Policy.
@@ -103,7 +122,7 @@ pub struct PackMetadata {
     pub identity_mode: crate::manifest::IdentityMode,
     /// HTTPS registrar endpoint used for unattended renewal; `""` in offline
     /// deployments (rotate/revoke are manual).
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub registrar_endpoint: Option<String>,
     /// Non-normative provenance stamp: which renderer build produced this
     /// pack (`interflow_buildinfo::VERSION_WITH_TAG`). Purely diagnostic —
@@ -163,16 +182,22 @@ pub fn crl_path_for(
 /// their **presence** is role structure (a non-mesh agent has no mesh face),
 /// not a default choice — when present, their contents are canonical and
 /// complete.
+///
+/// Evolution contract: optional scalars carry `#[serde(default)]` — a pack
+/// missing them is an older render and loads with the knob off (additive,
+/// zero migration). Making a field required is a breaking change that must
+/// ride a FORMAT_VERSION bump / paired-window batch; the census golden-set
+/// tests below are that rule's CI enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     pub kind: PackKind,
     pub node: String,
     /// The node's listener address ("" on kinds that never listen).
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub listen: Option<String>,
     /// Control-plane listener address ("" where not served).
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub control_listen: Option<String>,
     /// The node's QUIC (UDP) listen address, rendered from the manifest's
     /// `quic_listen` — the control endpoint's face on ingress packs
@@ -180,18 +205,24 @@ pub struct NodeConfig {
     /// (`[mesh.hub.<name>]`). `""` keeps the QUIC transport off; a concrete
     /// address is already validation-checked (non-loopback, concrete port)
     /// and parsed into the engine config at boot.
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub quic_listen: Option<String>,
+    /// The hub's Prometheus exporter listen address, rendered from the
+    /// manifest's `metrics_listen` (`[mesh.hub.<name>]` — hub packs only;
+    /// `""` on every other kind). A concrete address is already
+    /// validation-checked and parsed into the engine config at boot.
+    #[serde(default, with = "canonical_opt_string")]
+    pub metrics_listen: Option<String>,
     /// Single-public-port mode (ACME topologies): connections with this
     /// SNI on the public listener are dispatched to the control plane, so
     /// the deployment needs only 443. `""` on fronted topologies (the front
     /// proxy's stream map owns that dispatch) and whenever the control
     /// endpoint keeps its own port.
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub control_dispatch_host: Option<String>,
     pub public_tls: String,
     /// ACME account contact email ("" when the manifest sets none).
-    #[serde(with = "canonical_opt_string")]
+    #[serde(default, with = "canonical_opt_string")]
     pub public_tls_email: Option<String>,
     /// ACME directory URL — the renderer resolves the unset manifest value
     /// to the concrete Let's Encrypt production URL, so the pack always
@@ -282,11 +313,17 @@ pub struct CredentialPack {
     pub trust: TrustBundle,
     pub policy: RuntimePolicy,
     pub policy_signature: Vec<u8>,
-    /// Whether the live policy came from the node-local update channel
-    /// (`state/policy`) rather than the pack's embedded snapshot — the
-    /// provenance face for "which distribution channel this node is
-    /// actually running" (an update accepted from the hub lands there too).
-    pub policy_from_state_channel: bool,
+    /// Which signed policy serves and why — the provenance face for "which
+    /// distribution channel this node is actually running" (an update
+    /// accepted from the hub lands in `state/policy`; a rejected bundle
+    /// keeps the embedded snapshot and says so).
+    pub policy_origin: PolicyOrigin,
+    /// OS-metadata files the loader exempted from the SHA256SUMS
+    /// reconciliation (`.DS_Store` and kin — [`load::is_os_metadata`]).
+    /// Data, not a log line: the periodic readers own the announcement,
+    /// once per distinct set, so a Finder browse of a live pack directory
+    /// neither kills the node nor spams it
+    pub ignored_os_metadata: Vec<String>,
     pub node_config: NodeConfig,
     /// sha256 over the SHA256SUMS manifest content.
     pub pack_digest: String,
@@ -870,6 +907,18 @@ target_addr = "127.0.0.1:3000"
         );
         let err = pack.policy_update(3).unwrap_err().to_string();
         assert!(err.contains("rollback"), "category must be named: {err}");
+        // The rejection also rides out as data, the category in the reason.
+        // The loader logs nothing — one standing condition re-announced on
+        // every load was the 5-minute WARN of the 2026-11-28 incident.
+        match &pack.policy_origin {
+            PolicyOrigin::Rejected { reason } => {
+                assert!(
+                    reason.contains("rollback"),
+                    "category must be named: {reason}"
+                );
+            }
+            other => panic!("a rejected bundle must be reported as rejected, got {other:?}"),
+        }
 
         // A tampered signature (bytes edited after signing).
         write_policy_update(&issuer, &out, &update_policy_face(9, 9443));
@@ -884,6 +933,47 @@ target_addr = "127.0.0.1:3000"
         assert!(
             err.contains("signature") || err.contains("parse"),
             "category must be named: {err}"
+        );
+        // Removing the bundle clears the condition: no bundle, embedded
+        // snapshot, nothing rejected.
+        std::fs::remove_dir_all(dir).unwrap();
+        let pack = CredentialPack::load_runtime(&out).unwrap();
+        assert_eq!(pack.policy_origin, PolicyOrigin::Embedded);
+    }
+
+    /// The identity an update keeps: the (kind, realm, workspace, node)
+    /// tuple, whatever the generation. A rotate of the same node is the same
+    /// member; the same name in another realm is not.
+    #[test]
+    fn same_identity_is_the_membership_not_the_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issuer = IssuerStore::open(tmp.path().join("issuer"));
+        issuer.ensure_realm().unwrap();
+        issuer.ensure_workspace("main").unwrap();
+        issuer.ensure_policy_key().unwrap();
+        let manifest = Manifest::parse(&manifest_text()).unwrap();
+        let out = tmp.path().join("packs/agent-desktop");
+        AgentCredentialPack::render(&issuer, &manifest, "desktop", 3, &out).unwrap();
+        let pack = CredentialPack::load(&out).unwrap();
+
+        let next = tmp.path().join("packs/agent-desktop-gen4");
+        AgentCredentialPack::render(&issuer, &manifest, "desktop", 4, &next).unwrap();
+        assert!(
+            pack.same_identity(&CredentialPack::load(&next).unwrap()),
+            "the next generation of the same node is the same member"
+        );
+
+        let other_issuer = IssuerStore::open(tmp.path().join("issuer-other"));
+        other_issuer.ensure_realm().unwrap();
+        other_issuer.ensure_workspace("main").unwrap();
+        other_issuer.ensure_policy_key().unwrap();
+        let other_manifest =
+            Manifest::parse(&manifest_text().replace("promptcn", "other-realm")).unwrap();
+        let other = tmp.path().join("packs/agent-desktop-other");
+        AgentCredentialPack::render(&other_issuer, &other_manifest, "desktop", 3, &other).unwrap();
+        assert!(
+            !pack.same_identity(&CredentialPack::load(&other).unwrap()),
+            "the same node name in another realm is another member"
         );
     }
 
@@ -1016,15 +1106,290 @@ target_addr = "127.0.0.1:3000"
         );
     }
 
+    // -----------------------------------------------------------------
+    // Pack-config evolution contract — census-derived structural locks
+    //
+    // The contract: optional scalars carry `#[serde(default)]`, so an older
+    // pack without the key loads with the knob off (additive, zero
+    // migration); making a field required is a breaking change that must
+    // ride a FORMAT_VERSION bump / paired-window batch. These locks derive
+    // their facts from the structs themselves — deliberately no
+    // hand-maintained key lists, because a hand list is exactly the failure
+    // face of the ff05b61 incident (the author "just added" the new field
+    // to the strictness list, locking the wrong behavior in plain sight).
+    // -----------------------------------------------------------------
+
+    /// Value shapes the census offers each newly discovered required field,
+    /// in order, until serde stops reporting that field missing. This table
+    /// grows only when a *required* field of a novel shape appears — itself
+    /// a golden-set ceremony, never a routine field addition.
+    const CENSUS_VALUE_CANDIDATES: &[&str] = &[
+        "\"\"", // String / canonical empty
+        "0",
+        "1",  // integers (u8/u32/u64)
+        "[]", // Vec faces
+        "{}", // map faces
+        "\"ingress\"",
+        "\"agent\"",
+        "\"hub\"", // PackKind
+        "\"registrar\"",
+        "\"offline\"", // IdentityMode
+    ];
+
+    /// The field named by a serde `missing field \`x\`` error, if that is
+    /// what the error is.
+    fn census_missing_field(err: &toml::de::Error) -> Option<String> {
+        let text = err.to_string();
+        let marker = "missing field `";
+        let start = text.find(marker)? + marker.len();
+        let end = text[start..].find('`')? + start;
+        Some(text[start..end].to_owned())
+    }
+
+    /// Which fields of `T` serde considers REQUIRED (no `#[serde(default)]`),
+    /// discovered by error-driven probing: parse an empty TOML document,
+    /// read the missing-field error, insert a value that satisfies it,
+    /// repeat until the document parses. Fields with a default never appear
+    /// — that asymmetry is the whole point.
+    fn census_required<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        let mut doc = String::new();
+        let mut required: Vec<String> = Vec::new();
+        loop {
+            let err = match toml::from_str::<T>(&doc) {
+                Ok(_) => break,
+                Err(err) => err,
+            };
+            let field = census_missing_field(&err)
+                .unwrap_or_else(|| panic!("census stuck (not a missing-field error): {err}"));
+            let mut accepted = None;
+            for candidate in CENSUS_VALUE_CANDIDATES {
+                let attempt = format!("{doc}\n{field} = {candidate}\n");
+                match toml::from_str::<T>(&attempt) {
+                    Ok(_) => accepted = Some(attempt),
+                    Err(next) => {
+                        if census_missing_field(&next).is_some_and(|f| f != field) {
+                            accepted = Some(attempt);
+                        }
+                    }
+                }
+                if accepted.is_some() {
+                    break;
+                }
+            }
+            let Some(next) = accepted else {
+                panic!(
+                    "census found no value shape for required field {field:?} — extend \
+                     CENSUS_VALUE_CANDIDATES",
+                );
+            };
+            doc = next;
+            if !required.contains(&field) {
+                required.push(field);
+            }
+        }
+        required.sort();
+        required
+    }
+
+    /// Golden required-field sets — THE explicit ceremony. Removing a
+    /// `#[serde(default)]`, promoting an optional field, or adding a
+    /// required one turns this red until the golden set is updated: a
+    /// visible, reviewable act that must pair with a FORMAT_VERSION bump /
+    /// paired-window batch. Adding an optional field (with default) never
+    /// touches these sets — zero-migration by construction.
+    #[test]
+    fn pack_config_required_fields_are_locked_by_census() {
+        assert_eq!(
+            census_required::<NodeConfig>(),
+            [
+                "kind",
+                "node",
+                "public_tls",
+                "public_tls_directory",
+                "services",
+                "transport",
+            ],
+            "NodeConfig: a field appearing here without a #[serde(default)] is a \
+             breaking change — restore the default, or bump FORMAT_VERSION and \
+             update this golden set as a paired-window batch",
+        );
+        assert_eq!(
+            census_required::<PackMetadata>(),
+            [
+                "control_endpoint",
+                "created",
+                "expires",
+                "format_version",
+                "generation",
+                "identity_mode",
+                "kind",
+                "leaf_ttl_secs",
+                "node",
+                "realm",
+                "rendered_by",
+            ],
+            "PackMetadata: same rule as NodeConfig — optional scalars carry a \
+             default; required additions are epoch ceremonies",
+        );
+        assert_eq!(
+            census_required::<NodeEdgeConfig>(),
+            [
+                "acme_http_listen",
+                "control_proxy_protocol",
+                "new_conn_rate_per_ip_per_minute",
+                "x_forwarded_for",
+            ],
+            "NodeEdgeConfig: every [edge] knob is required by design (presence is \
+             role structure); a future optional knob must carry a default",
+        );
+        assert_eq!(
+            census_required::<NodeMeshConfig>(),
+            ["hub_endpoint"],
+            "NodeMeshConfig: the [mesh] dial target is required by design",
+        );
+        assert_eq!(
+            census_required::<crate::trust::TrustBundleMetadata>(),
+            ["created", "generation", "issuers", "policy_key", "realm"],
+            "TrustBundleMetadata: same evolution rule on the trust face",
+        );
+        assert_eq!(
+            census_required::<RuntimePolicy>(),
+            [
+                "generation",
+                "ingress_authorizations",
+                "mesh",
+                "mesh_egress",
+                "nodes",
+                "routes",
+                "services",
+            ],
+            "RuntimePolicy: the signed document's faces are required (empty faces \
+             as `key = []`); required additions have historically ridden epoch \
+             bumps (2 and 3) — keep it that way",
+        );
+    }
+
+    /// Rewrites `path` with every top-level scalar the renderer wrote at its
+    /// OFF form (`key = ""`) removed, for keys serde does not require —
+    /// asserting the stripped document parses to the *identical* struct
+    /// (absence ≡ off). Returns how many lines were dropped, so callers can
+    /// pin that the strippable set is non-empty where the canonical form
+    /// guarantees it. The strippable set is value-derived: a future optional
+    /// knob rendered `""`-when-off joins it automatically; a required key
+    /// never does (its line is kept even at `""`).
+    fn strip_off_form_optional_keys<T>(path: &std::path::Path, required: &[String]) -> usize
+    where
+        T: serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut in_table = false;
+        let mut dropped = 0usize;
+        let stripped: String = text
+            .lines()
+            .filter(|line| {
+                if line.starts_with('[') {
+                    in_table = true;
+                    return true;
+                }
+                if in_table {
+                    return true;
+                }
+                let Some((key, value)) = line.split_once(" = ") else {
+                    return true;
+                };
+                let strippable = value == "\"\"" && !required.iter().any(|r| r == key);
+                if strippable {
+                    dropped += 1;
+                }
+                !strippable
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let before: T = toml::from_str(&text).unwrap();
+        let after: T = toml::from_str(&stripped)
+            .unwrap_or_else(|e| panic!("stripped {path:?} must parse (absence ≡ off): {e}"));
+        assert_eq!(
+            before, after,
+            "absence of an off-form optional key must parse identically: {path:?}",
+        );
+        std::fs::write(path, format!("{stripped}\n")).unwrap();
+        dropped
+    }
+
+    /// The old-pack simulation, end to end (no key lists anywhere): render
+    /// real packs, strip every off-form optional scalar from node.toml and
+    /// pack.toml, re-sum the digests, and load — the exact shape an older
+    /// fleet's packs take in front of a newer engine
+    #[test]
+    fn optional_scalars_may_be_absent_from_rendered_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issuer = IssuerStore::open(tmp.path().join("issuer"));
+        issuer.ensure_realm().unwrap();
+        issuer.ensure_workspace("main").unwrap();
+        issuer.ensure_policy_key().unwrap();
+        let manifest = Manifest::parse(&manifest_text()).unwrap();
+
+        let agent_out = tmp.path().join("packs/agent-desktop");
+        AgentCredentialPack::render(&issuer, &manifest, "desktop", 1, &agent_out).unwrap();
+        let ingress_out = tmp.path().join("packs/ingress-edge");
+        IngressCredentialPack::render(&issuer, &manifest, "edge", 1, &ingress_out).unwrap();
+
+        let node_required = census_required::<NodeConfig>();
+        let meta_required = census_required::<PackMetadata>();
+
+        for pack_dir in [&agent_out, &ingress_out] {
+            let dropped = strip_off_form_optional_keys::<NodeConfig>(
+                &pack_dir.join("node.toml"),
+                &node_required,
+            );
+            assert!(
+                dropped >= 1,
+                "the canonical form always writes every optional scalar — at \
+                 least one off-form key must be strippable in {pack_dir:?}",
+            );
+            strip_off_form_optional_keys::<PackMetadata>(
+                &pack_dir.join("pack.toml"),
+                &meta_required,
+            );
+            // The stripped files are digest-covered: re-sum, then load the
+            // way every engine does.
+            write_digests(pack_dir).unwrap();
+            let pack = CredentialPack::load(pack_dir).unwrap();
+            assert_eq!(
+                pack.node_config.metrics_listen,
+                None,
+                "the incident field in person: absent key → knob off ({})",
+                pack_dir.display()
+            );
+        }
+
+        // The ingress pack's `workspace = ""` (the canonical empty face of a
+        // non-agent pack) is strippable too; the agent pack's
+        // `workspace = "main"` is real data and must never be stripped.
+        let ingress_meta = std::fs::read_to_string(ingress_out.join("pack.toml")).unwrap();
+        assert!(
+            !ingress_meta.contains("workspace ="),
+            "ingress pack.toml carried its off-form `workspace` — it must have \
+             been stripped as absent: {ingress_meta}",
+        );
+        let agent_meta = std::fs::read_to_string(agent_out.join("pack.toml")).unwrap();
+        assert!(
+            agent_meta.contains("workspace = \"main\""),
+            "agent pack.toml carries real workspace data — never strippable: {agent_meta}",
+        );
+    }
+
     /// node.toml's `[edge]` section is canonical (all four knobs concrete and
     /// required) and strict (unknown fields rejected, missing fields
     /// rejected — a pre-canonical pack fails closed with a re-render error,
-    /// never a silent engine default).
+    /// never a silent engine default). Scalar requiredness lives one lock
+    /// up, in the census golden sets.
     #[test]
     fn node_edge_config_serde_is_canonical_and_strict() {
         let scalars = "kind = \"ingress\"\nnode = \"edge\"\nlisten = \"0.0.0.0:443\"\n\
                        control_listen = \"127.0.0.1:16666\"\nquic_listen = \"\"\n\
-                       control_dispatch_host = \"\"\npublic_tls = \"frontend-proxy\"\n\
+                       metrics_listen = \"\"\ncontrol_dispatch_host = \"\"\n\
+                       public_tls = \"frontend-proxy\"\n\
                        public_tls_email = \"\"\npublic_tls_directory = \"\"\nservices = []\n\
                        transport = \"\"\n";
         let edge = "[edge]\nnew_conn_rate_per_ip_per_minute = 30\n\
@@ -1041,21 +1406,6 @@ target_addr = "127.0.0.1:3000"
             parsed.quic_listen.is_none() && parsed.transport.is_empty(),
             "the explicit empty value reads back as off / no-dial-face"
         );
-
-        // Every canonical scalar key is required: dropping one is a
-        // pre-canonical pack, not a silent default.
-        for key in ["quic_listen", "transport", "public_tls_directory"] {
-            let stripped = full
-                .lines()
-                .filter(|line| !line.starts_with(key))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let err = toml::from_str::<NodeConfig>(&stripped).unwrap_err();
-            assert!(
-                err.to_string().contains("missing field"),
-                "dropping {key} must fail closed (missing field), got: {err}"
-            );
-        }
 
         // Every [edge] knob is required: a partial section is a render
         // defect, not "absent ≡ topology default".
@@ -1084,13 +1434,15 @@ target_addr = "127.0.0.1:3000"
         );
     }
 
-    /// The canonical optional-string helper: one byte-form per state — `None`
-    /// renders as "" and parses back to `None`; a missing key is an error.
+    /// The canonical optional-string helper: one byte-form per state on the
+    /// write side (`None` renders as `""`) — and on the read side, absence
+    /// is legal `None` (the evolution contract: an older pack without the
+    /// key loads with the knob off).
     #[test]
     fn canonical_opt_string_has_one_byte_form() {
         #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
         struct Holder {
-            #[serde(with = "super::canonical_opt_string")]
+            #[serde(default, with = "super::canonical_opt_string")]
             value: Option<String>,
         }
         let none = toml::to_string(&Holder { value: None }).unwrap();
@@ -1109,9 +1461,10 @@ target_addr = "127.0.0.1:3000"
         let round: Holder = toml::from_str(&some).unwrap();
         assert_eq!(round.value.as_deref(), Some("0.0.0.0:16666"));
 
-        assert!(
-            toml::from_str::<Holder>("").is_err(),
-            "a missing key must fail closed (pre-canonical byte shape)"
+        let absent: Holder = toml::from_str("").unwrap();
+        assert_eq!(
+            absent.value, None,
+            "a missing key is an older render — off, not an error"
         );
     }
 
@@ -1250,6 +1603,10 @@ target_addr = "127.0.0.1:3000"
             node_toml.contains("quic_listen = \"\""),
             "an unset hub quic_listen renders as the explicit empty value: {node_toml}"
         );
+        assert!(
+            node_toml.contains("metrics_listen = \"\""),
+            "an unset hub metrics_listen renders as the explicit empty value: {node_toml}"
+        );
         let agent_out = tmp.path().join("packs/agent-lan-a");
         AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &agent_out).unwrap();
         let agent_toml = std::fs::read_to_string(agent_out.join("node.toml")).unwrap();
@@ -1264,7 +1621,8 @@ target_addr = "127.0.0.1:3000"
             &mesh_manifest_text()
                 .replacen(
                     "[mesh.hub.central]\nlisten",
-                    "[mesh.hub.central]\nquic_listen = \"0.0.0.0:6666\"\nlisten",
+                    "[mesh.hub.central]\nquic_listen = \"0.0.0.0:6666\"\nmetrics_listen = \
+                     \"127.0.0.1:9100\"\nlisten",
                     1,
                 )
                 .replacen(
@@ -1282,10 +1640,19 @@ target_addr = "127.0.0.1:3000"
             Some("0.0.0.0:6666"),
             "hub quic_listen must survive the digest-verified load"
         );
+        assert_eq!(
+            pack.node_config.metrics_listen.as_deref(),
+            Some("127.0.0.1:9100"),
+            "hub metrics_listen must survive the digest-verified load"
+        );
         let node_toml2 = std::fs::read_to_string(hub_out2.join("node.toml")).unwrap();
         assert!(
             node_toml2.contains("quic_listen = \"0.0.0.0:6666\""),
             "hub quic_listen renders as readable TOML: {node_toml2}"
+        );
+        assert!(
+            node_toml2.contains("metrics_listen = \"127.0.0.1:9100\""),
+            "hub metrics_listen renders as readable TOML: {node_toml2}"
         );
 
         let agent_out2 = tmp.path().join("packs/agent-lan-a-quic");

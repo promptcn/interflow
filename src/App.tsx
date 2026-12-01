@@ -14,6 +14,7 @@ import {
   api,
   onLogLine,
   onMeshCrl,
+  onPackWatch,
   onMeshBreakers,
   onMeshListeners,
   onMeshPeers,
@@ -49,6 +50,7 @@ import ConflictDialog from "./deployment/ConflictDialog";
 import DeploymentSwitcher from "./deployment/DeploymentSwitcher";
 import StatusCluster from "./deployment/StatusCluster";
 import Onboarding from "./deployment/Onboarding";
+import AddNodeDialog from "./components/AddNodeDialog";
 import OverviewView from "./deployment/OverviewView";
 import StreamsView from "./deployment/StreamsView";
 import ServicesView from "./deployment/ServicesView";
@@ -148,6 +150,13 @@ function Shell() {
     });
   const [selectedPackPrincipal, setSelectedPackPrincipal] = useState<string | null>(null);
   const [guiError, setGuiError] = useState<string | null>(null);
+  /// The App-level node-pack import dialog — the banner prescriptions'
+  /// destination (never-configured opens it directly from the fleet page
+  /// and the overview hint; 2026-11-14). One shared instance, so the
+  /// prescription works from any scope, not only where Onboarding mounts
+  /// its own.
+  const [addNodeOpen, setAddNodeOpen] = useState(false);
+  const openImportNodePack = () => setAddNodeOpen(true);
   /// Known retirements this build narrates once (dismissal persists per
   /// notice id — see lib/startupNotices.ts).
   const [startupNotices, setStartupNotices] = useState<StartupNoticeDto[]>([]);
@@ -220,6 +229,9 @@ function Shell() {
       }),
       onMeshCrl((id, crl) => {
         setNodes((prev) => prev.map((n) => (n.id === id ? { ...n, crl } : n)));
+      }),
+      onPackWatch((id, pack) => {
+        setNodes((prev) => prev.map((n) => (n.id === id ? { ...n, pack } : n)));
       }),
       onMeshBreakers((id, breakers) => {
         setNodes((prev) => prev.map((n) => (n.id === id ? { ...n, breakers } : n)));
@@ -469,7 +481,14 @@ function Shell() {
 
   /// The 编队 view: hub-reported presence under a deployment, local
   /// observation under a 🔒 realm — `FleetView` owns the merge.
-  const fleetView = <FleetView realm={realmScope} nodes={nodes} onOpenNode={openNode} />;
+  const fleetView = (
+    <FleetView
+      realm={realmScope}
+      nodes={nodes}
+      onOpenNode={openNode}
+      onImportNodePack={openImportNodePack}
+    />
+  );
 
   const title =
     view === "local" && selected
@@ -601,13 +620,25 @@ function Shell() {
             <span className="min-w-0 flex-1 break-words">
               {notice.kind === "prefs_retired"
                 ? t("notice.prefsRetired")
-                : t("notice.deploymentGone")}
+                : notice.kind === "deployment_retired"
+                  ? t("notice.deploymentRetired", { name: notice.detail ?? "" })
+                  : t("notice.deploymentGone")}
             </span>
             <Button variant="link" size="sm" onClick={() => dismissStartupNotice(notice.id)}>
               {t("app.dismiss")}
             </Button>
           </div>
         ))}
+
+        {addNodeOpen && (
+          <AddNodeDialog
+            onClose={() => setAddNodeOpen(false)}
+            onAdded={async () => {
+              setAddNodeOpen(false);
+              await refreshNodes();
+            }}
+          />
+        )}
 
         <ConflictDialog />
 
@@ -624,6 +655,7 @@ function Shell() {
                   onOpenAdvanced={() => setView("advanced")}
                   onOpenStreams={() => setView("streams")}
                   onOpenServices={() => setView("services")}
+                  onImportNodePack={openImportNodePack}
                 />
               )}
               {view === "fleet" && scopeOpen && fleetView}

@@ -150,13 +150,69 @@ pub fn rfc3339_now() -> String {
     buf
 }
 
-/// Initialize the global subscriber: only the GUI capture layer is attached.
+/// Initialize the global subscriber: the GUI capture layer plus (when the
+/// local data dir is writable) a second, on-disk layer. The ring buffer
+/// and frontend panel stay the live face; the rotating file is the
+/// post-mortem face — the 2026-11-13 wedge incident's evidence chain died
+/// with the process because memory-only logs are unreadable exactly when
+/// the GUI hangs ((internal design notes)
+/// §3.3).
 pub fn init(log_tx: tokio::sync::mpsc::Sender<LogLine>) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(filter)
         .with(GuiLogLayer { tx: log_tx })
+        .with(file_layer())
         .init();
+}
+
+/// The on-disk layer: `data_local_dir/interflow/logs/gui.log.YYYY-MM-DD`
+/// (beside panic.log), daily rotation, at most 7 files, written through a
+/// non-blocking worker whose guard lives in a static for the process's
+/// lifetime (dropping it would drop buffered lines). `None` — with one
+/// stderr notice, emitted before any subscriber exists — when the
+/// directory cannot be made; the GUI must still come up memory-only.
+fn file_layer<S>() -> Option<impl tracing_subscriber::Layer<S> + Send + Sync + 'static>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
+{
+    let Some(root) = dirs::data_local_dir() else {
+        eprintln!("interflow-gui: no local data dir — logs stay memory-only");
+        return None;
+    };
+    let dir = root.join("interflow").join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        eprintln!(
+            "interflow-gui: log directory {} unavailable — logs stay memory-only",
+            dir.display()
+        );
+        return None;
+    }
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .max_log_files(7)
+        .filename_prefix("gui")
+        .filename_suffix("log")
+        .build(dir)
+        .ok()?;
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    static APPENDER_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> =
+        std::sync::OnceLock::new();
+    let _ = APPENDER_GUARD.set(guard);
+    Some(
+        tracing_subscriber::fmt::layer()
+            .event_format(file_display_format())
+            .with_writer(writer),
+    )
+}
+
+/// The on-disk face's display policy: the default plain format with ANSI
+/// off — target always present (module attribution, same as every
+/// interflow plain face), no escapes in files. ONE construction shared by
+/// `file_layer` and the assembly golden, so the fixture cannot diverge
+/// from what ships.
+fn file_display_format() -> tracing_subscriber::fmt::format::Format {
+    tracing_subscriber::fmt::format().with_ansi(false)
 }
 
 /// Log pump: channel → ring buffer + `log` event pushed to the frontend.
@@ -201,5 +257,99 @@ mod tests {
                 assert!(c.is_ascii_digit(), "expected digit at {i}: {ts:?}");
             }
         }
+    }
+
+    // -------------------------------------------------------------------
+    // 装配点金集 ④（(internal design notes)）:
+    // GUI 不走 init_logging，自带两个面——结构化捕获（GuiLogLayer）与
+    // 落盘文件（file_layer，缺省 plain 格式 ANSI-off）。两面对真实构造
+    // 各跑一次并按四面同一形状规约断言。
+    // -------------------------------------------------------------------
+
+    /// Same shape spec as core's assembly golden (no journal prefix — the
+    /// file face never carries one): `ts␠␠LEVEL␠target: message`.
+    fn assert_file_line_shape(line: &str, level: &str, target: &str, message: &str) {
+        assert!(
+            !line.starts_with('<'),
+            "the file face never carries a priority prefix: {line:?}"
+        );
+        assert!(
+            !line.contains("\x1b["),
+            "ANSI-off policy violated: {line:?}"
+        );
+        let ts = line.split(' ').next().expect("ts is the first token");
+        assert_eq!(ts.len(), 27, "RFC3339 micros shape: {line:?}");
+        assert!(ts.ends_with('Z'), "UTC timestamp: {line:?}");
+        assert!(
+            line[27..].starts_with("  "),
+            "ts→level separator is exactly two spaces: {line:?}"
+        );
+        assert!(line[29..].starts_with(level), "level word: {line:?}");
+        assert!(
+            line.ends_with(&format!("{target}: {message}")),
+            "target: message tail missing: {line:?}"
+        );
+    }
+
+    /// 金集 ④a: the structured capture face — the real `GuiLogLayer` runs
+    /// in a registry under `with_default`; target/message/node attribution
+    /// must survive the visit into the frontend `LogLine`.
+    #[tokio::test]
+    async fn gui_log_layer_capture_golden() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::new("info"))
+            .with(GuiLogLayer { tx });
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "interflow_mesh::hub::heartbeat", node = "hub-ecs-hub", "hello captured");
+        });
+        let line = rx.try_recv().expect("one captured line");
+        assert_eq!(line.target, "interflow_mesh::hub::heartbeat");
+        assert_eq!(line.message, "hello captured");
+        assert_eq!(line.node.as_deref(), Some("hub-ecs-hub"));
+        assert_eq!(line.level, "INFO");
+        assert_eq!(line.ts.len(), 27, "RFC3339 shape: {:?}", line.ts);
+        assert!(line.ts.ends_with('Z'));
+    }
+
+    /// 金集 ④b: the on-disk face — `file_display_format` (the exact
+    /// construction `file_layer` wires) against a capture writer; the
+    /// same plain shape as the CLI faces, target present, no escapes.
+    #[test]
+    fn gui_file_face_golden() {
+        struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct CaptureMW(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureMW {
+            type Writer = CaptureWriter;
+            fn make_writer(&self) -> Self::Writer {
+                CaptureWriter(self.0.clone())
+            }
+        }
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .event_format(file_display_format())
+                .with_writer(CaptureMW(capture.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "interflow_mesh::pack", "hello file face");
+        });
+        let bytes = capture.lock().unwrap().clone();
+        let lines: Vec<String> = String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 1, "one line per event: {lines:?}");
+        assert_file_line_shape(&lines[0], "INFO", "interflow_mesh::pack", "hello file face");
     }
 }

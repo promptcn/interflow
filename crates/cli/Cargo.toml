@@ -30,9 +30,12 @@ interflow-renewal.workspace = true
 interflow-buildinfo.workspace = true
 
 tokio = { workspace = true }
+regex = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { workspace = true }
 clap = { workspace = true }
+# The deployments-root home anchor (deployment tree resolution)
+dirs = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 sha2 = { workspace = true }
@@ -44,10 +47,17 @@ rustls = { workspace = true, features = ["aws-lc-rs"] }
 similar = { workspace = true }
 tar = { workspace = true }
 
+# The `doctor journal` footer's peak-RSS reading by scope (this process vs.
+# the reaped journalctl): getrusage, the quantity `/usr/bin/time -v` prints
+# for a command. Unix-only crate.
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["resource"] }
+
 [lints]
 workspace = true
 
 [dev-dependencies]
+criterion = { workspace = true }
 tempfile = { workspace = true }
 interflow-registrar.workspace = true
 interflow-renewal.workspace = true
@@ -58,3 +68,11 @@ interflow-testkit.workspace = true
 reqwest = { workspace = true }
 # In-process hub hosting for the apply e2e (policy_apply_hub_reinstall.rs)
 tokio-util = { workspace = true }
+
+# ============================================================================
+# Benchmarks (criterion)
+# ============================================================================
+[[bench]]
+name = "journal_fold"
+harness = false
+path = "benches/journal_fold.rs"

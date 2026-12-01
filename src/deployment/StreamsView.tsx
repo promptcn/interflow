@@ -84,8 +84,10 @@ export default function StreamsView({ onOpenNode }: Props) {
       if (s.source_node_id !== null) {
         await api.streamPauseLocal(s.source_node_id, s.name, pause);
       } else if (deployment !== null) {
+        const overview =
+          fleet !== null && fleet.hub.kind === "reached" ? fleet.hub.overview : null;
         const qualified =
-          fleet?.hub?.agents.find((row) => row.agent.endsWith("/" + s.agent))?.agent ?? s.agent;
+          overview?.agents.find((row) => row.agent.endsWith("/" + s.agent))?.agent ?? s.agent;
         await api.streamPauseHub(
           deployment.manifest_path,
           deployment.issuer_path,

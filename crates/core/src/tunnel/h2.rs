@@ -125,6 +125,17 @@ enum PollOutcome {
     Cancelled,
 }
 
+/// The `Retry-After` a rejection carried, as an error-text suffix — the
+/// report loops parse it back to space their retries (a 429 with a
+/// server-derived interval; absent on old hubs, whose fixed `60` the
+/// suffix then simply reports).
+fn retry_after_suffix(headers: &http::HeaderMap) -> String {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(String::new, |v| format!(" (Retry-After: {v}s)"))
+}
+
 impl H2Tunnel {
     /// Resolves (and caches) one semantic target into a session-scoped route
     /// token via the h2 control endpoint.
@@ -320,9 +331,10 @@ impl H2Tunnel {
             .await
             .map_err(|_| InterflowError::connection("liveness ping timed out"))??;
         if response.status() != StatusCode::OK {
+            let status = response.status();
+            let suffix = retry_after_suffix(response.headers());
             return Err(InterflowError::connection(format!(
-                "liveness ping rejected: {}",
-                response.status()
+                "liveness ping rejected: {status}{suffix}"
             )));
         }
         Ok(())
@@ -447,6 +459,7 @@ impl H2Tunnel {
             .map_err(|_| InterflowError::connection("stream-intent exchange timed out"))??;
         if response.status() != StatusCode::OK {
             let status = response.status();
+            let retry_after = retry_after_suffix(response.headers());
             let text = response
                 .into_body()
                 .collect()
@@ -454,7 +467,7 @@ impl H2Tunnel {
                 .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
                 .unwrap_or_default();
             return Err(InterflowError::connection(format!(
-                "stream-intent exchange rejected: {status} — {text}"
+                "stream-intent exchange rejected: {status} — {text}{retry_after}"
             )));
         }
         let body = response.into_body().collect().await?;
@@ -601,6 +614,7 @@ impl H2Tunnel {
             .map_err(|_| InterflowError::connection("node-status report timed out"))??;
         if response.status() != StatusCode::OK {
             let status = response.status();
+            let retry_after = retry_after_suffix(response.headers());
             let text = response
                 .into_body()
                 .collect()
@@ -608,7 +622,7 @@ impl H2Tunnel {
                 .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
                 .unwrap_or_default();
             return Err(InterflowError::connection(format!(
-                "node-status report rejected: {status} — {text}"
+                "node-status report rejected: {status} — {text}{retry_after}"
             )));
         }
         // The ack carries no payload — landing IS the confirmation.

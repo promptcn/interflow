@@ -24,6 +24,7 @@ use interflow_mesh::hub::snapshot::{
     FLEET_SNAPSHOT_FORMAT_VERSION, FleetSnapshotDoc, ServingSource, SnapshotTransport,
 };
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
@@ -54,6 +55,36 @@ pub enum StatusCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Bounded-wait one leg's steady state: poll the hub until the named
+    /// agent is online carrying the expected build string — the immediate
+    /// upgrade gate, usable for any leg (`node install` on a server, the
+    /// GUI swap on a Mac). The exit code is the verdict: a leg that never
+    /// comes back is named, not silenced.
+    Wait {
+        /// Agent to wait for — bare name (`lan-a`) or qualified
+        /// (`main/lan-a`); matched exactly or by `/`-suffix. When no
+        /// --manifest/--issuer is passed, the same name pins the tree the
+        /// wait speaks for (the one tree whose manifest roster declares
+        /// it).
+        #[arg(long)]
+        agent: String,
+        /// The build string the leg must be online with (what the
+        /// replacement binary embeds, `<date>_<hash>[-dirty]`).
+        #[arg(long)]
+        build: String,
+        /// Manifest describing the deployment (names the hub endpoint).
+        /// Passing it — or --issuer — opts out of tree resolution: the
+        /// pair is used exactly as given, the missing one CWD-relative
+        /// (the same contract as `upgrade gui`).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Issuer store directory (operator machine only).
+        #[arg(long)]
+        issuer: Option<PathBuf>,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+    },
 }
 
 /// The persisted capture: the wire document plus the local context of the
@@ -71,36 +102,86 @@ pub struct SnapshotFile {
 }
 
 impl StatusCommand {
-    pub fn run(self) -> interflow_core::error::Result<()> {
+    pub async fn run(self) -> interflow_core::error::Result<()> {
         match self {
             Self::Snapshot {
                 manifest,
                 issuer,
                 out,
-            } => run_snapshot(&manifest, &issuer, out.as_deref()),
+            } => run_snapshot(&manifest, &issuer, out.as_deref()).await,
             Self::Diff { old, new, json } => run_diff(&old, &new, json),
+            Self::Wait {
+                agent,
+                build,
+                manifest,
+                issuer,
+                timeout_secs,
+            } => {
+                // The same tree-resolution contract as `upgrade gui`:
+                // passing either path opts out and the pair is used as
+                // given; otherwise the named agent (or the working
+                // directory) resolves the tree the wait speaks for.
+                let (manifest, issuer) = match (manifest, issuer) {
+                    (None, None) => {
+                        let tree =
+                            interflow_cli::deployment::resolve_deployment_tree(None, Some(&agent))?;
+                        (tree.manifest, tree.issuer)
+                    }
+                    (manifest, issuer) => (
+                        manifest
+                            .unwrap_or_else(|| PathBuf::from(interflow_cli::deployment::MANIFEST)),
+                        issuer.unwrap_or_else(|| PathBuf::from(interflow_cli::deployment::ISSUER)),
+                    ),
+                };
+                run_wait(&agent, &build, &manifest, &issuer, timeout_secs).await
+            }
         }
     }
 }
 
-fn run_snapshot(
+/// Dial the hub through the manifest's control credential and fetch one
+/// fleet snapshot — the shared fetch behind `status snapshot` and
+/// `status wait` (and the upgrade gate's before-picture).
+pub async fn fetch_fleet_snapshot(
+    manifest: &Path,
+    issuer: &Path,
+) -> interflow_core::error::Result<(String, FleetSnapshotDoc)> {
+    match interflow_cli::plan::with_hub_control_credential(
+        manifest,
+        issuer,
+        "fleet-snapshot",
+        |ep, ca, cert, key| async move {
+            interflow_mesh::hub::snapshot::query_fleet_snapshot(&ep, &ca, &cert, &key).await
+        },
+    )
+    .await?
+    {
+        interflow_cli::plan::HubDialOutcome::Reached { endpoint, value } => Ok((endpoint, value)),
+        interflow_cli::plan::HubDialOutcome::NoEndpoint => {
+            Err(interflow_core::error::InterflowError::config(format!(
+                "manifest {} names no hub endpoint — nothing to capture",
+                manifest.display()
+            )))
+        }
+        interflow_cli::plan::HubDialOutcome::NeverConfigured => {
+            Err(interflow_core::error::InterflowError::config(format!(
+                "no issuer material under {} — nothing was minted; run `plan apply` \
+                 (operator machine) or import a node pack (agent machine)",
+                issuer.display()
+            )))
+        }
+        interflow_cli::plan::HubDialOutcome::MaterialUnusable(e)
+        | interflow_cli::plan::HubDialOutcome::TrustMismatch(e)
+        | interflow_cli::plan::HubDialOutcome::Unreachable(e) => Err(e),
+    }
+}
+
+async fn run_snapshot(
     manifest: &Path,
     issuer: &Path,
     out: Option<&Path>,
 ) -> interflow_core::error::Result<()> {
-    let Some((endpoint, doc)) = interflow_cli::plan::with_hub_control_credential(
-        manifest,
-        issuer,
-        |ep, ca, cert, key| async move {
-            interflow_mesh::hub::snapshot::query_fleet_snapshot(&ep, &ca, &cert, &key).await
-        },
-    )?
-    else {
-        return Err(interflow_core::error::InterflowError::config(format!(
-            "manifest {} names no hub endpoint — nothing to capture",
-            manifest.display()
-        )));
-    };
+    let (endpoint, doc) = fetch_fleet_snapshot(manifest, issuer).await?;
     let file = SnapshotFile {
         cli_build: interflow_buildinfo::VERSION_WITH_TAG.to_owned(),
         hub_endpoint: endpoint,
@@ -166,6 +247,157 @@ fn load_snapshot_file(path: &Path) -> interflow_core::error::Result<SnapshotFile
         )));
     }
     Ok(file)
+}
+
+// ---------------------------------------------------------------------------
+// The wait gate — `status wait` and `upgrade gui` share this core (the
+// upgrade command composes the same bounded leg gate as its final step).
+// ---------------------------------------------------------------------------
+
+/// Poll cadence for `status wait` (each attempt is one mTLS round trip to
+/// the hub's snapshot endpoint; the deadline arithmetic, not the cadence,
+/// bounds the wait).
+const WAIT_POLL_SECS: u64 = 3;
+
+/// One poll's reading of the waited leg. Pure over the snapshot document
+/// so the gate's semantics are testable without a hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegVerdict {
+    /// Online carrying the expected build — the gate passes.
+    Matched,
+    /// No such agent in the roster.
+    Absent,
+    /// Present but offline (with its last-registered build, if any).
+    Offline { build: Option<String> },
+    /// Online but registered with a different build.
+    WrongBuild { seen: Option<String> },
+    /// The bare name matches several workspaces' agents — pass the
+    /// qualified `workspace/agent` id instead.
+    Ambiguous { candidates: Vec<String> },
+}
+
+/// Match an agent by bare or qualified name and read its gate state
+/// against the expected build — the fleet-roster face of the one naming
+/// rule the whole product reads ([`interflow_identity::roster::agent_id_matches`]:
+/// exact qualified, or bare by `/`-suffix). More than one match is a
+/// name-collision verdict, not a silent first-match.
+pub fn leg_verdict(doc: &FleetSnapshotDoc, agent: &str, expected_build: &str) -> LegVerdict {
+    let matches = doc
+        .agents
+        .iter()
+        .filter(|a| interflow_identity::roster::agent_id_matches(&a.agent, agent))
+        .collect::<Vec<_>>();
+    let Some(leg) = matches.first().copied() else {
+        return LegVerdict::Absent;
+    };
+    if matches.len() > 1 {
+        return LegVerdict::Ambiguous {
+            candidates: matches.iter().map(|a| a.agent.clone()).collect(),
+        };
+    }
+    match (&leg.build, leg.online) {
+        (Some(b), true) if b == expected_build => LegVerdict::Matched,
+        (build, false) => LegVerdict::Offline {
+            build: build.clone(),
+        },
+        (build, true) => LegVerdict::WrongBuild {
+            seen: build.clone(),
+        },
+    }
+}
+
+impl LegVerdict {
+    /// The one-line reading for wait progress and the timeout failure.
+    pub fn render(&self, agent: &str, expected_build: &str) -> String {
+        match self {
+            Self::Matched => format!("{agent} online carrying {expected_build}"),
+            Self::Absent => format!("{agent} absent from the roster"),
+            Self::Offline { build } => format!(
+                "{agent} offline (last registered build {})",
+                build.as_deref().unwrap_or("unknown")
+            ),
+            Self::WrongBuild { seen } => format!(
+                "{agent} online but carrying {} (expected {expected_build})",
+                seen.as_deref().unwrap_or("unknown")
+            ),
+            Self::Ambiguous { candidates } => format!(
+                "bare name {agent} matches several agents ({}) — pass the qualified \
+                 workspace/agent id",
+                candidates.join(", ")
+            ),
+        }
+    }
+}
+
+/// The whole roster, one line per leg — the post-gate reading (presence +
+/// build per leg answers the fleet-level acceptance questions directly).
+pub fn render_roster(doc: &FleetSnapshotDoc) -> String {
+    let mut out = String::new();
+    for leg in &doc.agents {
+        let _ = writeln!(
+            out,
+            "  {} · {} · build {}",
+            leg.agent,
+            if leg.online { "online" } else { "offline" },
+            leg.build.as_deref().unwrap_or("unknown"),
+        );
+    }
+    out
+}
+
+/// `status wait`: poll until the named leg is online with the expected
+/// build, then print the roster; on timeout fail naming the leg, the
+/// expected build and the last reading (the exit code is the verdict —
+/// "remember to reopen the GUI" lives here, not in the operator).
+pub async fn run_wait(
+    agent: &str,
+    build: &str,
+    manifest: &Path,
+    issuer: &Path,
+    timeout_secs: u64,
+) -> interflow_core::error::Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut last_verdict: Option<LegVerdict> = None;
+    let mut last_error: Option<String> = None;
+    loop {
+        match fetch_fleet_snapshot(manifest, issuer).await {
+            Ok((_, doc)) => {
+                let verdict = leg_verdict(&doc, agent, build);
+                if last_verdict.as_ref() != Some(&verdict) {
+                    outln!("waiting: {}", verdict.render(agent, build));
+                    last_verdict = Some(verdict.clone());
+                }
+                if verdict == LegVerdict::Matched {
+                    outln!("✔ {} is online carrying {}", agent, build);
+                    outln!("roster:");
+                    print!("{}", render_roster(&doc));
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                // A hub briefly unreachable mid-wait (its own upgrade
+                // restart) is a transient, not a verdict — keep polling
+                // and carry the error into the timeout message.
+                let text = format!("{e}");
+                if last_error.as_deref() != Some(text.as_str()) {
+                    outln!("waiting: hub unreachable ({text})");
+                    last_error = Some(text);
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let reading = match (&last_verdict, &last_error) {
+                (Some(v), _) => v.render(agent, build),
+                (None, Some(e)) => format!("no snapshot ever succeeded (hub unreachable: {e})"),
+                (None, None) => "no reading".to_owned(),
+            };
+            return Err(interflow_core::error::InterflowError::config(format!(
+                "upgrade gate failed: {agent} did not register with build {build} within \
+                 {timeout_secs}s — last reading: {reading}"
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(WAIT_POLL_SECS)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +524,29 @@ pub struct HubDiff {
     pub evicted_from: u64,
     /// Cumulative evictions in the new capture.
     pub evicted_to: u64,
+    /// Whether the hub's audit sink was writing in the old capture
+    /// (`None` = an older hub that does not report the face).
+    #[serde(default)]
+    pub audit_from: Option<bool>,
+    /// Whether the hub's audit sink was writing in the new capture.
+    #[serde(default)]
+    pub audit_to: Option<bool>,
+    /// The newer capture's hub process start instant (`None` = an older
+    /// hub that does not report it). A start LATER than the older
+    /// capture's `captured_at_unix` means the process behind the two
+    /// pictures is not the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_process_started: Option<i64>,
+    /// Whether the hub restarted between the captures — the direct
+    /// process-start evidence, or (on older hubs) a lifetime-scoped
+    /// counter moving backwards.
+    #[serde(default)]
+    pub hub_restarted: bool,
+    /// Whether `evicted_total` moved backwards — for a counter documented
+    /// monotonic for the process's lifetime, this is the restart
+    /// signature, never a decrease.
+    #[serde(default)]
+    pub counter_reset: bool,
 }
 
 impl HubDiff {
@@ -381,6 +636,15 @@ pub fn compare(old: &FleetSnapshotDoc, new: &FleetSnapshotDoc) -> SnapshotDiff {
         floor_to: new.hub.floor_generation,
         evicted_from: old.hub.evicted_total,
         evicted_to: new.hub.evicted_total,
+        audit_from: old.hub.audit_enabled,
+        audit_to: new.hub.audit_enabled,
+        hub_process_started: new.hub.process_started_unix,
+        hub_restarted: new
+            .hub
+            .process_started_unix
+            .is_some_and(|started| started > old.hub.captured_at_unix)
+            || new.hub.evicted_total < old.hub.evicted_total,
+        counter_reset: new.hub.evicted_total < old.hub.evicted_total,
     };
     let mut agents: Vec<AgentDiff> = Vec::new();
     for row_old in &old.agents {
@@ -542,9 +806,24 @@ pub fn render_diff_text(diff: &SnapshotDiff) -> String {
     if hub.gen_regression() {
         let _ = writeln!(out, "  ⚠ serving generation moved BACKWARDS");
     }
+    if hub.hub_restarted {
+        let evidence = hub.hub_process_started.map_or_else(
+            || "a lifetime counter moved backwards".to_owned(),
+            |started| format!("the process behind the newer capture started at {started}"),
+        );
+        let _ = writeln!(out, "  ⚠ hub restarted between the captures ({evidence})");
+    }
     let _ = writeln!(out, "  floor {} → {}", hub.floor_from, hub.floor_to);
     let delta = hub.evicted_delta();
     match delta {
+        0 if hub.counter_reset => {
+            let _ = writeln!(
+                out,
+                "  evictions {} → {} (counter reset by hub restart — the newer picture is \
+                 a younger process, not a steady window)",
+                hub.evicted_from, hub.evicted_to
+            );
+        }
         0 => {
             let _ = writeln!(
                 out,
@@ -663,7 +942,6 @@ pub fn render_diff_text(diff: &SnapshotDiff) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
     fn doc(
         generation: u64,
         agents: Vec<interflow_mesh::hub::snapshot::FleetSnapshotAgent>,
@@ -685,6 +963,9 @@ mod tests {
                 floor_generation: generation,
                 evicted_total: 0,
                 crl_numbers: std::collections::BTreeMap::new(),
+                handshake_failures: vec![],
+                audit_enabled: Some(true),
+                process_started_unix: None,
                 captured_at_unix: 0,
             },
             agents,
@@ -782,6 +1063,73 @@ mod tests {
         assert!(text.contains("main/lan-gone: departed"), "{text}");
     }
 
+    /// A restart between the captures is a NAMED fact, never a misread
+    /// "steady window": `evicted_total` is monotonic for the hub process's
+    /// lifetime, so `1 → 0` means the newer picture is a younger process
+    /// (2026-11-29: the upgrade's own hub restart reset the counter and
+    /// the diff read as a decrease). Direct process-start evidence names
+    /// the restart even when no counter moved.
+    #[test]
+    fn a_hub_restart_between_captures_is_named_not_misread() {
+        // The incident shape: baseline evicted 1, hub restarted, final 0.
+        let mut old = doc(15, vec![]);
+        old.hub.evicted_total = 1;
+        old.hub.captured_at_unix = 1_760_000_000;
+        let mut new = doc(15, vec![]);
+        new.hub.evicted_total = 0;
+        new.hub.process_started_unix = Some(1_760_000_060);
+        new.hub.captured_at_unix = 1_760_000_120;
+
+        let diff = compare(&old, &new);
+        assert!(diff.hub.counter_reset, "1 → 0 on a monotonic counter");
+        assert!(diff.hub.hub_restarted);
+        assert_eq!(diff.hub.hub_process_started, Some(1_760_000_060));
+        let text = render_diff_text(&diff);
+        assert!(
+            text.contains("counter reset by hub restart"),
+            "the reset is named: {text}"
+        );
+        assert!(
+            text.contains("hub restarted between the captures"),
+            "the restart is its own line: {text}"
+        );
+        assert!(
+            !text.contains("(steady window)"),
+            "a reset is not a steady window: {text}"
+        );
+
+        // Direct evidence without a counter move: same counts, but the
+        // process behind the newer capture started after the older one.
+        let mut new2 = doc(15, vec![]);
+        new2.hub.evicted_total = 1;
+        new2.hub.process_started_unix = Some(1_760_000_060);
+        new2.hub.captured_at_unix = 1_760_000_120;
+        let diff2 = compare(&old, &new2);
+        assert!(!diff2.hub.counter_reset);
+        assert!(
+            diff2.hub.hub_restarted,
+            "process-start evidence alone names the restart"
+        );
+        let text2 = render_diff_text(&diff2);
+        assert!(
+            text2.contains("hub restarted between the captures"),
+            "{text2}"
+        );
+        assert!(
+            text2.contains("(steady window)"),
+            "same-process counts over a restart are still steady: {text2}"
+        );
+
+        // No restart, no reset: the plain steady window wording stands.
+        let mut new3 = doc(15, vec![]);
+        new3.hub.evicted_total = 1;
+        new3.hub.process_started_unix = Some(1_759_000_000);
+        new3.hub.captured_at_unix = 1_760_000_120;
+        let diff3 = compare(&old, &new3);
+        assert!(!diff3.hub.counter_reset && !diff3.hub.hub_restarted);
+        assert!(render_diff_text(&diff3).contains("(steady window)"));
+    }
+
     /// The lineage-loss warning fires on the origin flip, and the §10.7
     /// direction caveat distinguishes a forward move from the deadlock
     /// shape.
@@ -821,5 +1169,45 @@ mod tests {
         let json = serde_json::to_string(&file).unwrap();
         let back: SnapshotFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
+    }
+
+    /// The wait gate's verdict core: exact and bare-name matching, the
+    /// four readings, and the bare-name collision verdict (a collision is
+    /// named, never a silent first match).
+    #[test]
+    fn leg_verdict_readings() {
+        let d = doc(
+            15,
+            vec![
+                leg("main/lan-a", true, Some("2026-10-12_bf11cd8"), "aa"),
+                leg("main/lan-b", false, Some("2026-10-11_b9aab4a"), "bb"),
+                leg("main/lan-c", true, None, "cc"),
+                leg("other/lan-a", true, Some("2026-10-12_bf11cd8"), "dd"),
+            ],
+        );
+        assert_eq!(
+            leg_verdict(&d, "main/lan-a", "2026-10-12_bf11cd8"),
+            LegVerdict::Matched
+        );
+        assert_eq!(
+            leg_verdict(&d, "lan-b", "2026-10-12_bf11cd8"),
+            LegVerdict::Offline {
+                build: Some("2026-10-11_b9aab4a".to_owned())
+            }
+        );
+        assert_eq!(
+            leg_verdict(&d, "lan-c", "2026-10-12_bf11cd8"),
+            LegVerdict::WrongBuild { seen: None }
+        );
+        assert_eq!(
+            leg_verdict(&d, "lan-gone", "2026-10-12_bf11cd8"),
+            LegVerdict::Absent
+        );
+        assert_eq!(
+            leg_verdict(&d, "lan-a", "2026-10-12_bf11cd8"),
+            LegVerdict::Ambiguous {
+                candidates: vec!["main/lan-a".to_owned(), "other/lan-a".to_owned()]
+            }
+        );
     }
 }

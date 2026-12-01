@@ -4,7 +4,8 @@
 //! per-file digests, identity chain anchoring, and role binding are all
 //! verified before a pack is usable.
 
-use super::{CredentialPack, IdentityEntry, NodeConfig, PackKind, PackMetadata};
+use super::stamp::PolicyOrigin;
+use super::{CredentialPack, IdentityEntry, NodeConfig, PackKind, PackMetadata, PackStamp};
 use crate::policy::{RuntimePolicy, SignedPolicyFiles};
 use crate::timestamp::rfc3339;
 use crate::trust::TrustBundle;
@@ -50,7 +51,7 @@ impl CredentialPack {
                 metadata.format_version
             )));
         }
-        verify_digests(dir)?;
+        let ignored_os_metadata = verify_digests(dir)?;
         let node_config: NodeConfig = toml::from_str(
             &std::fs::read_to_string(dir.join("node.toml")).map_err(|e| Error::Io {
                 path: dir.join("node.toml").display().to_string(),
@@ -80,19 +81,23 @@ impl CredentialPack {
         // (the node-local update channel — state/ is outside SHA256SUMS on
         // purpose, the ed25519 signature is its integrity) supersedes the
         // embedded snapshot. The embedded generation is the rollback floor;
-        // a bundle that fails verification or rolls back is rejected with a
-        // warning and the embedded snapshot keeps serving (fail-keep).
-        let (policy, policy_signature, policy_from_state_channel) =
+        // a bundle that fails verification or rolls back is rejected and the
+        // embedded snapshot keeps serving (fail-keep). The verdict rides OUT
+        // as [`PolicyOrigin`]: a condition of the loaded data is data, and
+        // the loop that reloads a running node's pack owns the transition
+        // log — a loader that logs on every load re-announces one standing
+        // condition forever, once per periodic caller.
+        let (policy, policy_signature, policy_origin) =
             match Self::load_policy_override(dir, &verifier, signed.policy.generation) {
-                Ok(Some(update)) => (update.policy, update.signature, true),
-                Ok(None) => (signed.policy, signed.signature, false),
-                Err(e) => {
-                    tracing::warn!(
-                        "rejecting policy update in state/policy (keeping the embedded \
-                         snapshot): {e}"
-                    );
-                    (signed.policy, signed.signature, false)
-                }
+                Ok(Some(update)) => (update.policy, update.signature, PolicyOrigin::StateChannel),
+                Ok(None) => (signed.policy, signed.signature, PolicyOrigin::Embedded),
+                Err(e) => (
+                    signed.policy,
+                    signed.signature,
+                    PolicyOrigin::Rejected {
+                        reason: reason_chain(&e),
+                    },
+                ),
             };
 
         // Identity entries.
@@ -168,7 +173,8 @@ impl CredentialPack {
             trust,
             policy,
             policy_signature,
-            policy_from_state_channel,
+            policy_origin,
+            ignored_os_metadata,
             node_config,
             pack_digest: digests_file_digest(dir)?,
         };
@@ -188,6 +194,28 @@ impl CredentialPack {
             pack.validate_expiry()?;
         }
         Ok(pack)
+    }
+
+    /// This pack's content stamp — the baseline every "did the pack on disk
+    /// move?" question compares against (see [`PackStamp`]).
+    #[must_use]
+    pub fn stamp(&self) -> PackStamp {
+        PackStamp {
+            generation: self.metadata.generation,
+            digest: self.pack_digest.clone(),
+        }
+    }
+
+    /// Whether `other` is the same member of the mesh as this pack — the
+    /// (kind, realm, workspace, node) tuple, whatever the generation. This
+    /// is the identity an update keeps: a re-render or a rotate of the same
+    /// node passes; a different node's pack in the same directory does not.
+    #[must_use]
+    pub fn same_identity(&self, other: &CredentialPack) -> bool {
+        self.metadata.kind == other.metadata.kind
+            && self.metadata.realm == other.metadata.realm
+            && self.metadata.workspace == other.metadata.workspace
+            && self.metadata.node == other.metadata.node
     }
 
     /// The identity a node runs as. For agents: their workspace principal.
@@ -444,6 +472,21 @@ impl CredentialPack {
     }
 }
 
+/// An error's whole source chain on one line — the rejection reason a
+/// [`PolicyOrigin::Rejected`] carries. The top-level Display alone names the
+/// category only sometimes; the useful detail ("rollback", "signature") often
+/// rides a `with_source` link below it.
+fn reason_chain(err: &Error) -> String {
+    let mut reason = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(e) = source {
+        reason.push_str(": ");
+        reason.push_str(&e.to_string());
+        source = e.source();
+    }
+    reason
+}
+
 /// The policy verifying key from the trust bundle (the anchor every policy
 /// signature is checked against).
 fn policy_verifier(trust: &TrustBundle) -> Result<VerifyingKey> {
@@ -635,12 +678,13 @@ fn scan_cert_dir(dir: &Path) -> Result<Vec<RevocationIdentity>> {
     Ok(found)
 }
 
-/// Lenient generation probe for `rotate`: the next generation number is
-/// self-describing in pack.toml and valid across format vintages — and
-/// rotate REPLACES the pack, it does not consume it, so the strict loader is
-/// neither required nor appropriate there. Still fail-loud when the file is
-/// not parseable TOML or carries no generation at all.
-pub fn pack_generation_of(dir: &Path) -> Result<Generation> {
+/// The generation `pack.toml` self-describes, read across format vintages.
+/// The next generation number is valid whatever the pack's era, and both
+/// callers (`rotate`, which REPLACES a pack rather than consuming it, and
+/// the content probe behind [`super::PackStamp::probe`]) have no use for the
+/// strict loader's usability gate. Still fail-loud when the file is not
+/// parseable TOML or carries no generation at all.
+pub(super) fn lenient_generation(dir: &Path) -> Result<Generation> {
     #[derive(serde::Deserialize)]
     struct GenerationOnly {
         generation: Generation,
@@ -653,6 +697,11 @@ pub fn pack_generation_of(dir: &Path) -> Result<Generation> {
     let probe: GenerationOnly = toml::from_str(&text)
         .map_err(|e| Error::pack("pack.toml parse".to_string()).with_source(e))?;
     Ok(probe.generation)
+}
+
+/// Lenient generation probe for `rotate`'s next-generation numbering.
+pub fn pack_generation_of(dir: &Path) -> Result<Generation> {
+    lenient_generation(dir)
 }
 
 /// Lenient identity probe for rotate's staging cleanup: the candidate
@@ -725,39 +774,84 @@ pub fn pack_roster_of(dir: &Path) -> Option<(Generation, Vec<crate::policy::Poli
 /// gate — its absence must not block a revocation.
 #[must_use]
 pub fn pack_digest_of(dir: &Path) -> Option<String> {
-    digests_file_digest(dir).ok()
+    PackStamp::digest_of(dir)
+}
+
+/// The node-local tree — what belongs to the RUNNING NODE rather than to
+/// the signed pack content. Two readers share this definition: the digest
+/// reconciliation below exempts every member from `SHA256SUMS`, and the
+/// publish primitive (`pack::publish`) carries every member across an
+/// in-place replacement. `state/` holds the policy channel, live CRLs, ACME
+/// and the credential ledger; the audit family is the ledger the node
+/// appends while running — `audit.jsonl`, its rotated segments, and the
+/// content-free single-writer sidecar lock present from the first boot.
+pub(super) fn is_node_local(rel: &str) -> bool {
+    rel == "state" || rel.starts_with("state/") || is_audit_ledger(rel)
+}
+
+/// The audit ledger family, by top-level name.
+pub(super) fn is_audit_ledger(name: &str) -> bool {
+    name == "audit.jsonl"
+        || name == "audit.jsonl.lock"
+        || (name.starts_with("audit-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.gz")))
 }
 
 /// A tree path that may legitimately sit in the pack WITHOUT being listed
-/// in SHA256SUMS:
+/// in `SHA256SUMS`:
 ///
 /// - the manifest itself;
-/// - the runtime `state/` tree (policy refresh, live CRLs, ACME, creds);
-/// - the audit ledger family the node writes while running (`audit.jsonl`
-///   plus its rotated `audit-<ts>-<seq>.jsonl[.gz]` segments, and the
-///   single-writer sidecar lock `audit.jsonl.lock` the sink claims beside
-///   the active ledger — present from the first boot, content-free);
+/// - the node-local tree ([`is_node_local`]);
 /// - the embedded revocation snapshot `trust/crls/` — an OPTIONAL member:
 ///   apply writes it into the pack after sealing (unlisted until rotate or
 ///   the next render folds it back into the manifest), so present-but-
 ///   unlisted is the sanctioned intermediate state. The other direction is
 ///   strict: once a CRL IS listed, the per-line digest check covers it and
-///   the reconciliation demands it exist.
+///   the reconciliation demands it exist;
+/// - OS metadata ([`is_os_metadata`]) — exempted, never silently.
 ///
 /// Everything else in the tree must be listed — an unlisted file has
 /// escaped verification.
 fn may_be_unlisted(rel: &str) -> bool {
     rel == "SHA256SUMS"
-        || rel == "state"
-        || rel.starts_with("state/")
-        || rel == "audit.jsonl"
-        || rel == "audit.jsonl.lock"
-        || (rel.starts_with("audit-") && (rel.ends_with(".jsonl") || rel.ends_with(".jsonl.gz")))
+        || is_node_local(rel)
         || rel == "trust/crls"
         || rel.starts_with("trust/crls/")
+        || path_file_name(rel).is_some_and(is_os_metadata)
 }
 
-fn verify_digests(dir: &Path) -> Result<()> {
+/// Operating-system metadata a desktop file browser or explorer drops into
+/// a directory it merely DISPLAYS: Finder's `.DS_Store` view state and
+/// `._*` AppleDouble sidecars (macOS), `Thumbs.db` and `desktop.ini`
+/// (Windows). These are constants of the operating environments a pack
+/// directory can live beside — not issuer content, not an attacker's
+/// tampering vector (an attacker with write access plants real files, not
+/// Finder caches) — so exempting them by fixed name does not open a
+/// configurable hole. The exemption is deliberately NOT "any dotfile":
+/// `.previous` and staging directories are dot-prefixed pack machinery
+/// with real content.
+///
+/// The exemption is never silent: [`verify_digests`] returns what it
+/// ignored, and the faces that load a pack announce it as data (the
+/// [`PolicyOrigin`] precedent — a standing condition rides out once per
+/// transition, not once per periodic load).
+///
+/// ((internal design notes):
+/// a Finder browse of `dist/packs` wrote six `.DS_Store` files and the
+/// 60-second lifecycle reload fail-closed the node within a minute.)
+fn is_os_metadata(name: &str) -> bool {
+    name == ".DS_Store" || name.starts_with("._") || name == "Thumbs.db" || name == "desktop.ini"
+}
+
+/// The final path component, if any (`rel` uses `/` separators).
+fn path_file_name(rel: &str) -> Option<&str> {
+    rel.rsplit('/').next().filter(|s| !s.is_empty())
+}
+
+/// Verifies the per-file digests and the two-way reconciliation against
+/// the tree, returning the OS-metadata files it ignored on the way — the
+/// caller carries them on the loaded pack so the periodic readers can
+/// announce the condition once instead of discovering it every load.
+fn verify_digests(dir: &Path) -> Result<Vec<String>> {
     let sums_path = dir.join("SHA256SUMS");
     let sums = std::fs::read_to_string(&sums_path).map_err(|e| Error::Io {
         path: sums_path.display().to_string(),
@@ -789,13 +883,21 @@ fn verify_digests(dir: &Path) -> Result<()> {
     // absent from the manifest has escaped verification; a listed path with
     // no file is a missing member. Same stance as install.sh --verify-staging.
     let tree = pack_tree(dir)?;
+    let mut ignored_os_metadata = Vec::new();
     for rel in &tree {
-        if !may_be_unlisted(rel) && !listed.contains(rel) {
-            return Err(Error::pack(format!(
-                "credential pack file {rel:?} is absent from SHA256SUMS — the pack is \
-                 corrupted or was modified after sealing"
-            )));
+        if listed.contains(rel) {
+            continue;
         }
+        if may_be_unlisted(rel) {
+            if path_file_name(rel).is_some_and(is_os_metadata) {
+                ignored_os_metadata.push(rel.clone());
+            }
+            continue;
+        }
+        return Err(Error::pack(format!(
+            "credential pack file {rel:?} is absent from SHA256SUMS — the pack is \
+             corrupted or was modified after sealing"
+        )));
     }
     for rel in &listed {
         if !tree.contains(rel) {
@@ -805,7 +907,7 @@ fn verify_digests(dir: &Path) -> Result<()> {
             )));
         }
     }
-    Ok(())
+    Ok(ignored_os_metadata)
 }
 
 /// Every file under the pack dir, as slash-separated tree-relative paths
@@ -822,7 +924,9 @@ fn pack_tree(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-fn digests_file_digest(dir: &Path) -> Result<String> {
+/// `sha256:` + hex of the `SHA256SUMS` manifest content — the digest half
+/// of a [`PackStamp`], read straight off disk.
+pub(super) fn digests_file_digest(dir: &Path) -> Result<String> {
     let bytes = std::fs::read(dir.join("SHA256SUMS")).map_err(|e| Error::Io {
         path: dir.join("SHA256SUMS").display().to_string(),
         source: e,
@@ -907,15 +1011,18 @@ service = "main/desktop/asr"
         (tmp, out)
     }
 
-    /// Rewrites pack.toml into the pre-canonical vintage: the constant-field
-    /// batch of 2026-10-10 made `workspace` (among others) always-present, so
-    /// removing the line turns a current pack into one the strict loader
-    /// refuses — the exact retirement shape the scans must survive.
+    /// Rewrites pack.toml into a shape the strict loader refuses: dropping a
+    /// REQUIRED constant field (`identity_mode`, always-present since the
+    /// 2026-10-10 batch) turns a current pack into one pack.toml cannot
+    /// parse — the exact retirement/damage shape the scans must survive.
+    /// (The optional scalars — `workspace` among them — no longer produce
+    /// this shape by design: absence is legal since the pack-config
+    /// evolution contract of 2026-11-16.)
     fn deprecate_pack_format(out: &Path) {
         let text = std::fs::read_to_string(out.join("pack.toml")).unwrap();
         let legacy = text
             .lines()
-            .filter(|line| !line.starts_with("workspace"))
+            .filter(|line| !line.starts_with("identity_mode"))
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(out.join("pack.toml"), format!("{legacy}\n")).unwrap();
@@ -1070,6 +1177,45 @@ service = "main/desktop/asr"
         std::fs::create_dir_all(out.join("trust/crls")).unwrap();
         std::fs::write(out.join("trust/crls/workspace-alpha.crl.pem"), b"pem").unwrap();
         CredentialPack::load(&out).expect("runtime artifacts are exempt by design");
+    }
+
+    /// OS metadata — what a file browser drops into a directory it merely
+    /// displays — is exempted by fixed name AND named, never silently.
+    /// The 2026-11-29 incident: a Finder browse of `dist/packs` wrote six
+    /// `.DS_Store` files and the 60-second lifecycle reload fail-closed a
+    /// running node within a minute.
+    #[test]
+    fn os_metadata_is_exempt_by_name_and_reported_not_silent() {
+        let (_guard, out) = rendered_agent_pack("digests-os-metadata");
+        std::fs::write(out.join(".DS_Store"), b"finder view state").unwrap();
+        std::fs::write(out.join("._pack.toml"), b"appledouble sidecar").unwrap();
+        std::fs::write(out.join("desktop.ini"), b"explorer state").unwrap();
+        std::fs::create_dir_all(out.join("trust")).unwrap();
+        std::fs::write(out.join("trust/Thumbs.db"), b"thumbnail cache").unwrap();
+        let pack = CredentialPack::load(&out).expect("OS metadata is exempt by name");
+        let mut ignored = pack.ignored_os_metadata.clone();
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            vec![
+                ".DS_Store".to_owned(),
+                "._pack.toml".to_owned(),
+                "desktop.ini".to_owned(),
+                "trust/Thumbs.db".to_owned(),
+            ],
+            "the exemption reports exactly what it ignored, paths included"
+        );
+
+        // The exemption is four fixed names, NOT "any dotfile": dot-prefixed
+        // pack machinery (.previous, staging) carries real content.
+        let (_guard, out) = rendered_agent_pack("digests-dotfile-real");
+        std::fs::write(out.join(".hidden-payload"), b"x").unwrap();
+        let err = CredentialPack::load(&out).unwrap_err().to_string();
+        assert!(err.contains(".hidden-payload"), "{err}");
+        assert!(
+            err.contains("absent from SHA256SUMS"),
+            "the escape is still named: {err}"
+        );
     }
 
     /// A CRL that IS listed is a member like any other: deleting it after

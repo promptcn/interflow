@@ -888,10 +888,126 @@ pub enum ServerTrust<'a> {
     Pinned(&'a str),
 }
 
+/// Classifies one control-plane TLS handshake failure AT ITS ORIGIN, where
+/// the concrete rustls error is still in hand. Certificate-family
+/// rejections — this machine's anchor declined the hub's certificate, or
+/// the hub answered a certificate-family alert declining ours — become
+/// [`InterflowError::TrustMismatch`], so every face up the stack can say
+/// "trust mismatch" instead of the lying "unreachable" (the
+/// 2026-11-13 hub-observation dead-trust-anchor backlog: home-win spent
+/// nine days reading "hub unreachable" while the hub was healthy the
+/// whole time). Everything else stays a connection error.
+fn handshake_rejection(e: std::io::Error) -> InterflowError {
+    if rustls_cause(&e).is_some_and(is_trust_rejection) {
+        return InterflowError::trust_mismatch(
+            "hub control-plane TLS handshake rejected — this machine's issuer anchor and the \
+             hub's certificates do not establish trust (re-import the current pack or rotate)",
+        )
+        .with_source(e);
+    }
+    InterflowError::connection("hub control-plane TLS handshake failed".to_string()).with_source(e)
+}
+
+/// The rustls error inside a tokio-rustls handshake failure, if any.
+/// tokio-rustls wraps handshake errors as
+/// `io::Error::new(ErrorKind::InvalidData, rustls::Error)` — one custom
+/// payload reachable via `get_ref()` (NOT `source()`: io::Error's source
+/// delegates through the payload and skips it). The source-walk afterward
+/// covers alternate nestings.
+fn rustls_cause(e: &std::io::Error) -> Option<&rustls::Error> {
+    let mut cursor = e.get_ref().map(|payload| payload as &dyn std::error::Error);
+    while let Some(err) = cursor {
+        if let Some(r) = err.downcast_ref::<rustls::Error>() {
+            return Some(r);
+        }
+        cursor = err.source();
+    }
+    None
+}
+
+/// Whether a rustls error attests a trust failure (as opposed to transport
+/// or protocol mechanics): the local anchor declined the peer's
+/// certificate, or the peer answered with a certificate-family alert
+/// (declining ours).
+const fn is_trust_rejection(err: &rustls::Error) -> bool {
+    match err {
+        rustls::Error::InvalidCertificate(_) | rustls::Error::DecryptError => true,
+        rustls::Error::AlertReceived(alert) => matches!(
+            alert,
+            rustls::AlertDescription::BadCertificate
+                | rustls::AlertDescription::UnsupportedCertificate
+                | rustls::AlertDescription::CertificateRevoked
+                | rustls::AlertDescription::CertificateExpired
+                | rustls::AlertDescription::CertificateUnknown
+                | rustls::AlertDescription::UnknownCA
+                | rustls::AlertDescription::DecryptError
+        ),
+        _ => false,
+    }
+}
+
+/// Hub-side hostname resolution budget: a wedged resolver (the classic
+/// post-sleep/wake mDNSResponder hang) must fail here, named, instead of
+/// silently eating the caller's whole outer dial budget.
+const CONTROL_DIAL_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The resolve step of [`control_plane_dial`], isolated so its semantics
+/// are testable: explicit `lookup_host` under
+/// [`CONTROL_DIAL_RESOLVE_BUDGET`], named errors, empty answers rejected.
+/// IP literals resolve locally without touching the resolver (tokio's
+/// `to_socket_addrs` short-circuit — the step the discipline exists to
+/// keep visible).
+async fn resolve_control_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    let addrs = tokio::time::timeout(
+        CONTROL_DIAL_RESOLVE_BUDGET,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| {
+        InterflowError::connection(format!(
+            "hub hostname {host:?} did not resolve within {CONTROL_DIAL_RESOLVE_BUDGET:?} — a \
+             wedged resolver (sleep/wake aftermath?) fails here instead of eating the caller's \
+             whole dial budget"
+        ))
+    })?
+    .map_err(|e| {
+        InterflowError::connection(format!("hub hostname {host:?} resolution failed"))
+            .with_source(e)
+    })?
+    .collect::<Vec<_>>();
+    if addrs.is_empty() {
+        return Err(InterflowError::connection(format!(
+            "hub hostname {host:?} resolved to no addresses"
+        )));
+    }
+    Ok(addrs)
+}
+
 /// Dials one control-plane mTLS h2 connection to a hub (shared by the
 /// publish, floor-query, snapshot, and agents-list clients). The caller
 /// holds the returned request sender; the connection driver is kept alive
 /// by a spawned task for the sender's lifetime.
+///
+/// # Hub dialing discipline
+///
+/// 1. Hostnames resolve explicitly via `tokio::net::lookup_host` under
+///    [`CONTROL_DIAL_RESOLVE_BUDGET`]. Resolution runs on tokio's blocking
+///    pool either way — `TcpStream::connect((host, port))` and
+///    `lookup_host` share the same `to_socket_addrs` path — so the explicit
+///    form buys no thread-safety; its value is the named, bounded failure
+///    when the resolver wedges.
+/// 2. Every dial sits inside its caller's outer `tokio::time::timeout`
+///    (10s one-shot, `wait_secs + 10s` watch) on a long-lived multi-thread
+///    runtime. Never drive these futures on a per-call runtime: a runtime's
+///    Drop joins its blocking-pool threads indefinitely, so one wedged
+///    resolver tenant would wedge the worker thread forever — the true
+///    mechanism behind the 0.11.1 GUI incident (the bug doc's §2.3
+///    "starved timer" reading was corrected in audit).
+/// 3. File reads and provider init (TLS config assembly) go through
+///    `spawn_blocking` — zero blocking syscalls inside poll. The agent-side
+///    hub dial shares this rule (`agent/client.rs`); the SSRF-filtered
+///    backend population has its own bounded-resolve discipline in
+///    `agent/backend_dial.rs`.
 pub(crate) async fn control_plane_dial(
     hub_endpoint: &str,
     trust: ServerTrust<'_>,
@@ -917,23 +1033,37 @@ pub(crate) async fn control_plane_dial(
         .map_err(|e| InterflowError::config(format!("hub host {host:?}")).with_source(e))?
         .to_owned();
 
+    // Resolve first (cheapest named exit), then assemble TLS off-thread.
+    let addrs = resolve_control_addrs(&host, port).await?;
+    // `&[SocketAddr]` keeps the try-each-resolved-address semantics of the
+    // old `connect((host, port))` form (tokio's ToSocketAddrs has no impl
+    // for a bare iterator).
+
     let (pin, ca) = match trust {
         ServerTrust::Ca(path) => (None, Some(path.display().to_string())),
         ServerTrust::Pinned(hex) => (Some(hex.to_owned()), None),
     };
-    let tls_config = interflow_core::tls::client::build_client_config(
-        pin.as_deref(),
-        ca.as_deref(),
-        Some(&client_cert_path.display().to_string()),
-        Some(&client_key_path.display().to_string()),
-        &["h2"],
-    )?;
+    let cert_path = client_cert_path.display().to_string();
+    let key_path = client_key_path.display().to_string();
+    let tls_config = tokio::task::spawn_blocking(move || {
+        interflow_core::tls::client::build_client_config(
+            pin.as_deref(),
+            ca.as_deref(),
+            Some(&cert_path),
+            Some(&key_path),
+            &["h2"],
+        )
+    })
+    .await
+    .map_err(|e| {
+        InterflowError::config("control-plane TLS config task failed".to_string()).with_source(e)
+    })??;
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
-    let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-    let tls = connector.connect(server_name, stream).await.map_err(|e| {
-        InterflowError::connection("hub control-plane TLS handshake failed".to_string())
-            .with_source(e)
-    })?;
+    let stream = tokio::net::TcpStream::connect(&addrs[..]).await?;
+    let tls = connector
+        .connect(server_name, stream)
+        .await
+        .map_err(handshake_rejection)?;
     let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
     builder.timer(hyper_util::rt::TokioTimer::new());
     let (send_request, connection) = builder
@@ -1541,4 +1671,86 @@ pub async fn query_hub_overview(
                 "hub overview query timed out (>10s) — is the mesh hub reachable?".to_string(),
             )
         })?
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod control_dial_resolve_tests {
+    use super::*;
+
+    /// IP-literal hub hosts resolve without touching the resolver (tokio's
+    /// `to_socket_addrs` short-circuit) — the one resolve-step semantic
+    /// that is deterministic on every machine. Fake-ip resolvers (ClashX
+    /// etc.) hijack even RFC 6761 reserved names, so the named
+    /// resolution-FAILURE paths cannot be pinned against a real resolver;
+    /// those live behind `CONTROL_DIAL_RESOLVE_BUDGET` and the error
+    /// wording in `resolve_control_addrs`.
+    #[tokio::test]
+    async fn ip_literal_hub_hosts_resolve_without_a_resolver() {
+        let v4 = resolve_control_addrs("127.0.0.1", 8443).await.unwrap();
+        assert_eq!(
+            v4,
+            vec!["127.0.0.1:8443".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        let v6 = resolve_control_addrs("::1", 8443).await.unwrap();
+        assert_eq!(
+            v6,
+            vec!["[::1]:8443".parse::<std::net::SocketAddr>().unwrap()]
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod handshake_classification_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn wrapped(err: rustls::Error) -> std::io::Error {
+        // Exactly how tokio-rustls surfaces handshake failures.
+        std::io::Error::new(ErrorKind::InvalidData, err)
+    }
+
+    #[test]
+    fn certificate_rejections_speak_trust_mismatch() {
+        // The home-win signature: this machine's anchor declined the hub's
+        // certificate (rustls maps the verify failure to a DecryptError
+        // alert on the wire — the hub journal's 34,655 entries).
+        for err in [
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+            rustls::Error::DecryptError,
+            rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
+            rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA),
+            rustls::Error::AlertReceived(rustls::AlertDescription::DecryptError),
+        ] {
+            let name = format!("{err:?}");
+            let classified = handshake_rejection(wrapped(err));
+            assert!(
+                matches!(classified, InterflowError::TrustMismatch { .. }),
+                "{name} must classify as trust mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_protocol_stay_connection_errors() {
+        for err in [
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::TooManyEmptyFragments),
+            rustls::Error::General("boom".to_string()),
+        ] {
+            let name = format!("{err:?}");
+            let classified = handshake_rejection(wrapped(err));
+            assert!(
+                matches!(classified, InterflowError::Connection { .. }),
+                "{name} must stay a connection error"
+            );
+        }
+        // A bare io error (no rustls payload at all): the connect path.
+        let classified =
+            handshake_rejection(std::io::Error::new(ErrorKind::ConnectionRefused, "refused"));
+        assert!(matches!(classified, InterflowError::Connection { .. }));
+    }
 }

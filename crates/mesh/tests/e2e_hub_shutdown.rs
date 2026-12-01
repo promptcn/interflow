@@ -142,7 +142,10 @@ async fn hub_shutdown_drains_registered_agent() {
 
 /// QUIC-path shutdown: endpoint close (CONNECTION_CLOSE delivered to the
 /// agent) → drain completes, the agent notices the disconnect, and the UDP
-/// port is released.
+/// port is released. The drain window's connection loss must also be
+/// accounted as a PLANNED departure in the audit ledger
+/// (`ShutdownDeparture`, not `AgentEvicted`) — the connected agent did
+/// nothing wrong; the hub went away under it
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_shutdown_closes_quic_endpoint() {
     let (echo_addr, _echo) = echo_server().await;
@@ -150,7 +153,13 @@ async fn hub_shutdown_closes_quic_endpoint() {
     // Port 0 = kernel-assigned; the readiness signal carries the real port
     // (QUIC shares it as the dual-stack second listener).
     let cfg = hub_quic_config(0, certs(), Vec::new());
-    let server = HubServer::new(cfg, AuditSink::disabled()).expect("hub build");
+    let audit_dir = tempfile::tempdir().expect("audit ledger dir");
+    let audit_cfg = interflow_core::config::AuditConfig {
+        enabled: true,
+        path: Some(audit_dir.path().join("audit.jsonl").display().to_string()),
+        rotation: interflow_core::config::AuditRotation::default(),
+    };
+    let server = HubServer::new(cfg, AuditSink::spawn(&audit_cfg)).expect("hub build");
     let token = CancellationToken::new();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let hub_task = {
@@ -197,6 +206,40 @@ async fn hub_shutdown_closes_quic_endpoint() {
         .await
         .expect("shutdown_graceful should complete within 10s")
         .expect("shutdown_graceful Ok");
+
+    // Accounting face: the drain-window connection loss is a planned
+    // departure — audited as `ShutdownDeparture`, and NOT as an eviction.
+    // (Registration rows also exist; only the departure kinds matter here.)
+    let ledger_paths = interflow_core::security::audit::audit_file_paths(audit_dir.path());
+    let records = interflow_core::security::audit::read_audit_records(&ledger_paths);
+    let departure = records.iter().any(|r| {
+        matches!(
+            r.kind,
+            interflow_core::security::AuditKind::ShutdownDeparture { .. }
+        )
+    });
+    let evicted = records.iter().any(|r| {
+        matches!(
+            r.kind,
+            interflow_core::security::AuditKind::AgentEvicted { .. }
+        )
+    });
+    assert!(
+        departure,
+        "the drain-window connection loss must be audited as ShutdownDeparture; kinds: {:?}",
+        records
+            .iter()
+            .map(|r| serde_json::to_string(&r.kind).unwrap_or_default())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !evicted,
+        "a shutdown-window departure must not count as AgentEvicted; kinds: {:?}",
+        records
+            .iter()
+            .map(|r| serde_json::to_string(&r.kind).unwrap_or_default())
+            .collect::<Vec<_>>()
+    );
 
     // The QUIC UDP port is released (same number as the TCP one; the quinn
     // driver releases its socket asynchronously — wait boundedly for the

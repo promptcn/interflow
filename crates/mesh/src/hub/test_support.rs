@@ -23,6 +23,7 @@ fn empty_hub_config() -> crate::config::HubConfig {
         server: empty_server_config(),
         auth: crate::config::AuthConfig {
             rate_limit_per_minute: 0,
+            identity_rate_limit_per_minute: 0,
             max_tracked_clients: interflow_core::security::MAX_TRACKED_CLIENTS,
             tenants: vec![],
         },
@@ -158,6 +159,8 @@ target_cidr = "127.0.0.0/8"
         )),
         expiry_ledger: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         evicted_total: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        started_unix: interflow_identity::expiry::now_unix(),
+        identity_rate_limiter: None,
         stream_intents: std::sync::Arc::new(crate::hub::stream_intents::StreamIntents::new(
             crate::hub::floor_clock::FloorClock::new(),
         )),
@@ -173,6 +176,9 @@ target_cidr = "127.0.0.0/8"
                 .expect("default proxy policy"),
         ),
         conn_tracker: std::sync::Arc::new(interflow_core::security::ConnTracker::new(0, 0)),
+        tls_handshake_failures: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        )),
         tasks: tokio_util::task::TaskTracker::new(),
         shutdown: tokio_util::sync::CancellationToken::new(),
     }

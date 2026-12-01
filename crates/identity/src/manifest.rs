@@ -6,7 +6,7 @@
 //! `interflow-cli plan apply`. Nothing on the public side ever carries an
 //! internal listen address or a certificate path.
 
-use crate::{Error, Result, issuance::LeafTtl, validate_name};
+use crate::{Error, Result, body_size::BodySizeLimit, issuance::LeafTtl, validate_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -37,6 +37,17 @@ pub enum PublicTlsMode {
     FrontendProxy,
     /// Explicit manual certificates (advanced/expert deployments).
     Manual,
+}
+
+impl PublicTlsMode {
+    /// The manifest spelling of the mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acme => "acme",
+            Self::FrontendProxy => "frontend-proxy",
+            Self::Manual => "manual",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +259,14 @@ impl AgentTransport {
 pub struct RouteConfig {
     pub host: String,
     pub service: String,
+    /// The request-body ceiling this host's front-proxy vhost carries
+    /// (nginx size syntax, e.g. `"25m"`). Absent = the renderer's default.
+    /// Match the backend's own upload limit — the front proxy answers `413`
+    /// above it, before a request ever reaches the tunnel. Front-proxy only:
+    /// the value reaches the nginx fragment and nothing else, never the
+    /// signed policy or a Credential Pack, so changing it re-signs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_size: Option<BodySizeLimit>,
 }
 
 /// A site-to-site mesh hub node: the public relay LAN agents dial.
@@ -268,6 +287,14 @@ pub struct HubNodeConfig {
     /// already covers the hostname agents dial).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic_listen: Option<String>,
+    /// Prometheus exporter listen address (`metrics_listen = "127.0.0.1:9100"`).
+    /// Absent = the exporter stays off; presence = on, bound exactly there.
+    /// The operator's scrape face for the hub's metrics counters (the
+    /// 2026-11-16 lesson: a counter nobody can read is a promise, not a
+    /// face) — loopback is the expected form, unlike `quic_listen`, since
+    /// the scraper is the operator, not a remote agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_listen: Option<String>,
     /// The dial address agents use to reach this hub (`host:port`, or a
     /// full `https://host:port`). Also the SAN source of the hub's server
     /// credential — agents dial exactly this address.
@@ -442,6 +469,26 @@ fn validate_mesh_idle_timeout(
         )));
     }
     Ok(())
+}
+
+/// What an agent pack bakes in from the SHAPE of its policy lists — the
+/// two facts a signed policy bundle cannot deliver later, which is why
+/// they belong to the identity face while the rules themselves do not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentPackShape {
+    /// The node runs the site-to-site engine: `node.toml` carries a
+    /// `[mesh]` section and the pack dials the hub, not the control
+    /// endpoint.
+    pub mesh_role: bool,
+    /// The workspaces whose issuer CAs the pack's trust bundle anchors —
+    /// its own, plus every peer it opens streams to or receives them from
+    /// (inner peer verification is mutual).
+    pub trust_workspaces: Vec<String>,
+}
+
+/// Whether an agent declares any site-to-site rule.
+fn agent_has_mesh_rules(agent: &AgentConfig) -> bool {
+    !agent.mesh_ingress.is_empty() || !agent.mesh_egress.is_empty()
 }
 
 /// The desired-state manifest.
@@ -834,6 +881,21 @@ impl Manifest {
                 )));
             }
         }
+        // A body ceiling is rendered into the front proxy's vhost and nowhere
+        // else. Under another public-TLS mode there is no vhost to carry it,
+        // so a declared ceiling would apply nowhere: dead config, caught at
+        // plan time like a `[registrar]` section under the offline tier.
+        if self.public_tls.mode != PublicTlsMode::FrontendProxy
+            && let Some(route) = self.route.iter().find(|r| r.max_body_size.is_some())
+        {
+            return Err(Error::manifest(format!(
+                "route {:?} declares max_body_size but [public_tls] mode = {:?} renders no \
+                 front proxy to carry it — remove the ceiling or switch the mode to \
+                 \"frontend-proxy\"",
+                route.host,
+                self.public_tls.mode.as_str()
+            )));
+        }
         // The control endpoint's host must never double as a route host: one
         // server name can only dispatch one way (the ingress's public-port
         // SNI mux and the front proxy's stream map share this constraint).
@@ -935,6 +997,30 @@ impl Manifest {
                         return Err(Error::manifest(format!(
                             "mesh.hub.{node} quic_listen {raw:?} is not a valid socket \
                              address — expected <ip>:<port> (e.g. 0.0.0.0:6666)",
+                        )));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            // The Prometheus face inverts the QUIC face's reachability
+            // rule: the scraper is the operator (loopback is the expected
+            // form), but port 0 is still meaningless in a persisted
+            // config — the exporter would land on a different
+            // kernel-assigned port every boot and no scrape target could
+            // name it.
+            if let Some(raw) = hub.metrics_listen.as_deref() {
+                match raw.parse::<SocketAddr>() {
+                    Ok(addr) if addr.port() == 0 => {
+                        return Err(Error::manifest(format!(
+                            "mesh.hub.{node} metrics_listen {raw:?} uses port 0 — the \
+                             exporter's port must be concrete for a scrape target to name \
+                             it (e.g. 127.0.0.1:9100)",
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(Error::manifest(format!(
+                            "mesh.hub.{node} metrics_listen {raw:?} is not a valid socket \
+                             address — expected <ip>:<port> (e.g. 127.0.0.1:9100)",
                         )));
                     }
                     Ok(_) => {}
@@ -1089,11 +1175,29 @@ impl Manifest {
         index
     }
 
+    /// What one declared agent's pack bakes in — `None` when the manifest
+    /// does not declare the agent.
+    ///
+    /// The single source the pack renderer, the identity-face digest and
+    /// the apply gate's pack-tree probes all read: the three cannot
+    /// disagree about what a pack carries.
+    pub fn agent_pack_shape(&self, agent_id: &str) -> Option<AgentPackShape> {
+        let agent = self.agent.get(agent_id)?;
+        if !agent_has_mesh_rules(agent) {
+            return Some(AgentPackShape {
+                mesh_role: false,
+                trust_workspaces: vec![agent.workspace.clone()],
+            });
+        }
+        Some(AgentPackShape {
+            mesh_role: true,
+            trust_workspaces: self.mesh_trust_workspaces(agent_id),
+        })
+    }
+
     /// Whether an agent participates in the site-to-site face.
     pub fn agent_has_mesh_role(&self, agent_id: &str) -> bool {
-        self.agent
-            .get(agent_id)
-            .is_some_and(|agent| !agent.mesh_ingress.is_empty() || !agent.mesh_egress.is_empty())
+        self.agent.get(agent_id).is_some_and(agent_has_mesh_rules)
     }
 
     /// The single declared hub's dial endpoint (v1 manifests allow exactly
@@ -1275,6 +1379,53 @@ service = "main/desktop/asr"
         );
     }
 
+    /// `[[route]] max_body_size` is a typed ceiling: the document spelling
+    /// parses where the manifest is read, and the type itself refuses what
+    /// would render badly (non-sizes, nginx's `0`, a bare integer). What is
+    /// left for `validate()` is the one rule the type cannot see — a ceiling
+    /// needs a front proxy to carry it.
+    #[test]
+    fn route_max_body_size_is_typed_at_the_boundary() {
+        let declared = format!("{VALID}max_body_size = \"25M\"\n");
+        let err = Manifest::parse(&declared).unwrap_err();
+        assert!(
+            err.to_string().contains("renders no front proxy"),
+            "the fixture is an ACME deployment: {err}"
+        );
+
+        // Behind a front proxy the same declaration is fine, as a value.
+        let fronted = declared.replace("mode = \"acme\"", "mode = \"frontend-proxy\"");
+        let m = Manifest::parse(&fronted).unwrap();
+        assert_eq!(
+            m.route[0].max_body_size.map(BodySizeLimit::as_bytes),
+            Some(25 * 1024 * 1024)
+        );
+        assert!(
+            m.to_toml().unwrap().contains("max_body_size = \"25m\""),
+            "serialization speaks the value's canonical spelling"
+        );
+
+        // Undeclared stays undeclared: no default is baked into the document.
+        let undeclared = Manifest::parse(VALID).unwrap();
+        assert_eq!(undeclared.route[0].max_body_size, None);
+        assert!(!undeclared.to_toml().unwrap().contains("max_body_size"));
+
+        for (spelling, refusal) in [
+            ("\"1.5m\"", "invalid size"),
+            ("\"0\"", "removes the request-body ceiling"),
+            ("\"99999999999999999999m\"", "larger than nginx accepts"),
+            ("100", "expected a string"),
+        ] {
+            let text = format!(r#"{VALID}max_body_size = {spelling}"#);
+            let err = Manifest::parse(&text).unwrap_err();
+            assert!(
+                interflow_util::format_chain(&err).contains(refusal),
+                "{spelling} must be refused as {refusal:?}: {}",
+                interflow_util::format_chain(&err)
+            );
+        }
+    }
+
     /// The QUIC face is dialed from the public internet over UDP that
     /// bypasses the front proxy: loopback could never be reached, and the
     /// `:0` derived-ephemeral mode is testkit-only (clients cannot discover
@@ -1342,6 +1493,41 @@ service = "main/desktop/asr"
             .to_string();
         assert!(err.contains("not a valid socket address"), "{err}");
         // Absent = QUIC off; every fixture without the field stays valid.
+        assert!(Manifest::parse(MESH_VALID).is_ok());
+    }
+
+    /// The hub's Prometheus face inverts the QUIC reachability rule: the
+    /// scraper is the operator, so loopback is the EXPECTED form — only
+    /// port 0 (a scrape target could never name a kernel-assigned port
+    /// that changes every boot) and unparseable values are rejected.
+    /// Absent = exporter off (the small-fleet default).
+    #[test]
+    fn mesh_hub_metrics_listen_is_operator_scrape_shaped() {
+        let with = |metrics: &str| {
+            MESH_VALID.replace(
+                "[mesh.hub.central]\nlisten = \"0.0.0.0:6666\"",
+                &format!(
+                    "[mesh.hub.central]\nlisten = \"0.0.0.0:6666\"\nmetrics_listen = \"{metrics}\""
+                ),
+            )
+        };
+        assert!(
+            Manifest::parse(&with("127.0.0.1:9100")).is_ok(),
+            "loopback is the expected form — the scraper is the operator"
+        );
+        assert!(
+            Manifest::parse(&with("192.168.1.10:9100")).is_ok(),
+            "a private address is fine for a fleet-scraped hub"
+        );
+        let err = Manifest::parse(&with("127.0.0.1:0"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("port 0"), "{err}");
+        let err = Manifest::parse(&with("localhost:9100"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a valid socket address"), "{err}");
+        // Absent = exporter off; every fixture without the field stays valid.
         assert!(Manifest::parse(MESH_VALID).is_ok());
     }
 

@@ -1,0 +1,14 @@
+# Line endings: every text file is LF in the repository and in every
+# checkout. Windows checkouts default to autocrlf, which would turn the
+# golden snapshots (crates/cli/tests/snapshots), every byte-exact fixture
+# and the committed TypeScript bindings into CRLF on disk and fail their
+# comparisons for a platform reason, not a product one. This file ships
+# with the public export on purpose: a checkout without it fails the
+# bindings-freshness test on Windows (the first Windows gui-test run).
+* text=auto eol=lf
+
+# Binary assets: never normalized, never diffed as text.
+*.png binary
+*.ico binary
+*.icns binary
+*.node binary

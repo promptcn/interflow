@@ -13,6 +13,10 @@
 //! - `tray` —— tray icon/menu + the window ↔ tray lifecycle: close and
 //!   (on Windows) minimize hide to the tray; tray click/menu, relaunch and
 //!   dock reopen all restore
+//! - the run loop —— the single exit drain: every quit path (tray Quit,
+//!   Cmd+Q, an AppleScript `quit` from `interflow-cli upgrade gui`) funnels
+//!   through one `ExitRequested` arm (engines down, start intent preserved,
+//!   state events flushed, then exit)
 
 mod commands;
 mod contract;
@@ -30,16 +34,27 @@ mod tracing_capture;
 mod tray;
 
 use contract::NodeStateEvent;
+use interflow_renewal::PackWatchSnapshot;
 use node::{NodeManager, NodeState};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager};
 
 pub struct AppState {
     pub nodes: NodeManager,
     pub logs: tracing_capture::LogBuffer,
-    /// The deployment's hub floor watcher task, when one is running (see
-    /// `hub_watch`): aborted + respawned by the watch start/stop commands.
-    pub hub_watch: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// The deployment's hub floor watcher, when one is running (see
+    /// `hub_watch`). The slot is the COMPLETE set of live watchers: a
+    /// watcher leaves it only through `Watcher::stop`'s confirmed
+    /// abort+budgeted-join, and one that outlives the budget goes back
+    /// in — so nothing renames a tree (forget) while an unaccounted
+    /// cycle still holds files open inside it.
+    pub hub_watch: Option<hub_watch::Watcher>,
+    /// The machine's latest hub observation (see `hub_watch::HubFaceRecord`)
+    /// — the fact `deployment_list` reads to name a trust-mismatched copy
+    /// stranded without dialing anything itself. A dedicated slot so the
+    /// watcher task never contends this lock.
+    pub hub_face: hub_watch::HubFaceSlot,
 }
 
 pub type SharedState = Mutex<AppState>;
@@ -84,6 +99,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::deploy_seal_pack,
             commands::deploy_install_sealed,
             commands::deploy_update_node,
+            commands::reconcile_node,
             commands::deploy_rotate,
             commands::deploy_revoke,
             commands::deploy_add_node,
@@ -97,6 +113,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::deployment_list,
             commands::deployment_current,
             commands::deployment_set_current,
+            commands::deployment_forget,
             commands::fleet_overview,
             commands::deployment_publish,
             commands::hub_floor_watch_start,
@@ -107,6 +124,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             contract::PolicyPlaneEvent,
             contract::MeshPeersEvent,
             contract::MeshCrlEvent,
+            contract::PackWatchEvent,
             contract::MeshBreakersEvent,
             contract::MeshProposalsEvent,
             contract::MeshListenersEvent,
@@ -222,6 +240,7 @@ pub fn run() {
             let listeners_app = app.handle().clone();
             let crl_app = app.handle().clone();
             let breakers_app = app.handle().clone();
+            let pack_app = app.handle().clone();
             let manager = NodeManager::new(
                 tauri::async_runtime::handle().inner().clone(),
                 move |id, state| emit_node_state(&nodes_app, id, state),
@@ -236,6 +255,7 @@ pub fn run() {
                 move |id, faces| emit_mesh_listeners(&listeners_app, id, faces),
                 move |id, plane| emit_mesh_crl(&crl_app, id, plane),
                 move |id, rows| emit_mesh_breakers(&breakers_app, id, rows),
+                move |id, plane| emit_pack_watch(&pack_app, id, plane),
             );
 
             // Restore the persisted node set, then bring the desired set up
@@ -251,6 +271,7 @@ pub fn run() {
                 nodes: manager.clone(),
                 logs: tracing_capture::LogBuffer::new(),
                 hub_watch: None,
+                hub_face: std::sync::Arc::new(std::sync::Mutex::new(None)),
             }));
 
             tauri::async_runtime::spawn(async move {
@@ -290,18 +311,64 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
+    // One lifecycle story on both platforms: the ExitRequested arm below is
+    // the single drain owner for EVERY quit path — the tray Quit item just
+    // requests the exit, and Cmd+Q / an AppleScript `quit` (how
+    // `interflow-cli upgrade gui` asks the running app to step aside before
+    // swapping the bundle) arrive here directly. The first request claims
+    // the drain: engines down with start intent preserved, state events
+    // flushed, then the process exits. A later request — the drain's own
+    // `app.exit` — passes through and the process ends.
+    //
     // macOS: clicking the dock icon while the window is tray-hidden
     // (close-to-menubar) reopens it — the dock is that platform's primary
-    // restore path. No run-event handling needed elsewhere.
-    #[cfg(target_os = "macos")]
-    app.run(|app, event| {
-        if let tauri::RunEvent::Reopen { .. } = event {
-            tray::show_main_window(app);
+    // restore path.
+    app.run(|app, event| match event {
+        // The claim is the arm's guard: a lost claim (the drain's own
+        // `app.exit`, a second quit request) falls through to `_` and the
+        // process exits — the same path the `if` inside the arm took.
+        tauri::RunEvent::ExitRequested { api, .. } if EXIT_DRAIN.claim() => {
+            api.prevent_exit();
+            let app = app.clone();
+            tauri::async_runtime::spawn(drain_and_exit(app));
         }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => tray::show_main_window(app),
+        _ => {}
     });
+}
 
-    #[cfg(not(target_os = "macos"))]
-    app.run(|_, _| {});
+/// One-shot claim for the exit drain: the first exit request runs the
+/// drain; every later one — the drain's own `app.exit`, a second quit
+/// request — passes straight through (a re-drain would double-stop engines
+/// and stall the exit). The process owns exactly one ([`EXIT_DRAIN`]);
+/// tests own their own instances.
+#[derive(Debug)]
+struct ExitDrainClaim(AtomicBool);
+
+impl ExitDrainClaim {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// First call wins.
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+static EXIT_DRAIN: ExitDrainClaim = ExitDrainClaim::new();
+
+/// The single exit drain: engines down with start intent preserved
+/// (quitting the app is not a stop request — `shutdown_all` by design
+/// leaves `desired_running` in the profile, so the next launch restores
+/// the desired set), final state events flushed before the runtime dies
+/// with the app (`settle` = drain barrier), then the process exits.
+async fn drain_and_exit(app: AppHandle) {
+    let manager = tray::manager(&app);
+    manager.shutdown_all().await;
+    manager.settle().await;
+    app.exit(0);
 }
 
 /// Node state → frontend `node-state` event + tray refresh. Runs on the
@@ -388,6 +455,18 @@ fn emit_mesh_proposals(
     .emit(app);
 }
 
+/// Pack-watch level → frontend `pack-watch` event. Same consumer-task
+/// context and push-not-poll contract; the node card's "pack changed on
+/// disk" face patches its node's `pack` field from these.
+fn emit_pack_watch(app: &AppHandle, id: &str, plane: &PackWatchSnapshot) {
+    use tauri_specta::Event;
+    let _ = contract::PackWatchEvent {
+        id: id.to_string(),
+        plane: (*plane).into(),
+    }
+    .emit(app);
+}
+
 /// Ingress-listener actual state → frontend `mesh-listeners` event. Same
 /// consumer-task context and push-not-poll contract as
 /// [`emit_mesh_peers`]; the node card's listener badge and the detail's
@@ -405,14 +484,11 @@ fn emit_mesh_listeners(app: &AppHandle, id: &str, faces: &[node::ListenerStatusF
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub mod test_util {
-    /// Bind 127.0.0.1:0 to grab an ephemeral port (released immediately;
-    /// the usual tiny race between tests applies).
+    /// Delegate to the shared helper (single definition; its docs carry
+    /// the free-port TOCTOU doctrine — the released-immediately race and
+    /// the re-roll recipe for ports that must be pre-known).
     pub fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral")
-            .local_addr()
-            .expect("addr")
-            .port()
+        interflow_testkit::net::free_port()
     }
 }
 
@@ -461,5 +537,16 @@ mod tests {
             "wrong panic record: {content}"
         );
         assert_eq!(content.lines().count(), 1, "one panic = one line");
+    }
+
+    /// The drain is strictly one-shot: the first claim wins and every later
+    /// one (the drain's own `app.exit`, a second quit request) must pass
+    /// through — a re-drain would double-stop engines and stall the exit.
+    #[test]
+    fn exit_drain_claim_is_one_shot() {
+        let claim = super::ExitDrainClaim::new();
+        assert!(claim.claim());
+        assert!(!claim.claim());
+        assert!(!claim.claim());
     }
 }

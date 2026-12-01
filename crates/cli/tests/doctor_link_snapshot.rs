@@ -5,6 +5,8 @@
 //! (`quic_listen`) so the agent-side probe's UDP layer has a real listener
 //! to answer its version-negotiation trigger.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 use common::run;
 
@@ -13,13 +15,87 @@ use interflow_identity::credentials::ActiveCredentialSet;
 use interflow_identity::pack::CredentialPack;
 use interflow_mesh::hub::HubServer;
 use interflow_mesh::pack::build_hub_config;
+use interflow_testkit::net::free_port;
+use std::path::Path;
+use std::time::Duration;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// CLI-path site assembly with port re-roll (the doctrine-compliant
+/// recipe for manifest-signed ports — see `interflow_testkit::net`): each
+/// attempt writes the manifest and runs `plan apply` against a FRESH
+/// attempt subdir (first-apply semantics preserved — generation
+/// bookkeeping is never polluted by retries), then boots the hub from the
+/// rendered pack. A boot lost to the ephemeral allocator (the hub task
+/// ends before readiness — the signed port went to a concurrent `:0`
+/// binder) re-runs the whole flow with fresh ports instead of failing
+/// the run.
+async fn boot_cli_site(
+    base: &Path,
+    manifest_text: impl Fn(u16) -> String,
+) -> (
+    u16,
+    std::path::PathBuf,
+    String,
+    String,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut last_err = String::new();
+    for attempt in 0..10 {
+        let dir = base.join(format!("site-{attempt}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub_port = free_port();
+        let manifest = dir.join("interflow.toml");
+        std::fs::write(&manifest, manifest_text(hub_port)).unwrap();
+        let manifest_arg = manifest.display().to_string();
+        let issuer_arg = dir.join("issuer").display().to_string();
+
+        let apply = run(&[
+            "plan",
+            "apply",
+            "--manifest",
+            &manifest_arg,
+            "--issuer",
+            &issuer_arg,
+            "--out",
+            &dir.join("dist").display().to_string(),
+        ]);
+        assert!(apply.success, "apply: {}", apply.stderr);
+
+        // Boot the hub from the rendered pack, exactly like a fresh install.
+        let hub_dir = dir.join("dist/packs/hub-promptcn");
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let _ = hub.run_until_signalled(shutdown, ready_tx).await;
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => {
+                return (hub_port, dir, manifest_arg, issuer_arg, shutdown, hub_task);
+            }
+            Ok(Err(_)) => {
+                // The bind-failure signature: the hub task ended before
+                // readiness (the signed port lost to a concurrent binder).
+                last_err = String::from(
+                    "hub task ended before readiness (port lost to a concurrent binder?)",
+                );
+            }
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                last_err = String::from("hub not ready within 2s");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("site never came up: {last_err}");
 }
 
 fn manifest_text(hub_port: u16) -> String {
@@ -57,36 +133,9 @@ target_cidr = "127.0.0.0/8"
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_toolchain_reads_a_live_hub() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let dir = tempfile::tempdir().expect("tempdir").keep();
-    let manifest = dir.join("interflow.toml");
-    std::fs::write(&manifest, manifest_text(hub_port)).unwrap();
-    let manifest_arg = manifest.display().to_string();
-    let issuer_arg = dir.join("issuer").display().to_string();
-
-    let apply = run(&[
-        "plan",
-        "apply",
-        "--manifest",
-        &manifest_arg,
-        "--issuer",
-        &issuer_arg,
-        "--out",
-        &dir.join("dist").display().to_string(),
-    ]);
-    assert!(apply.success, "apply: {}", apply.stderr);
-
-    // Boot the hub from the rendered pack, exactly like a fresh install.
-    let hub_dir = dir.join("dist/packs/hub-promptcn");
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+    let base = tempfile::tempdir().expect("tempdir").keep();
+    let (hub_port, dir, manifest_arg, issuer_arg, shutdown, hub_task) =
+        boot_cli_site(&base, manifest_text).await;
 
     // status snapshot --out: the persisted envelope parses and carries the
     // wire schema + the capturing CLI's build.
@@ -215,36 +264,9 @@ async fn snapshot_toolchain_reads_a_live_hub() {
 #[tokio::test(flavor = "multi_thread")]
 async fn revoked_pack_reads_red_with_issuer_and_neutral_without() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let dir = tempfile::tempdir().expect("tempdir").keep();
-    let manifest = dir.join("interflow.toml");
-    std::fs::write(&manifest, manifest_text(hub_port)).unwrap();
-    let manifest_arg = manifest.display().to_string();
-    let issuer_arg = dir.join("issuer").display().to_string();
-
-    let apply = run(&[
-        "plan",
-        "apply",
-        "--manifest",
-        &manifest_arg,
-        "--issuer",
-        &issuer_arg,
-        "--out",
-        &dir.join("dist").display().to_string(),
-    ]);
-    assert!(apply.success, "apply: {}", apply.stderr);
-
-    // Boot the hub from the rendered pack, exactly like a fresh install.
-    let hub_dir = dir.join("dist/packs/hub-promptcn");
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+    let base = tempfile::tempdir().expect("tempdir").keep();
+    let (hub_port, dir, manifest_arg, issuer_arg, shutdown, hub_task) =
+        boot_cli_site(&base, manifest_text).await;
 
     // Revoke with --manifest: the finisher pushes to the live hub.
     let agent_pack = dir.join("dist/packs/agent-leo-mesh");

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   formatAgeSecs,
   formatAgoSecs,
@@ -10,6 +11,7 @@ import { cn } from "../lib/utils";
 import { Button, EmptyState, Hint, PeerDot, SectionPanel } from "../components/ui";
 import { api } from "../api";
 import { useDeployment } from "./DeploymentContext";
+import ForgetDeploymentDialog from "./ForgetDeploymentDialog";
 import {
   buildDeploymentRows,
   buildRealmRows,
@@ -33,15 +35,20 @@ export default function FleetView({
   realm,
   nodes,
   onOpenNode,
+  onImportNodePack,
 }: {
   /// null = the deployment scope (the hub's report via the composed
   /// fleet); a realm name = the 🔒 read-only scope (local observation).
   realm: string | null;
   nodes: NodeInfo[];
   onOpenNode: (id: string) => void;
+  /// Opens the node-pack import dialog — the never-configured verdict's
+  /// prescription (the banner's cause and its cure, one click apart).
+  onImportNodePack?: () => void;
 }) {
   const { t } = useT();
   const dep = useDeployment();
+  const [forgetOpen, setForgetOpen] = useState(false);
 
   /// Node maintenance declare/lift (planned unavailability): the hub's
   /// control plane under a minted credential; one refresh re-reads the
@@ -83,21 +90,70 @@ export default function FleetView({
     );
   }
 
-  if (dep.fleet.hub === null) {
-    // Degraded: the hub did not answer — the page says so and falls
-    // back to this machine's observation, freshness stated per observer.
+  if (dep.fleet.hub.kind !== "reached") {
+    // No picture from the hub — the page falls back to this machine's
+    // observation, freshness stated per observer. The BANNER names the
+    // cause (2026-11-13) and, where a cause has an in-machine cure, CARRIES
+    // it (2026-11-14): trust-mismatch's cure is forgetting this copy and
+    // living node-mode; never-configured's is importing the node pack.
+    // unreachable / material-unusable keep the plain sentence — their
+    // cures are hub-side or restore-side, never a button away (不硬造处方).
+    const hubVerdict = dep.fleet.hub;
+    const bannerKey =
+      hubVerdict.kind === "never_configured"
+        ? "fleet.hubNeverConfigured"
+        : hubVerdict.kind === "material_unusable"
+          ? "fleet.hubMaterialUnusable"
+          : hubVerdict.kind === "trust_mismatch"
+            ? "fleet.hubTrustMismatch"
+            : hubVerdict.kind === "unreachable"
+              ? "fleet.degraded"
+              : null;
     const obs = realmObservers(nodes, dep.fleet.summary.realm.id);
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
-        <div className="flex items-center gap-2 rounded-lg border border-warn/45 bg-warn/10 px-3 py-2 text-small text-warn">
-          {t("fleet.degraded")}
-        </div>
+        {bannerKey !== null && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warn/45 bg-warn/10 px-3 py-2 text-small text-warn">
+            <span className="min-w-0 flex-1">{t(bannerKey)}</span>
+            {hubVerdict.kind === "trust_mismatch" && dep.deployment !== null && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setForgetOpen(true)}
+                title={t("dep.forget.action", { name: dep.deployment!.name })}
+              >
+                {t("fleet.hubTrustMismatchAction")}
+              </Button>
+            )}
+            {hubVerdict.kind === "never_configured" && onImportNodePack !== undefined && (
+              <Button size="sm" variant="secondary" onClick={onImportNodePack}>
+                {t("fleet.importPackAction")}
+              </Button>
+            )}
+          </div>
+        )}
         {obs.length === 0 ? (
           <EmptyState>{t("fleet.none")}</EmptyState>
         ) : (
           obs.map(({ node, plane }) => (
             <ObserverPanel key={node.id} node={node} plane={plane} onOpenNode={onOpenNode} t={t} />
           ))
+        )}
+        {forgetOpen && dep.deployment !== null && (
+          <ForgetDeploymentDialog
+            target={dep.deployment}
+            isCurrent
+            onDone={() => {
+              setForgetOpen(false);
+              // The forget closed the scope backend-side (watcher aborted,
+              // remembered current cleared); this is the shell-side half of
+              // the same one action. With the copy gone the shell flips on
+              // its own — node-mode when nodes remain, the import door
+              // otherwise.
+              void dep.closeDeployment();
+            }}
+            onClose={() => setForgetOpen(false)}
+          />
         )}
       </div>
     );

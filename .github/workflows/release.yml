@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      # The rehearsal: every export push to `staging` runs this whole
+      # workflow with publishing switched off, so the runner images, the
+      # toolchain steps and the build itself are proven before a tag exists.
+      # The v0.12.0 tag died in one second on a runner image GitHub had
+      # retired (macos-14) and had to be deleted and re-cut;
+      # scripts/promote_public.sh refuses to move main until this run is
+      # green. Everything that publishes is gated on the ref being a tag.
+      - staging
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,16 +45,22 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       # Release notes live on the annotated tag (scripts/release_public.sh
-      # cuts it from the milestone commit's message) — read them from the
-      # tag itself so later fix commits between the milestone and the tag
-      # don't become the Release body. Releases used to publish empty.
+      # cuts them from the CHANGELOG section) — read them from the tag itself
+      # so later fix commits between the milestone and the tag don't become
+      # the Release body. Releases used to publish empty.
       - name: Release notes from the annotated tag
         id: notes
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           # actions/checkout materializes the triggering tag as a lightweight
@@ -56,11 +71,11 @@ jobs:
           # and the ref must be force-updated over the peeled one.
           git fetch --depth=1 --force origin \
             "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-          {
-            echo 'body<<EOF'
-            git tag -l --format='%(contents)' "$GITHUB_REF_NAME"
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
+          # A file, not $GITHUB_OUTPUT: no heredoc delimiter for the notes to
+          # collide with, no step-output size ceiling, and an empty body
+          # fails here instead of publishing a blank Release.
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > release-notes.md
+          test -s release-notes.md
       - name: Install NASM (aws-lc-sys asm on msvc)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
@@ -101,16 +116,48 @@ jobs:
           Compress-Archive $staging "$staging.zip"
           $hash = (Get-FileHash "$staging.zip" -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("$PWD/$staging.zip.sha256", "$hash  $staging.zip`n")
-      - name: Upload artifacts
+      # Rehearsal side (a push to staging): nothing uploads, so assert here
+      # that this leg's archive exists and is non-empty — the tag-side twin
+      # of this check is the upload step's fail_on_unmatched_files.
+      - name: Rehearsal assertion (the archive exists and is non-empty)
+        if: github.ref == 'refs/heads/staging'
+        shell: bash
+        run: |
+          archive="$(ls interflow-"${GITHUB_REF_NAME}"-"${{ matrix.target }}".* 2>/dev/null | grep -v '\.sha256$' || true)"
+          if [ -z "$archive" ] || [ ! -s "$archive" ] || [ ! -s "$archive.sha256" ]; then
+            echo "the ${GITHUB_REF_NAME} archive for ${{ matrix.target }} is missing or empty:"
+            ls -la
+            exit 1
+          fi
+          echo "rehearsal: $archive ($(wc -c < "$archive") bytes), checksum sidecar present"
+      # Per-archive upload steps with fail_on_unmatched_files: the action
+      # checks EVERY glob pattern individually (per-pattern, not
+      # whole-set — verified against action-gh-release's run.ts), so the
+      # tar.gz and zip globs must never coexist in one step: each runner
+      # stages only its own archive form, and the other form's glob would
+      # red every upload. Each step's globs mirror its conditional staging
+      # step above; an empty staging (build/staging drift) now fails the
+      # job instead of shipping a partial release (2026-11-08 backlog).
+      # Publishing steps run on a tag push only — a staging push builds and
+      # asserts, never uploads.
+      - name: Upload artifacts (tar.gz)
+        if: matrix.archive == 'tar.gz' && startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          body: ${{ steps.notes.outputs.body }}
+          body_path: release-notes.md
           files: |
             interflow-*.tar.gz
             interflow-*.tar.gz.sha256
+          fail_on_unmatched_files: true
+      - name: Upload artifacts (zip)
+        if: matrix.archive == 'zip' && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          files: |
             interflow-*.zip
             interflow-*.zip.sha256
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
 
   gui:
     name: gui ${{ matrix.target }}
@@ -122,24 +169,50 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # upload_files lists EXACTLY this entry's bundle dirs (literal
+          # paths: matrix context is not expandable inside include). The
+          # upload step runs fail_on_unmatched_files: true, whose check is
+          # per-pattern — a shared all-forms glob list would red every
+          # runner for the forms it doesn't build (2026-11-08 backlog).
           - target: aarch64-apple-darwin
             os: macos-15
             bundles: dmg
+            upload_files: |
+              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg.sha256
           - target: x86_64-apple-darwin
             os: macos-15
             bundles: dmg
+            upload_files: |
+              target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+              target/x86_64-apple-darwin/release/bundle/dmg/*.dmg.sha256
           # GUI linux builds use gnu, not musl: webkit2gtk has no musl story
           # and desktop targets don't need static linking.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             bundles: appimage,deb
+            upload_files: |
+              target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+              target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage.sha256
+              target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb.sha256
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             bundles: nsis,msi
+            upload_files: |
+              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sha256
+              target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+              target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sha256
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Pin the toolchain (rust-toolchain.toml is the one source)
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Install NASM (aws-lc-sys asm, msvc)
@@ -217,25 +290,17 @@ jobs:
             [IO.File]::WriteAllText("$($_.FullName).sha256", "$hash  $($_.Name)`n")
           }
       - name: Upload artifacts
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            target/${{ matrix.target }}/release/bundle/dmg/*.dmg.sha256
-            target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
-            target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sha256
-            target/${{ matrix.target }}/release/bundle/deb/*.deb
-            target/${{ matrix.target }}/release/bundle/deb/*.deb.sha256
-            target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            target/${{ matrix.target }}/release/bundle/nsis/*.exe.sha256
-            target/${{ matrix.target }}/release/bundle/msi/*.msi
-            target/${{ matrix.target }}/release/bundle/msi/*.msi.sha256
-          fail_on_unmatched_files: false
+          files: ${{ matrix.upload_files }}
+          fail_on_unmatched_files: true
 
   docker:
     name: build and publish docker image
     runs-on: ubuntu-24.04
     needs: build-matrix
+    if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
       packages: write
@@ -268,3 +333,29 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The last integrity gate: every asset the matrices promised must be ON
+  # the Release page. The per-job upload steps assert their globs matched
+  # locally; this job asserts the uploads actually landed — the manual
+  # post-release page audit (how the 2026-11-08 gap was found) as a
+  # pipeline self-check. The expected roster is derived from this same
+  # workflow's matrices (single source: a new target/bundle form extends
+  # the check automatically). Docker is not gated: it publishes to GHCR,
+  # not to the Release's asset list. Tag pushes only — a staging push has no
+  # Release page to verify against (its legs assert their own archives).
+  verify-assets:
+    name: verify release asset roster
+    runs-on: ubuntu-24.04
+    needs: [build-matrix, gui]
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the Release page against the matrix roster
+        run: >
+          python3 scripts/check_release_assets.py
+          --workflow .github/workflows/release.yml
+          --tag "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

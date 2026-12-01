@@ -33,17 +33,41 @@ while that file cites the legitimizing section by anchor — see
 LOCAL_MIGRATION_COUNTERS below. documentation/ ships verbatim with the export,
 so this script's inputs and validation are identical in the private tree and
 the public CI run.
+
+Two rules tie the changelog to the breaking-change contract
+(documentation/versioning.md, "Format epoch" and "CHANGELOG"):
+
+  R1  a breaking-change declaration in a section — a `### … breaking …`
+      subheading (the dated-diary form) or a `(breaking)` bullet lead (the
+      type-grouped form a release is curated into) — requires a `### Migration`
+      section beside it: the operator instructions are part of a breaking
+      change, and the 0.13.0 notes nearly froze (tag annotations are
+      immutable) with a breaking entry and none;
+  R3  when FORMAT_VERSION differs from its value at the previous release's
+      bump commit, [Unreleased] must carry `### Migration` — the epoch
+      ceremony's step 3, read from history instead of remembered.
+
+Both judge only the sections still editable: [Unreleased] and the newest
+versioned one (released sections are immutable, and passed here before
+their tag). `--self-test` exercises both on text fixtures and a throwaway
+git repository.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SELF = Path(__file__).resolve().relative_to(ROOT).as_posix()
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+from changelog_history import commit_introducing, git  # noqa: E402
+from changelog_section import MIGRATION_SUBHEADING, requires_migration  # noqa: E402
 
 FORBIDDEN_TERMS = (
     "config_version",
@@ -341,7 +365,252 @@ def root_internal_dep_violations(text: str, workspace_version: str | None) -> li
     return findings
 
 
-def main() -> int:
+# ---------- breaking changes carry a Migration section ----------
+
+FORMAT_VERSION_VALUE = re.compile(r"(?m)^\s*pub\s+const\s+FORMAT_VERSION\s*:\s*u8\s*=\s*(\d+)\s*;")
+FORMAT_VERSION_SOURCE = Path("crates/contract/src/lib.rs")
+
+
+def changelog_sections(text: str) -> list[tuple[str, str]]:
+    """(heading, body) for every `## [heading]` section, in file order."""
+    matches = list(CHANGELOG_HEADING.finditer(text))
+    out: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        out.append((match.group(1).strip(), text[match.end() : end]))
+    return out
+
+
+def editable_sections(text: str) -> list[tuple[str, str]]:
+    """The two sections a writer can still change: [Unreleased] and the
+    newest versioned one (after its bump, before its tag). A released
+    section is immutable — its tag annotation is the published body — and
+    passed this guard before that tag."""
+    sections = changelog_sections(text)
+    unreleased = [s for s in sections if s[0].lower() == "unreleased"][:1]
+    versioned = [s for s in sections if s[0].lower() != "unreleased"]
+    return unreleased + versioned[:1]
+
+
+def migration_pairing_violations(text: str) -> list[str]:
+    """R1 — a section that declares a breaking change (a `### … breaking …`
+    subheading, the writer's own marker) must carry `### Migration`."""
+    findings: list[str] = []
+    for heading, body in editable_sections(text):
+        if requires_migration(body) and not MIGRATION_SUBHEADING.search(body):
+            findings.append(
+                f"CHANGELOG.md: section [{heading}] declares a breaking change "
+                "(a '### … breaking …' subheading or a '(breaking)' bullet lead) but "
+                "carries no '### Migration' section — the operator instructions are part "
+                "of the breaking-change contract (documentation/versioning.md, \"Format epoch\")"
+            )
+    return findings
+
+
+def format_version_in(source: str) -> int | None:
+    match = FORMAT_VERSION_VALUE.search(source)
+    return int(match.group(1)) if match else None
+
+
+def format_version_at(root: Path, commit: str) -> int | None:
+    """FORMAT_VERSION as a past commit had it; None when that tree predates
+    the constant (nothing to compare against is not a change)."""
+    try:
+        return format_version_in(git(root, "show", f"{commit}:{FORMAT_VERSION_SOURCE.as_posix()}"))
+    except RuntimeError:
+        return None
+
+
+def epoch_migration_violations(root: Path, text: str) -> list[str]:
+    """R3 — FORMAT_VERSION moved across a section's lifetime ⇒ that section
+    carries `### Migration`. A section's lifetime runs from the previous
+    release's bump commit to its own (the working tree while its bump is in
+    progress), read from committed trees so later unreleased work is never
+    charged to a released section. [Unreleased] runs from the newest
+    release's bump commit to the working tree."""
+    findings: list[str] = []
+    sections = changelog_sections(text)
+    versioned = [s for s in sections if s[0].lower() != "unreleased"]
+    unreleased = [s for s in sections if s[0].lower() == "unreleased"]
+
+    try:
+        current = format_version_in((root / FORMAT_VERSION_SOURCE).read_text(encoding="utf-8"))
+    except OSError:
+        return findings  # the single-source rule below reports the missing file
+
+    def introducing(version: str) -> str | None:
+        return commit_introducing(root, version)  # RuntimeError → fail closed below
+
+    # (heading, body, before, after) — None on either side means "nothing to
+    # compare": a tree that predates the constant, or no change.
+    judged: list[tuple[str, str, int | None, int | None]] = []
+    try:
+        if unreleased and versioned:
+            base = introducing(versioned[0][0])
+            # A newest versioned heading without a bump commit is a bump in
+            # progress (bump_version.py runs this guard before committing):
+            # the promoted section's own row below carries the rule for it.
+            if base is not None:
+                judged.append((unreleased[0][0], unreleased[0][1],
+                               format_version_at(root, base), current))
+        if len(versioned) >= 2:
+            before_commit = introducing(versioned[1][0])
+            if before_commit is None:
+                return [f"fail-closed: no commit in history introduces '## [{versioned[1][0]}]' — "
+                        "the epoch rule has no baseline"]
+            own_commit = introducing(versioned[0][0])
+            after = format_version_at(root, own_commit) if own_commit else current
+            judged.append((versioned[0][0], versioned[0][1],
+                           format_version_at(root, before_commit), after))
+    except (OSError, RuntimeError) as exc:
+        return [f"fail-closed: cannot read the history the epoch rule needs: {exc}"]
+
+    for heading, body, before, after in judged:
+        if before is None or after is None or before == after:
+            continue
+        if not MIGRATION_SUBHEADING.search(body):
+            findings.append(
+                f"CHANGELOG.md: section [{heading}] spans FORMAT_VERSION {before} → {after} "
+                "(a format-epoch bump) but carries no '### Migration' section — "
+                "the epoch ceremony's step 3 (documentation/versioning.md, \"Format epoch\")"
+            )
+    return findings
+
+
+    return fail(messages)
+
+
+# ---------- self-test ----------
+# R1 on text fixtures; R3 on a throwaway git repository (the
+# scripts/check_changelog_debt.py --self-test precedent).
+
+R1_TEXT = """\
+# Changelog
+
+## [Unreleased]
+
+### Changed (breaking: the container format)
+
+- identity: sealed packs are IFSEAL containers now.
+
+## [1.0.0] - 2026-01-01
+
+### Added
+
+- the initial release.
+"""
+RELEASED = """\
+# Changelog
+
+## [Unreleased]
+
+## [1.1.0] - 2026-02-02
+
+### Added
+
+- x.
+
+## [1.0.0] - 2026-01-01
+
+### Changed (breaking: old)
+
+- y.
+"""
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def self_test() -> int:
+    failures = 0
+
+    def report(ok: bool, what: str) -> None:
+        nonlocal failures
+        print(f"{'ok  ' if ok else 'FAIL'} {what}")
+        if not ok:
+            failures += 1
+
+    # R1
+    report(len(migration_pairing_violations(R1_TEXT)) == 1, "R1: a breaking subheading without Migration fails")
+    grouped = R1_TEXT.replace("### Changed (breaking: the container format)\n\n- identity:",
+                              "### Changed\n\n- identity (breaking):")
+    report(len(migration_pairing_violations(grouped)) == 1, "R1: the type-grouped form — a (breaking) bullet lead — is caught too")
+    prose = R1_TEXT.replace("### Changed (breaking: the container format)", "### Changed").replace(
+        "- identity:", "- identity: a fix that happens to mention a breaking change in prose:")
+    report(migration_pairing_violations(prose) == [], "R1: the word in prose is not a declaration")
+    paired = R1_TEXT.replace(
+        "- identity: sealed packs are IFSEAL containers now.\n",
+        "- identity: sealed packs are IFSEAL containers now.\n\n### Migration\n\n- re-run `backup init`.\n",
+    )
+    report(migration_pairing_violations(paired) == [], "R1: a Migration section beside it passes")
+    report(migration_pairing_violations(RELEASED) == [], "R1: an older released section is not judged")
+    newest_breaking = RELEASED.replace("### Added\n\n- x.\n", "### Changed (breaking: z)\n\n- x.\n")
+    report(len(migration_pairing_violations(newest_breaking)) == 1, "R1: the newest versioned section is judged before its tag")
+
+    # R3 — a throwaway repository whose epoch moves after the first release.
+    repo = Path(tempfile.mkdtemp(prefix="version-contract-"))
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "selftest@example.invalid")
+    _git(repo, "config", "user.name", "selftest")
+    _write(repo / "CHANGELOG.md", R1_TEXT)
+    _write(repo / FORMAT_VERSION_SOURCE, "pub const FORMAT_VERSION: u8 = 1;\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "bump 1.0.0")
+    text = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+    report(epoch_migration_violations(repo, text) == [], "R3: an unchanged epoch asks for nothing")
+
+    _write(repo / FORMAT_VERSION_SOURCE, "pub const FORMAT_VERSION: u8 = 2;\n")
+    report(len(epoch_migration_violations(repo, text)) == 1, "R3: a bumped epoch without Migration fails")
+    with_migration = text.replace(
+        "- identity: sealed packs are IFSEAL containers now.\n",
+        "- identity: sealed packs are IFSEAL containers now.\n\n### Migration\n\n- every pack re-renders.\n",
+    )
+    report(epoch_migration_violations(repo, with_migration) == [], "R3: the Migration section satisfies it")
+
+    # A bump in progress (the promoted heading is still uncommitted — the
+    # state bump_version.py runs this guard in): the promoted section's own
+    # row carries the rule, [Unreleased] (now empty) asks for nothing.
+    in_progress = with_migration.replace(
+        "## [Unreleased]\n\n### Changed (breaking: the container format)",
+        "## [Unreleased]\n\n## [1.1.0] - 2026-02-02\n\n### Changed (breaking: the container format)",
+    )
+    report(epoch_migration_violations(repo, in_progress) == [], "R3: a bump in progress judges the promoted section")
+
+    # After the release, unreleased work that moves the epoch again is
+    # charged to [Unreleased] only — never to the released section.
+    _write(repo / "CHANGELOG.md", in_progress)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "bump 1.1.0")
+    _write(repo / FORMAT_VERSION_SOURCE, "pub const FORMAT_VERSION: u8 = 3;\n")
+    later = in_progress.replace("## [Unreleased]\n\n## [1.1.0]", "## [Unreleased]\n\n- next epoch work.\n\n## [1.1.0]")
+    findings = epoch_migration_violations(repo, later)
+    report(len(findings) == 1 and "[Unreleased]" in findings[0], "R3: later epoch work is charged to [Unreleased] only")
+
+    # Without git history the rule fails closed.
+    plain = Path(tempfile.mkdtemp(prefix="version-contract-nogit-"))
+    _write(plain / FORMAT_VERSION_SOURCE, "pub const FORMAT_VERSION: u8 = 2;\n")
+    findings = epoch_migration_violations(plain, RELEASED)
+    report(any("fail-closed" in f for f in findings), "R3: without git history the rule fails closed")
+
+    if failures:
+        print(f"FAIL: {failures} self-test assertion(s)")
+        return 1
+    print("version-contract self-test: all scenarios passed")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--self-test"]:
+        return self_test()
+    if argv:
+        print("usage: check_version_contract.py [--self-test]", file=sys.stderr)
+        return 2
     messages: list[str] = []
 
     cargo_text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -370,6 +639,8 @@ def main() -> int:
     else:
         changelog_text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         messages.extend(changelog_structure_violations(changelog_text))
+        messages.extend(migration_pairing_violations(changelog_text))
+        messages.extend(epoch_migration_violations(ROOT, changelog_text))
         top = changelog_top_version()
         if top is None:
             messages.append("CHANGELOG.md has no versioned section (## [X.Y.Z] - date)")
@@ -420,4 +691,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

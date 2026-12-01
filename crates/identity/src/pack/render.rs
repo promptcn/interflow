@@ -84,6 +84,7 @@ impl IngressCredentialPack {
             listen: Some(ingress_cfg.listen.clone()),
             control_listen: Some(ingress_cfg.control_listen.clone()),
             quic_listen: ingress_cfg.quic_listen.clone(),
+            metrics_listen: None,
             control_dispatch_host,
             public_tls: match manifest.public_tls.mode {
                 crate::manifest::PublicTlsMode::Acme => "acme".to_owned(),
@@ -158,11 +159,16 @@ impl AgentCredentialPack {
         generation: Generation,
         out: &Path,
     ) -> Result<IssuedPack> {
-        let agent_cfg = manifest.agent.get(node).ok_or_else(|| {
+        let undeclared = || {
             Error::pack(format!(
                 "agent node {node:?} is not declared in the manifest"
             ))
-        })?;
+        };
+        let agent_cfg = manifest.agent.get(node).ok_or_else(undeclared)?;
+        // Role and trust scope come from the one source the identity-face
+        // digest reads too: what this pack bakes in is exactly what the
+        // digest counts as identity.
+        let shape = manifest.agent_pack_shape(node).ok_or_else(undeclared)?;
         let ttl = manifest.effective_leaf_ttl()?;
         let material = store.issue_workspace_member_with_ttl(
             &manifest.realm.id,
@@ -172,7 +178,7 @@ impl AgentCredentialPack {
             ttl,
         )?;
         let expires = material.not_after;
-        let mesh_role = manifest.agent_has_mesh_role(node);
+        let mesh_role = shape.mesh_role;
         let hub_endpoint = || {
             manifest
                 .mesh_hub_endpoint()
@@ -189,6 +195,7 @@ impl AgentCredentialPack {
             listen: None,
             control_listen: None,
             quic_listen: None,
+            metrics_listen: None,
             control_dispatch_host: None,
             public_tls: String::new(),
             public_tls_email: None,
@@ -226,11 +233,7 @@ impl AgentCredentialPack {
         } else {
             manifest.realm.control_endpoint.clone()
         };
-        let trust_workspaces = if mesh_role {
-            manifest.mesh_trust_workspaces(node)
-        } else {
-            vec![agent_cfg.workspace.clone()]
-        };
+        let trust_workspaces = shape.trust_workspaces;
         let mut principals = BTreeMap::new();
         principals.insert(format!("agent/{}", agent_cfg.workspace), material);
         render_pack(
@@ -312,6 +315,7 @@ impl HubCredentialPack {
             listen: Some(hub_cfg.listen.clone()),
             control_listen: None,
             quic_listen: hub_cfg.quic_listen.clone(),
+            metrics_listen: hub_cfg.metrics_listen.clone(),
             control_dispatch_host: None,
             public_tls: String::new(),
             public_tls_email: None,

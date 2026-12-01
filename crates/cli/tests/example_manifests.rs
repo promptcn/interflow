@@ -39,6 +39,13 @@ fn generic_public_domain_example_manifest_is_coherent() {
     let nginx = std::fs::read_to_string(base.join("nginx.conf")).unwrap();
     assert!(nginx.contains("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"));
     assert!(nginx.contains("proxy_buffering off;"));
+    // The reference topology carries the request-body ceiling a rendered
+    // vhost does: without the directive nginx's own 1m default answers
+    // every larger upload 413 before it reaches interflow.
+    assert!(
+        nginx.contains("client_max_body_size "),
+        "the reference nginx.conf must raise the request-body ceiling"
+    );
 }
 
 #[test]

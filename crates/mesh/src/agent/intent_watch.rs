@@ -76,6 +76,8 @@ async fn run(
     // Warn-once bookkeeping (the policy watcher's distinct-reason
     // discipline): a dead channel is news once, recovery re-arms it.
     let mut warned_error: Option<String> = None;
+    // A 429's server-declared spacing (see `agent::backoff`).
+    let mut retry_gate = super::backoff::RetryGate::default();
 
     loop {
         let due_now = session_event;
@@ -99,6 +101,10 @@ async fn run(
         }
         next_tick = tokio::time::Instant::now() + POLICY_WATCH_INTERVAL;
 
+        if retry_gate.paused(tokio::time::Instant::now()) {
+            continue;
+        }
+
         // One convergence pass: exchange, apply, and — when ops were
         // applied — exchange once more so the hub sees the reflected set
         // immediately (the CLI's bounded face wait converges in one
@@ -110,6 +116,12 @@ async fn run(
             let ops = match tunnel.exchange_stream_intents(&report).await {
                 Ok(ops) => ops,
                 Err(e) => {
+                    retry_gate.note_rejection(
+                        &e,
+                        tokio::time::Instant::now(),
+                        &log_name,
+                        "stream-intent",
+                    );
                     let reason = e.to_string();
                     if warned_error.as_deref() != Some(reason.as_str()) {
                         warn!(
@@ -122,6 +134,7 @@ async fn run(
                     break;
                 }
             };
+            retry_gate.note_success(&log_name, "stream-intent");
             if warned_error.is_some() {
                 info!(node = %log_name, "stream-intent exchange recovered");
                 warned_error = None;

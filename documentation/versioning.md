@@ -39,13 +39,16 @@ batch that *should* release has an honest number to wear.
 The version is defined once by the Cargo workspace (`[workspace.package]`)
 and mirrored in the GUI package manifest; `check_version_contract.py` pins
 every mirror, including the CHANGELOG's newest versioned section. Internal
-crate dependencies carry no mirror at all: each is declared once in
-`[workspace.dependencies]` as a bare path spec (nothing is published to
-crates.io — the source export is the distribution) and inherited by members
-with `interflow-x.workspace = true`, so no version literal exists to drift
-on a bump; the checker holds that structure. If publishing ever starts,
-versions go into the root declarations — one file — and the checker's rule
-flips to value-matching the workspace version.
+crate dependencies carry exactly one version literal, in one file: each is
+declared once in `[workspace.dependencies]` as a path + version dual spec
+(`interflow-x = { path = "crates/x", version = "<workspace version>" }`)
+and inherited by members with `interflow-x.workspace = true`, so no member
+manifest has a version to drift. Nothing is published to crates.io — the
+source export is the distribution — so the version requirement's only job
+is to not be a wildcard (cargo-deny bans version-less specs; a bare path
+spec once reddened the public CI on all twelve); the checker holds it equal
+to the workspace version in that one place, and `bump_version.py` moves it
+with every bump.
 
 The CLI version surface follows the same single-source rule. Every clap
 `Parser` root in the workspace declares `version =
@@ -83,6 +86,17 @@ expected to repeat):
 3. a `Migration` section in that release's CHANGELOG entry;
 4. a pass over the coordinated-upgrade runbook (ordering, window behavior).
 
+Steps 2 and 3 are the guards' job, not memory: `check_version_contract.py`
+reads `FORMAT_VERSION` at the previous release's bump commit and fails
+while the section that spans the change carries no `### Migration`, and
+`bump_version.py` refuses a PATCH for a section that declares a breaking
+change or carries a Migration section. A breaking change that does not
+touch the epoch (a container format, an operator-visible default) declares
+itself with the writer's own marker — a `### … breaking …` subheading, or
+in a curated release a `(breaking)` bullet lead such as
+`- identity (breaking): …` — and the same pairing applies: the marker
+without a Migration section is red.
+
 The 2026-10-10 frame-type renumbering and signed-policy strictening happened
 under the old "redefine in place" doctrine and is archived as the last
 in-place change of epoch 1. Epoch 2 opened with the 2026-11-03
@@ -106,6 +120,30 @@ sender may use a new wire feature only once the peer advertised support —
 capability bits in the Hello/HelloAck handshake (`interflow_contract::caps`).
 A change that cannot be expressed as an addition is breaking and bumps the
 epoch instead; there is no third kind.
+
+### Pack-internal config: optional scalars default, required scalars epoch
+
+The additive rule extends into the pack's TOML faces (`pack.toml`,
+`node.toml`, and the signed/embedded `policy.toml` + `bundle.toml`), with
+serde as the mechanism. An **optional scalar** (an `Option<...>` knob)
+must carry `#[serde(default)]` alongside the canonical always-write
+serializer — `None` still renders as `""`, so a rendered pack's bytes are
+unchanged, but a pack *without* the key is an older render and loads with
+the knob off: adding an optional field is zero-migration (no re-render, no
+restart, no epoch bump). A **required** field is a claim that absence is
+damage; adding one, or promoting an optional field to required, is a
+breaking change that must ride the epoch ceremony above (the paired-window
+batch discipline of epochs 2 and 3).
+
+The census golden-set tests in `interflow-identity` enforce the split
+mechanically: they derive each struct's required-field set from the serde
+definition itself and pin it to a golden constant, so quietly dropping a
+default — or quietly adding a required field — is red in CI until the
+golden set is updated as a visible act. The remaining skew direction is
+deliberate: an *older engine* still refuses a newer pack's unknown keys
+(`deny_unknown_fields` stays, fail-closed), so tools that rewrite consumed
+packs narrate the ordering instead — `plan apply`/`rotate` print a verdict
+when the installed local GUI's engine predates the render.
 
 ## Local migration counters
 
@@ -191,49 +229,74 @@ fixes, MINOR = compatible features, MAJOR = breaking.
 ## Release cutting
 
 A product version "ships" when `vX.Y.Z` is tagged on the public repo —
-`release.yml` runs only on `v*` tag pushes (five CLI targets + four GUI
-bundles + the docker image; the Release page is created automatically with
-the tag annotation as its body). The export script only syncs the `main`
-branch and never tags: cutting the release is a separate, explicitly
-deliberate step, because not every export is a release — post-release fix
-syncs (CI fixes, doc touch-ups) land on `main` untagged by design. Four
-steps:
+`release.yml` builds the five CLI targets, the four GUI bundles and the
+docker image, and the Release page is created with the tag annotation as
+its body. The export never tags, and it never writes to `main`: cutting the
+release is a separate, explicitly deliberate step, because not every export
+is a release — post-release fix syncs (CI fixes, doc touch-ups) reach `main`
+untagged by design.
 
-1. Private version-bump commit — `scripts/bump_version.py X.Y.Z`: refuses a
-   dirty tree and refuses an empty `[Unreleased]` (bookkeeping debt is paid
-   before the version moves), mirrors the version (workspace `Cargo.toml`,
-   GUI `package.json` + `package-lock.json` via `npm version`, Cargo.lock's
-   workspace members via `cargo update -w`), promotes `[Unreleased]` to
-   `[X.Y.Z] - date` and re-opens a fresh empty `[Unreleased]`, re-runs the
-   version-contract check, and lands as a dedicated 🔖 commit.
-2. `./scripts/export_public.sh <target> --update "Release vX.Y.Z: <milestone
-   summary>"` — syncs `main` (the public-CI parity run included) and, when
-   the tree's version has no matching tag yet, closes with a reminder
-   printing step 3's exact command.
-3. Cut: `./scripts/release_public.sh <target> vX.Y.Z` — after its contracts
-   hold (tag == the target tree's workspace version; the CHANGELOG carries a
-   `## [X.Y.Z]` section; every already-released section still matches its
-   tag annotation verbatim; a completed GREEN `ci` run on GitHub for the
-   commit being tagged — the export's local parity proves the test job,
-   this proves the whole public matrix; tag unused locally and on the
-   remote; target HEAD == origin/main; clean tree), it creates an
+The gate between an export and `main` is the `staging` branch. Every
+export is committed there and pushed; GitHub runs the whole `ci` workflow
+on it *and* a release rehearsal (`release.yml` with publishing switched
+off), and `main` is fast-forwarded only after both are green. The public
+`main` therefore never carries a red commit — including on the two
+platform-only jobs (a root container, Windows) that no development machine
+can run. Five steps:
+
+1. Private version-bump commit — `scripts/bump_version.py X.Y.Z`
+   (`--dry-run` runs the checks and prints the plan): refuses a dirty tree,
+   an empty `[Unreleased]` (bookkeeping debt is paid before the version
+   moves), a version that does not increase, a PATCH for a section that
+   declares a breaking change or carries a Migration section, and a section
+   longer than the GitHub Release body cap; mirrors the version (workspace
+   `Cargo.toml` with its internal dual specs, GUI `package.json` +
+   `package-lock.json` via `npm version`, Cargo.lock's workspace members via
+   `cargo update -w`), promotes `[Unreleased]` to `[X.Y.Z] - date` and
+   re-opens a fresh empty `[Unreleased]`, re-runs the version-contract
+   check, and lands as a dedicated 🔖 commit.
+2. `./scripts/export_public.sh <target> --update "Release vX.Y.Z:
+   <milestone summary>"` — runs the preflight stages on the private tree,
+   copies the whitelist, sanitizes, gates, and then makes the exported tree
+   run **its own** CI stages (`scripts/ci_stages.sh --all-local`: every
+   stage the public workflow runs that a development machine can reproduce
+   — the guards, fmt, clippy, the GUI typecheck/build/tests, deny, machete,
+   the test stages, the musl run) before committing on `staging` and
+   pushing it. `--no-push` stops before the push. The parity is the same
+   script ci.yml's jobs run, so a job cannot exist only in the workflow.
+3. `./scripts/promote_public.sh <target>` — waits (polled by run id) for
+   `ci` and the release rehearsal on staging's HEAD, then fast-forwards
+   `main` to exactly that commit. Contracts before anything moves: the
+   clone is clean on `staging`, HEAD == origin/staging (what GitHub judged
+   is what ships), origin/main is an ancestor (the push is a
+   fast-forward, never a rewrite), and no run on that commit concluded
+   other than green. An untagged sync is this step alone.
+4. Cut: `./scripts/release_public.sh <target> vX.Y.Z` — promotes first when
+   the clone is still on `staging`, then, after its contracts hold (tag ==
+   the target tree's workspace version; the CHANGELOG carries a `## [X.Y.Z]`
+   section within the body cap; every already-released section still
+   matches its tag annotation verbatim; at least one completed green `ci`
+   run for the commit and none that concluded otherwise; tag unused locally
+   and on the remote; HEAD == origin/main; clean tree), creates an
    annotated tag whose body is that CHANGELOG section and pushes it. Any
    failed contract leaves nothing behind.
-4. Wait for `release.yml`; the Release page then shows the CLI archives,
+5. Wait for `release.yml`; the Release page then shows the CLI archives,
    GUI bundles, checksums and the docker image (22 assets), with the
    CHANGELOG section as the body — identical to the tag annotation by
-   construction.
+   construction. `python3 scripts/check_release_assets.py --tag vX.Y.Z`
+   audits the page against the workflow's matrices (anonymously, from any
+   clone).
 
-Only tag commits produced by the export flow — its local parity run already
-proved that tree passes its own CI. Never tag a commit that reached `main`
-by any other path.
+Only tag commits the export flow produced and the staging gate admitted.
+Never tag a commit that reached `main` by any other path.
 
 ## CHANGELOG
 
 `CHANGELOG.md` (repo root, exported) is the single user-facing record of
 what changed. Keep-a-Changelog 1.1 format, English, `Added / Changed /
 Fixed / Security` sections — plus a `Migration` section in any release that
-bumps the epoch or requires pack re-renders.
+bumps the epoch, requires pack re-renders, or asks the operator to do
+anything before rolling out.
 
 Bookkeeping is enforced, not remembered:
 
@@ -246,20 +309,43 @@ Bookkeeping is enforced, not remembered:
   CI/build configuration), the changelog must have gained at least one
   entry line since that same bump (`scripts/check_changelog_debt.py`, in
   `just ci`, the export preflight and the public CI). Where the entry
-  lives is style — `[Unreleased]` is the documented home; folding into
-  the still-unreleased current section counts as visible. There is no
+  lives is style — `[Unreleased]` is the documented home; folding into the
+  still-unreleased current section counts as visible. There is no
   marker or opt-out syntax: a batch with nothing user-facing to say pays
   with one honest line.
 - Entries never reference private paths and stand alone — the file ships
   verbatim with the export, so a pointer into the private archive tree
   would publish as a dead link (`check_version_contract.py` fails it at
   commit time; the exporter's reference gates catch any survivor).
+- Entries carry no private identifier and no real third-party name lifted
+  from production logs — no machine or service name from the private
+  fleet, no operator path, no key material
+  (`scripts/check_private_identifiers.py`, which scans exactly what would
+  export; the exporter runs it on both trees).
+- Before the bump, `[Unreleased]` is curated into the release's final
+  shape: entries grouped under the type headings, a later entry that
+  superseded an earlier one merged into a single final-state statement, no
+  self-references to "the entry above". The section freezes at the tag —
+  what a reader sees in the Release body is what the section said that day.
+- A breaking change is declared with the writer's marker (a
+  `### … breaking …` subheading or a `(breaking)` bullet lead) and must be
+  paired with a `### Migration` section; the pair rides a MINOR at least.
+  The guard holds the pairing, the bump holds the scope.
 - A released section is immutable: the tag annotation is the published
   Release body, so post-release facts go under `[Unreleased]` for the
   next version, never into a shipped section. `release_public.sh` refuses
   a cut while any existing tag no longer matches its section verbatim,
   and `bump_version.py` refuses to promote an empty `[Unreleased]`.
 
+"Enforced at commit time" is literal where `just hooks` ran: it points
+`core.hooksPath` at `.githooks`, whose `pre-commit` runs the hook-safe
+stages of the CI roster (`scripts/ci_stages.sh --hook` — the pure
+working-tree guards, seconds). Git never version-controls hook
+configuration, so the hook is opt-in per clone; `just ci`, the export
+preflight and the public CI run the same guards regardless, so an
+unhooked clone finds the drift one commit later, not one release later.
+
 The release flow above makes the tag annotation, and therefore the Release
-body, a verbatim copy of the versioned section — and the contracts above
-keep it that way after the cut.
+body, a verbatim copy of the versioned section — the extractor
+`scripts/lib/changelog_section.py` is the one all three uses share — and
+the contracts above keep it that way after the cut.

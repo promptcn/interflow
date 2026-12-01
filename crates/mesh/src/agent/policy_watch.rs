@@ -98,6 +98,11 @@ pub struct PolicyWatchSnapshot {
     pub hub_generation: u64,
     /// Whether the live policy came from the node-local update channel.
     pub state_channel: bool,
+    /// A bundle sits in `state/policy` but was rejected (older than the
+    /// embedded snapshot, or unverifiable): the pack's embedded snapshot
+    /// serves. A standing condition of the node, not an event — the loop
+    /// announces it once; the face keeps it visible.
+    pub policy_rejected: bool,
     /// Transport/session-level pull failures since watcher start.
     pub pull_failures_total: u64,
     /// Unix seconds of the last successful pull; `0` = never.
@@ -132,6 +137,9 @@ pub struct PolicyWatchState {
     /// (`state/policy`) rather than the pack's embedded snapshot — updates
     /// it when an accepted hub pull lands there.
     pub state_channel: std::sync::atomic::AtomicBool,
+    /// A `state/policy` bundle is present but rejected — the embedded
+    /// snapshot serves. Mirrors the loaded pack's `PolicyOrigin::Rejected`.
+    pub policy_rejected: std::sync::atomic::AtomicBool,
     /// Control-plane pulls that failed at the transport/session level
     /// (a mid-rebuild session, a protocol violation), since watcher start.
     /// A permanently-failing pull channel is the 2026-10-07 bug's signature
@@ -163,6 +171,7 @@ impl Default for PolicyWatchState {
             seen: Default::default(),
             hub_generation: Default::default(),
             state_channel: Default::default(),
+            policy_rejected: Default::default(),
             pull_failures_total: Default::default(),
             pull_last_ok_unix: Default::default(),
             last_tick_unix: Default::default(),
@@ -171,12 +180,13 @@ impl Default for PolicyWatchState {
 }
 
 impl PolicyWatchState {
-    /// Reads all six live values at one instant.
+    /// Reads all seven live values at one instant.
     pub fn snapshot(&self) -> PolicyWatchSnapshot {
         PolicyWatchSnapshot {
             seen: self.seen.load(Ordering::Acquire),
             hub_generation: self.hub_generation.load(Ordering::Acquire),
             state_channel: self.state_channel.load(Ordering::Acquire),
+            policy_rejected: self.policy_rejected.load(Ordering::Acquire),
             pull_failures_total: self.pull_failures_total.load(Ordering::Acquire),
             pull_last_ok_unix: self.pull_last_ok_unix.load(Ordering::Acquire),
             last_tick_unix: self.last_tick_unix.load(Ordering::Acquire),
@@ -587,6 +597,9 @@ async fn run(
                                 } else {
                                     fingerprint = policy_channel_fingerprint(&policy_dir);
                                     watch.state_channel.store(true, Ordering::Release);
+                                    // The accepted bundle replaced whatever
+                                    // sat there — a rejected one included.
+                                    watch.policy_rejected.store(false, Ordering::Release);
                                     info!(
                                         target: "audit",
                                         node = %log_name,
@@ -635,7 +648,14 @@ fn try_arm(pack_dir: &Path, watch: &PolicyWatchState, log_name: &str) -> Option<
     watch.seen.store(pack.policy.generation, Ordering::Release);
     watch
         .state_channel
-        .store(pack.policy_from_state_channel, Ordering::Release);
+        .store(pack.policy_origin.from_state_channel(), Ordering::Release);
+    watch.policy_rejected.store(
+        matches!(
+            pack.policy_origin,
+            interflow_identity::PolicyOrigin::Rejected { .. }
+        ),
+        Ordering::Release,
+    );
     // The seed baseline, pushed immediately: a subscriber that attaches
     // before the first tick reads the armed watermark, not the zero
     // default.
@@ -703,7 +723,14 @@ async fn try_reload(
                     watch.seen.store(generation, Ordering::Release);
                     watch
                         .state_channel
-                        .store(pack.policy_from_state_channel, Ordering::Release);
+                        .store(pack.policy_origin.from_state_channel(), Ordering::Release);
+                    watch.policy_rejected.store(
+                        matches!(
+                            pack.policy_origin,
+                            interflow_identity::PolicyOrigin::Rejected { .. }
+                        ),
+                        Ordering::Release,
+                    );
                 }
                 Err(e) => {
                     // The signed face is unusable on this node — keep the

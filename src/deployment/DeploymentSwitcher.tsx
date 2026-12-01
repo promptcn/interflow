@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Lock } from "lucide-react";
-import { api, type DeploymentDto } from "../api";
+import { Archive, Lock } from "lucide-react";
+import { api, type DeploymentDto, type DeploymentForgetDto } from "../api";
 import { useT } from "../i18n";
 import { createEntryVisible } from "../lib/shellFace";
 import CreateDeploymentDialog from "../components/CreateDeploymentDialog";
@@ -8,6 +8,8 @@ import { Button, Modal } from "../components/ui";
 import { DialogTitle } from "../components/ui/dialog";
 import { InfoHint } from "../components/ui/tooltip";
 import { useDeployment } from "./DeploymentContext";
+import ForgetDeploymentDialog from "./ForgetDeploymentDialog";
+import { RoleBadge } from "./RoleBadge";
 
 /// The sidebar's scope picker (the realm-axis group's header,
 /// 2026-10-15 nav re-axis): the switcher governs the WHOLE sidebar. Its
@@ -49,10 +51,13 @@ export default function DeploymentSwitcher({
   const [root, setRoot] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [forgetTarget, setForgetTarget] = useState<DeploymentDto | null>(null);
+  const [forgot, setForgot] = useState<DeploymentForgetDto | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    setListLoaded(false);
+  /// The list re-pull, factored out of the open effect: a forget must
+  /// refresh what the modal shows WITHOUT waiting for a reopen (the effect
+  /// keys on `open` alone — the seam this helper exists to close).
+  const refreshList = () => {
     void api
       .deploymentList()
       .then((l) => {
@@ -60,6 +65,12 @@ export default function DeploymentSwitcher({
         setListLoaded(true);
       })
       .catch(() => setListLoaded(true));
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    setListLoaded(false);
+    refreshList();
     void api
       .deployDefaults()
       .then((d) => setRoot(d.root))
@@ -131,18 +142,57 @@ export default function DeploymentSwitcher({
             )}
           </DialogTitle>
           <div className="flex max-h-[50vh] flex-col gap-1 overflow-auto">
+            {forgot !== null && (
+              // The retirement narrative, said once at the moment of the
+              // act: where the copy went, how to regret. (Later launches
+              // get the startup notice; this banner is the act's receipt.)
+              <div className="flex items-start gap-2 rounded-lg border border-warn/45 bg-warn/10 px-3 py-2 text-small text-warn">
+                <span className="min-w-0 flex-1 break-words">
+                  {t("dep.forget.done", {
+                    name: forgot.name,
+                    dest: forgot.archived_to,
+                  })}
+                </span>
+                <Button variant="link" size="sm" onClick={() => setForgot(null)}>
+                  {t("app.dismiss")}
+                </Button>
+              </div>
+            )}
             {list.map((d) => (
-              <button
+              // The row: the pick target plus this machine's ROLE badge and
+              // the row's exit verb (2026-11-14). A stranded copy's exit
+              // stays lit — the poison form carries its own cue; the quiet
+              // roles reveal theirs on hover.
+              <div
                 key={d.root}
-                disabled={busy}
-                onClick={() => void pick(d.root)}
-                className={`flex cursor-pointer items-baseline justify-between rounded-lg px-2.5 py-1.5 text-left outline-none transition-colors duration-150 hover:bg-bg-hover focus-visible:ring-[3px] focus-visible:ring-accent-tint ${
+                className={`group flex items-center gap-1 rounded-lg ${
                   deployment?.root === d.root ? "bg-accent-tint" : ""
                 }`}
               >
-                <span className="text-base font-medium">{d.name}</span>
-                <span className="font-mono text-micro text-fg-3">{d.root}</span>
-              </button>
+                <button
+                  disabled={busy}
+                  onClick={() => void pick(d.root)}
+                  className="flex min-w-0 flex-1 cursor-pointer items-baseline justify-between rounded-lg px-2.5 py-1.5 text-left outline-none transition-colors duration-150 hover:bg-bg-hover focus-visible:ring-[3px] focus-visible:ring-accent-tint"
+                >
+                  <span className="flex items-center gap-1.5 text-base font-medium">
+                    {d.name}
+                    <RoleBadge role={d.role} />
+                  </span>
+                  <span className="font-mono text-micro text-fg-3">{d.root}</span>
+                </button>
+                <button
+                  disabled={busy}
+                  title={t("dep.forget.action", { name: d.name })}
+                  onClick={() => setForgetTarget(d)}
+                  className={`shrink-0 cursor-pointer rounded-lg p-1.5 outline-none transition-colors duration-150 hover:bg-bg-hover focus-visible:ring-[3px] focus-visible:ring-accent-tint ${
+                    d.role === "stranded"
+                      ? "text-warn"
+                      : "text-fg-3 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                  }`}
+                >
+                  <Archive className="size-4" aria-label={t("dep.forget.action", { name: d.name })} />
+                </button>
+              </div>
             ))}
             {list.length === 0 && (
               <p className="m-0 px-2.5 py-1.5 text-small text-fg-3">
@@ -228,6 +278,23 @@ export default function DeploymentSwitcher({
             setCreateOpen(false);
             void pick(path.replace(/\/[^/]*$/, ""));
           }}
+        />
+      )}
+
+      {forgetTarget !== null && (
+        <ForgetDeploymentDialog
+          target={forgetTarget}
+          isCurrent={deployment?.root === forgetTarget.root}
+          onDone={async (report) => {
+            setForgetTarget(null);
+            setForgot(report);
+            // The open scope's close rode the forget backend-side (watcher
+            // aborted, remembered current cleared); the shell's own scope
+            // state resets through the same close path a manual close uses.
+            if (report.was_current) await onCloseScope();
+            refreshList();
+          }}
+          onClose={() => setForgetTarget(null)}
         />
       )}
     </>

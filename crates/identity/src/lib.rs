@@ -8,8 +8,8 @@
 //!   issuers, control-endpoint / ingress / agent identities with SPIFFE-like
 //!   URI SAN principal paths.
 //! - [`pack`] / [`trust`] / [`policy`]: Credential Packs (directory runtime
-//!   format + age-sealed `.iflowpack` distribution format), versioned Trust
-//!   Bundles, and signed anti-rollback runtime policy, all tied to one
+//!   format + IFSEAL-sealed `.iflowpack` distribution format), versioned
+//!   Trust Bundles, and signed anti-rollback runtime policy, all tied to one
 //!   rotation generation per pack.
 //!
 //! Design contract: certificates are implementation material. Nothing in the
@@ -18,26 +18,32 @@
 
 pub mod applied_digest;
 pub mod backup;
+pub mod body_size;
 pub mod credentials;
+mod envelope;
 pub mod expiry;
 pub mod issuance;
 pub mod manifest;
 pub mod pack;
 pub mod policy;
 pub mod revocation;
+pub mod roster;
 mod state_db;
 pub mod timestamp;
 pub mod trust;
 
 pub use applied_digest::identity_face_digest;
+pub use body_size::BodySizeLimit;
 pub use manifest::{Manifest, RouteConfig, ServiceConfig};
 pub use pack::load::{
     PackSummary, PackTreeStale, RevocationIdentity, pack_digest_of, pack_generation_of,
     pack_kind_node_realm_of, pack_node_and_generation_of, pack_roster_of, probe_pack_format,
     scan_active_credentials, scan_revocation_identities,
 };
+pub use pack::publish::{BackupPolicy, Ownership};
 pub use pack::render::{AgentCredentialPack, HubCredentialPack, IngressCredentialPack};
-pub use pack::{CredentialPack, IdentityEntry, PackKind, PackMetadata};
+pub use pack::stamp::{PackRelation, PolicyOrigin};
+pub use pack::{CredentialPack, IdentityEntry, PackKind, PackMetadata, PackStamp};
 pub use trust::{TrustBundle, TrustBundleMetadata};
 
 use std::fmt;

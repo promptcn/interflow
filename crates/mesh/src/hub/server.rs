@@ -136,11 +136,26 @@ impl HubServer {
     /// sink is likewise the caller's (for the edge, the very sink its
     /// connection denials go to — one process, one ledger).
     pub fn with_tls_plane(config: HubConfig, plane: TlsPlane, audit: AuditSink) -> Result<Self> {
+        // The optional Prometheus exporter, wired ONCE at the assembly
+        // chokepoint every hub form shares (daemon, GUI, in-process tests).
+        // Default off (the manifest's `metrics_listen` opt-in); failures
+        // only log inside `init_metrics`, never abort — a metrics face
+        // must not take the hub down with it. Re-assembly in one process
+        // (boot re-rolls) fails the second install gracefully: the first
+        // exporter keeps serving the process-global recorder.
+        if config.metrics.enabled {
+            let _ = interflow_core::telemetry::init_metrics(
+                config.metrics.listen_addr,
+                &config.metrics.path,
+            );
+        }
         let limits = crate::hub::state::HubLimits::from_config(&config);
         let conn_tracker = Arc::new(ConnTracker::new(
             config.security.max_connections_per_ip,
             config.security.max_connections_total,
         ));
+        // The connection-level gate stays IP-keyed (handshake-flood
+        // duty); the request-level gate below keys by mTLS identity.
         let rate_limiter = AuthRateLimiter::with_max_tracked_clients(
             RateLimitScope::Hub,
             config.auth.rate_limit_per_minute,
@@ -152,6 +167,17 @@ impl HubServer {
                 "Auth rate limiting enabled: {} requests/min/client, tracking at most {} clients",
                 config.auth.rate_limit_per_minute,
                 limiter.max_tracked_clients()
+            );
+        }
+        let identity_rate_limiter = interflow_core::security::IdentityRateLimiter::new(
+            config.auth.identity_rate_limit_per_minute,
+        )
+        .map(Arc::new);
+        if let Some(limiter) = &identity_rate_limiter {
+            info!(
+                "Identity rate limiting enabled: {} requests/min/identity (Retry-After {}s)",
+                limiter.quota(),
+                limiter.retry_after_secs()
             );
         }
         let tls_plane: SharedTlsPlane = Arc::new(std::sync::RwLock::new(Arc::new(plane)));
@@ -301,6 +327,7 @@ impl HubServer {
             tls_plane,
             limits,
             rate_limiter,
+            identity_rate_limiter,
             stream_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             audit,
             policy_channel,
@@ -322,6 +349,7 @@ impl HubServer {
                 crate::hub::credential_watermarks::CredentialWatermarks::new(floor_clock.clone()),
             ),
             evicted_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            started_unix: interflow_identity::expiry::now_unix(),
             proposals,
             stale_watermark_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             expiry_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -337,6 +365,9 @@ impl HubServer {
             route_breaker_face: std::sync::Arc::new(std::sync::RwLock::new(None)),
             proxy_policy,
             conn_tracker,
+            tls_handshake_failures: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             tasks: tokio_util::task::TaskTracker::new(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });

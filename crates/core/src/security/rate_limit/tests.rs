@@ -20,7 +20,7 @@ use super::{ClientKey, KeyedLimiter, MAX_TRACKED_CLIENTS};
 /// while the bounded one is within capacity.
 struct Differential {
     clock: FakeRelativeClock,
-    bounded: KeyedLimiter<FakeRelativeClock>,
+    bounded: KeyedLimiter<ClientKey, FakeRelativeClock>,
     reference: RateLimiter<
         ClientKey,
         DashMapStateStore<ClientKey>,
@@ -591,4 +591,36 @@ fn event_rate_limiter_burst_then_throttle() {
         assert!(limiter.check(), "event #{i} within burst should pass");
     }
     assert!(!limiter.check(), "exceeding burst capacity should reject");
+}
+
+/// The identity-keyed request gate: each principal its own bucket, the
+/// `Retry-After` derived from the quota's refill interval, and 0 meaning
+/// disabled (construction returns `None`).
+#[test]
+fn identity_limiter_keys_by_principal_not_address() {
+    use super::IdentityRateLimiter;
+
+    let limiter = IdentityRateLimiter::new(3).expect("3/min constructs");
+    assert_eq!(limiter.quota(), 3);
+    assert_eq!(limiter.retry_after_secs(), 20, "60/3 = one refill interval");
+    // Each identity independently consumes its own burst.
+    for _ in 0..3 {
+        assert!(limiter.check("main/agent-a"));
+        assert!(limiter.check("main/agent-b"));
+    }
+    assert!(
+        !limiter.check("main/agent-a") && !limiter.check("main/agent-b"),
+        "both principals exhausted their own buckets"
+    );
+    assert!(
+        limiter.check("main/agent-c"),
+        "a third principal is unaffected — no shared bucket"
+    );
+    assert!(IdentityRateLimiter::new(0).is_none(), "0 disables");
+    let wide = IdentityRateLimiter::new(600).expect("600 constructs");
+    assert_eq!(
+        wide.retry_after_secs(),
+        1,
+        "the §11.24-sized quota waits ~one token"
+    );
 }

@@ -1,4 +1,5 @@
 pub mod backend_dial;
+pub mod backoff;
 pub mod breaker_probe;
 pub mod client;
 pub mod connection_quality;

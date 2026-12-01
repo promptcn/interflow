@@ -37,7 +37,7 @@ use interflow_expose::edge::{
     AcmeOptions, ControlEndpointTls, EdgeConfig, EdgeListenerPolicy, IngressPrincipal, PublicTls,
     Route, WorkspaceTrust,
 };
-use interflow_testkit::metrics_harness::{counter_value, init_tracing};
+use interflow_testkit::metrics_harness::{counter_value, init_tracing, wait_counter_at_least};
 use interflow_testkit::wait::eventually;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -304,11 +304,18 @@ async fn tls_handshake_deadline_closes_slow_clienthello() {
         Ok(Ok(n)) => panic!("no response data expected, but read {n} bytes"),
         Err(_) => panic!("read timed out without the connection being closed"),
     }
-    let before = counter_value("interflow_edge_tls_handshake_timeout");
-    assert!(
-        before >= 1,
-        "the stalled handshake must be counted (snapshot says {before})"
-    );
+    // Polled, not read once: the deadline is a `tokio::time::timeout` around
+    // the handshake stage, and the wrapper drops the stage — closing the
+    // connection, which is what wakes this client — a moment BEFORE the
+    // edge's timeout arm increments the counter. The gap is microseconds
+    // on an idle machine and unbounded under a loaded parallel test run
+    // (the 2026-11-25 full-suite run read 0 here with the close on time).
+    wait_counter_at_least(
+        "interflow_edge_tls_handshake_timeout",
+        1,
+        Duration::from_secs(3),
+    )
+    .await;
 }
 
 /// SNI allowlist pre-check: an SNI outside the certificate/route host set is

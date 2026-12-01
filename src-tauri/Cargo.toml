@@ -21,6 +21,10 @@ path = "src/bin/export_bindings.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# The resource compiler tauri-build drives (via tauri-winres), used directly
+# here for one thing it does not: linking the Windows resource into the
+# crate's TEST targets as well (see build.rs).
+embed-resource = "3"
 
 [dependencies]
 interflow-core.workspace = true
@@ -60,10 +64,11 @@ tokio-util = { workspace = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-appender = { workspace = true }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { workspace = true }
-dirs = "6"
+dirs = { workspace = true }
 # Node ids (UUID v4, minted at add time; stable across credential rotations)
 uuid = { workspace = true, features = ["v4"] }
 # GUI-owned prefs db (nodes profile + deploy recents + gui settings; one
@@ -76,6 +81,8 @@ rusqlite = { workspace = true }
 interflow-testkit.workspace = true
 # Bindings-freshness drift guard test (contract.rs)
 tempfile = { workspace = true }
+# Clock control for the face forwarders' tests (they tick on tokio time).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

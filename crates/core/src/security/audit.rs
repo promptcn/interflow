@@ -42,6 +42,24 @@
 //! verifiable (each record carries its predecessor's hash). Replays and
 //! offline verification go through [`verify_audit_files`] (the
 //! `interflow-cli audit verify` product face).
+//!
+//! # Across installs: segmented chains
+//!
+//! `node install` carries the whole ledger family — the active file and
+//! every sealed segment — across the swap (the publish primitive's
+//! lineage carry). What crosses is SEGMENTED, not one chain: every
+//! process lifetime runs its own chain under its process-unique
+//! `source_id`, starting at sequence 1 with a zero `previous_hash`, and
+//! the next process's startup seal fences its inherited active file into
+//! a segment before writing. `verify_audit_files` accepts a `source_id`
+//! change only as a fresh chain, so the whole family — install
+//! generations and process lifetimes alike — replays as sound. Two
+//! lifetimes sealing within the same second compute the same segment
+//! name (both chains start at sequence 1), so [`unique_segment_name`]
+//! disambiguates with an `r2`/`r3`… retry suffix — without it the second
+//! rename buried the first's segment and one lifetime's records were
+//! silently gone. The end-to-end contract is walked by
+//! `crates/cli/tests/node_install_audit_chain.rs`.
 
 use crate::config::{AuditConfig, AuditRotation};
 use fs2::FileExt;
@@ -311,6 +329,20 @@ pub enum AuditKind {
         /// closed, heartbeat, send timeout).
         reason: String,
     },
+    /// An agent's connection ended because the HUB itself was shutting
+    /// down (the graceful-drain window closes the QUIC endpoint under the
+    /// connected agents): planned unavailability from the hub's side —
+    /// the agent did nothing wrong. Session teardown still happened (the
+    /// offline fact stands), but the eviction accounting was exempted
+    /// (INFO line, no `evicted_total`, no eviction metric; a credential
+    /// revocation is never exempted and keeps `AgentEvicted`).
+    ShutdownDeparture {
+        /// The agent (qualified id) whose session ended on hub shutdown.
+        agent: String,
+        /// The removal reason the funnel saw (`quic_connection_closed`
+        /// from the endpoint close, or a drain-window timeout shape).
+        reason: String,
+    },
 }
 
 /// One audit record.
@@ -403,6 +435,28 @@ fn sidecar_lock_path(active: &Path) -> PathBuf {
     PathBuf::from(suffixed)
 }
 
+/// The sidecar-claim failure line, typed by errno. A blanket "held by
+/// another writer" here once misread an EACCES — a root-owned ledger after
+/// `sudo node install` — as a second writer, sending the operator looking
+/// for a process that did not exist
+/// `WouldBlock` is the only kind that means another writer holds the lock.
+fn sidecar_claim_failure(sidecar: &Path, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => format!(
+            "{} is not writable by this process ({e}) — the ledger or its \
+             directory belongs to another user; check the install tree's \
+             ownership",
+            sidecar.display()
+        ),
+        std::io::ErrorKind::WouldBlock => format!(
+            "{} is held by another writer ({e}) — a second process on the \
+             same ledger",
+            sidecar.display()
+        ),
+        _ => format!("{} cannot be claimed ({e})", sidecar.display()),
+    }
+}
+
 /// Anchors a ledger path so textually different spellings of one file
 /// collide in the claim registry. The file may not exist yet (first
 /// writer); anchor on the canonical parent then.
@@ -468,6 +522,16 @@ impl AuditSink {
         }
     }
 
+    /// Whether this sink writes: `false` on every disabled construction —
+    /// `[audit] enabled = false`, a missing path, or a failed ledger claim
+    /// (ownership, a second writer). The status faces surface this so an
+    /// acceptance verdict cannot stay green beside a dead audit chain
+    /// (the 2026-11-29 lesson: `upgrade-check` said ✔ while the hub's
+    /// audit was disabled).
+    pub const fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
     /// Spawns the audit writer background task and returns a sink for delivering events.
     ///
     /// - Creates the file if absent; appends if present.
@@ -515,9 +579,9 @@ impl AuditSink {
             Ok(f) => Some(Arc::new(f)),
             Err(e) => {
                 error!(
-                    "[audit] {} is held by another writer ({e}); refusing to \
-                     interleave chains — audit disabled for this process",
-                    sidecar.display()
+                    "[audit] {}; refusing to interleave chains — audit disabled \
+                     for this process",
+                    sidecar_claim_failure(&sidecar, &e)
                 );
                 return Self::disabled();
             }
@@ -735,7 +799,8 @@ async fn writer_task(path: &Path, rotation: &AuditRotation, rx: &mut mpsc::Recei
             let WriterFile { file: old, .. } = out;
             let _ = old.sync_all().await;
             drop(old); // rename with an open handle fails on Windows
-            let name = segment_name(SystemTime::now(), sealed_first);
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let name = unique_segment_name(dir, SystemTime::now(), sealed_first).await;
             if let Err(e) = tokio::fs::rename(path, path.with_file_name(&name)).await {
                 warn!("failed to seal audit segment {name}: {e}");
                 // The old file stays under the active name; the reopened
@@ -803,7 +868,8 @@ async fn seal_startup(
         .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .and_then(|v| v.get("sequence").and_then(serde_json::Value::as_u64))
         .unwrap_or(1);
-    let name = segment_name(SystemTime::now(), first_sequence);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = unique_segment_name(dir, SystemTime::now(), first_sequence).await;
     tokio::fs::rename(path, path.with_file_name(&name)).await?;
     prune_and_compress(path, rotation, compressing).await;
     Ok(())
@@ -961,6 +1027,32 @@ fn segment_name(when: SystemTime, first_sequence: u64) -> String {
         .format(FORMAT)
         .expect("ISO-8601 formatting of a UTC timestamp cannot fail");
     format!("audit-{ts}-{first_sequence:016}.jsonl")
+}
+
+/// [`segment_name`], collision-aware: every process's chain starts at
+/// sequence 1, so two lifetimes sealing within the same second compute
+/// the SAME name and the second rename would bury the first's segment —
+/// one process lifetime's records, silently gone (the shape the
+/// cross-install replay test walked into on its first run). A collision
+/// appends `r2`, `r3`, … to the stem: retention still reads the
+/// timestamp (its parser takes the second dash-separated token) and the
+/// sort keeps the original before its retries.
+async fn unique_segment_name(dir: &Path, when: SystemTime, first_sequence: u64) -> String {
+    let base = segment_name(when, first_sequence);
+    let stem = base.strip_suffix(".jsonl").unwrap_or(&base).to_owned();
+    let mut candidate = stem.clone();
+    let mut retry = 1u32;
+    loop {
+        let bare_path = dir.join(format!("{candidate}.jsonl"));
+        let gz_path = dir.join(format!("{candidate}.jsonl.gz"));
+        if tokio::fs::metadata(&bare_path).await.is_err()
+            && tokio::fs::metadata(&gz_path).await.is_err()
+        {
+            return format!("{candidate}.jsonl");
+        }
+        retry += 1;
+        candidate = format!("{stem}r{retry}");
+    }
 }
 
 fn now_iso8601() -> String {
@@ -1398,6 +1490,26 @@ mod tests {
         // Leap-day boundaries: 2024-02-29 23:59:59 / 2024-03-01 00:00:00 UTC
         assert_eq!(fmt(1_709_251_199), "2024-02-29T23:59:59Z");
         assert_eq!(fmt(1_709_251_200), "2024-03-01T00:00:00Z");
+    }
+
+    /// The failure line names the actual cause: EACCES points at ownership
+    /// (the 2026-11-29 misread), only WouldBlock names a second writer.
+    #[test]
+    fn sidecar_claim_failure_names_the_actual_cause() {
+        let sidecar = Path::new("/pack/audit.jsonl.lock");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = sidecar_claim_failure(sidecar, &denied);
+        assert!(text.contains("another user"), "{text}");
+        assert!(!text.contains("another writer"), "{text}");
+
+        let blocked = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let text = sidecar_claim_failure(sidecar, &blocked);
+        assert!(text.contains("another writer"), "{text}");
+        assert!(!text.contains("another user"), "{text}");
+
+        let other = std::io::Error::other("injected");
+        let text = sidecar_claim_failure(sidecar, &other);
+        assert!(text.contains("cannot be claimed"), "{text}");
     }
 
     #[test]

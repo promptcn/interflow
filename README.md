@@ -258,6 +258,14 @@ location / {
 }
 ```
 
+### Deployment notes: uploads
+
+nginx's `client_max_body_size` defaults to `1m`: any request body above 1 MB is answered `413` at the front proxy, before it reaches interflow — whatever the backend would have accepted. Set it to the backend's own upload limit, in the `server` block so every location inherits it. The vhosts `plan apply` renders carry one per route (`max_body_size` on `[[route]]`, `100m` when a route declares none); configuring the proxy by hand, it is yours to add — the example config above has it:
+
+```nginx
+client_max_body_size 100m;   # the backend's upload limit — nginx's own default is 1m
+```
+
 ---
 
 ## Transports and UDP

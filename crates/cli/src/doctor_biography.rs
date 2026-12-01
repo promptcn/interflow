@@ -32,7 +32,7 @@ fn parse_since(text: &str) -> interflow_core::error::Result<u64> {
 }
 
 /// Runs the biography query and renders the timeline.
-pub fn run(
+pub async fn run(
     agent: &str,
     since: Option<&str>,
     manifest: &Path,
@@ -45,9 +45,10 @@ pub fn run(
     );
     outln!();
     let query_agent = agent.to_owned();
-    let doc = interflow_cli::plan::with_hub_control_credential(
+    let doc = match interflow_cli::plan::with_hub_control_credential(
         manifest,
         issuer,
+        "biography",
         move |ep, ca, cert, key| async move {
             interflow_mesh::hub::biography::query_biography(
                 &ep,
@@ -59,12 +60,26 @@ pub fn run(
             )
             .await
         },
-    )?;
-    let Some((_endpoint, doc)) = doc else {
-        return Err(interflow_core::error::InterflowError::config(format!(
-            "manifest {} names no hub endpoint — nothing to query",
-            manifest.display()
-        )));
+    )
+    .await?
+    {
+        interflow_cli::plan::HubDialOutcome::Reached { value, .. } => value,
+        interflow_cli::plan::HubDialOutcome::NoEndpoint => {
+            return Err(interflow_core::error::InterflowError::config(format!(
+                "manifest {} names no hub endpoint — nothing to query",
+                manifest.display()
+            )));
+        }
+        interflow_cli::plan::HubDialOutcome::NeverConfigured => {
+            return Err(interflow_core::error::InterflowError::config(format!(
+                "no issuer material under {} — nothing was minted; run `plan apply` \
+                 (operator machine) or import a node pack (agent machine)",
+                issuer.display()
+            )));
+        }
+        interflow_cli::plan::HubDialOutcome::MaterialUnusable(e)
+        | interflow_cli::plan::HubDialOutcome::TrustMismatch(e)
+        | interflow_cli::plan::HubDialOutcome::Unreachable(e) => return Err(e),
     };
     if doc.rows.is_empty() {
         outln!(

@@ -82,6 +82,7 @@ use interflow_identity::pack::render::{AgentCredentialPack, HubCredentialPack};
 use interflow_mesh::agent::AgentClient;
 use interflow_mesh::hub::HubServer;
 use interflow_mesh::pack::{build_agent_config, build_hub_config, run_agent};
+use interflow_testkit::net::{ephemeral_tcp_listener, free_port};
 use std::path::Path;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -96,14 +97,6 @@ const LEAF_TTL: i64 = 45;
 /// expiry the node's own fail-closed can land (the expiry check runs at
 /// the top of each pass; the pass sleeps at most this long).
 const POLL_BOUND: Duration = interflow_renewal::CRL_POLL;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn earliest_expiry(pack_dir: &Path) -> OffsetDateTime {
     let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -235,14 +228,11 @@ async fn mtls_handshake_dial(hub_port: u16, pack_dir: &Path) -> Result<(), Strin
 #[tokio::test]
 async fn expired_leaf_is_refused_by_the_hub_and_the_node_fails_closed() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let echo_port = free_port();
-    let listen_port = free_port();
 
-    // The far-end service behind lan-b.
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", echo_port))
-        .await
-        .unwrap();
+    // The far-end service behind lan-b. Doctrine form: bind `:0`, read
+    // the ACTUAL port — it feeds the manifest after the listener exists,
+    // so there is no free-port window to race.
+    let (echo, echo_port) = ephemeral_tcp_listener().await.unwrap();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -283,8 +273,9 @@ async fn expired_leaf_is_refused_by_the_hub_and_the_node_fails_closed() {
     // certificate stays valid for the whole case — otherwise a client
     // refusing the hub's expired server cert would be indistinguishable
     // from the hub refusing the client's expired leaf, and the row-2
-    // assertion is about the latter.
-    let declaration = |leaf_ttl: &str, newcomer: &str| {
+    // assertion is about the latter. The ports are PARAMETERS so the
+    // re-roll below can re-sign against fresh ones.
+    let declaration = |leaf_ttl: &str, newcomer: &str, hub_port: u16, listen_port: u16| {
         Manifest::parse(&format!(
             r#"
 [realm]
@@ -313,22 +304,56 @@ target_addr = "127.0.0.1:{echo_port}"
         ))
         .unwrap()
     };
-    let manifest = declaration("45s", "");
-    let hub_manifest = declaration("1h", "");
 
+    // Site assembly with port re-roll (the doctrine-compliant recipe for
+    // manifest-signed ports — see interflow_testkit::net): the pack model
+    // signs ports before any listener exists, so the hub's bind races the
+    // ephemeral allocator; a lost race kills the boot (the task ends
+    // before readiness) and the site re-draws, re-signs, and re-renders
+    // (fixed filenames — the same dirs overwrite cleanly) instead of
+    // failing the run.
+    //
     // Hub: environment (manual assembly, no scheduler of its own), on the
     // long-lived leaf.
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &hub_manifest, "central", 1, &hub_dir).unwrap();
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+    let mut last_err = String::new();
+    let mut booted = None;
+    for _ in 0..10 {
+        let hub_port = free_port();
+        let listen_port = free_port();
+        let hub_manifest = declaration("1h", "", hub_port, listen_port);
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &hub_manifest, "central", 1, &hub_dir).unwrap();
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => {
+                booted = Some((hub_port, listen_port, shutdown, hub_task));
+                break;
+            }
+            Ok(Err(_)) => {
+                // The bind-failure signature: the hub task ended before
+                // readiness (the signed port lost to a concurrent binder).
+                last_err = String::from(
+                    "hub task ended before readiness (port lost to a concurrent binder?)",
+                );
+            }
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                last_err = String::from("hub not ready within 2s");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let (hub_port, listen_port, shutdown, hub_task) =
+        booted.unwrap_or_else(|| panic!("site never came up: {last_err}"));
+    let manifest = declaration("45s", "", hub_port, listen_port);
 
     // lan-b: the far-end agent (manual assembly, lives for the test).
     let pack_dir_b = dir.path().join("packs/agent-lan-b");
@@ -346,12 +371,21 @@ target_addr = "127.0.0.1:{echo_port}"
     let expiry = earliest_expiry(&pack_dir_a);
     // Prime the CRL first-write exit so the supervised run below is a pure
     // lifecycle cycle (the same priming renewal_supervisor_restart does).
-    interflow_renewal::renewal_scheduler(
-        &pack_dir_a,
+    let boot = std::sync::Arc::new(CredentialPack::load_runtime(&pack_dir_a).unwrap());
+    let reason = interflow_renewal::renewal_scheduler(
+        std::sync::Arc::clone(&boot),
+        std::sync::Arc::new(interflow_renewal::PackWatchFace::new(
+            boot.metadata.generation,
+        )),
         std::sync::Arc::new(interflow_renewal::CrlPollFace::new()),
     )
     .await
     .unwrap();
+    assert_eq!(
+        reason,
+        interflow_renewal::RestartReason::CrlUpdated,
+        "the first-write exit is a CRL update, not a renewal"
+    );
 
     // The hub accepts the valid leaf at the handshake (the baseline the
     // refusal below is measured against).
@@ -416,6 +450,8 @@ target_addr = "127.0.0.1:{echo_port}"
     let manifest_with_newcomer = declaration(
         "45s",
         "[agent.lan-c]\nworkspace = \"main\"\n[[agent.lan-c.mesh_egress]]\nname = \"svc\"\ntarget_addr = \"127.0.0.1:1\"\n",
+        hub_port,
+        listen_port,
     );
     let pack_dir_fresh = dir.path().join("packs/agent-lan-c");
     AgentCredentialPack::render(

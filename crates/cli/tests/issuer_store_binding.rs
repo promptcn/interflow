@@ -1,5 +1,4 @@
 //! Integration tests for the issuer store's binding contract
-//!:
 //! one store = one realm = one manifest lineage. Trust roots cannot merge
 //! silently; the only way through is the explicit `--issuer-allow-shared`
 //! rebind (same deployment after a move), and realm changes never pass.

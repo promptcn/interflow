@@ -135,14 +135,16 @@ pub fn pack_error(e: interflow_identity::Error) -> InterflowError {
 
 pub fn init_node_logging() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .with_ansi(interflow_core::telemetry::ansi_enabled())
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let _ = interflow_core::telemetry::build_journal_subscriber(
+        std::io::stdout,
+        interflow_core::telemetry::ansi_enabled(),
+        interflow_core::telemetry::journal_connected(),
+        filter,
+    )
+    .try_init();
 }
 
 pub async fn run_ingress(pack_dir: &Path) -> Result<()> {
@@ -157,9 +159,18 @@ pub async fn run_ingress(pack_dir: &Path) -> Result<()> {
     if pack.metadata.identity_mode != interflow_identity::manifest::IdentityMode::Offline {
         config.renewal_face = Some(std::sync::Arc::clone(&renewal_face));
     }
+    // The lifecycle loop serves the pack this edge started on and watches
+    // the directory against it (interflow_renewal::PackWatchFace).
+    let pack_face = std::sync::Arc::new(interflow_renewal::PackWatchFace::new(
+        pack.metadata.generation,
+    ));
     tokio::select! {
         result = interflow_expose::edge::run(config) => result,
-        result = interflow_renewal::renewal_scheduler(pack_dir, renewal_face) => result,
+        reason = interflow_renewal::renewal_scheduler(
+            std::sync::Arc::new(pack),
+            pack_face,
+            renewal_face,
+        ) => reason.map(|_| ()),
     }
 }
 
@@ -221,9 +232,20 @@ pub async fn run_agent(pack_dir: &Path) -> Result<()> {
             }
         }
     });
+    // The lifecycle loop serves the pack this agent started on and watches
+    // the directory against it (interflow_renewal::PackWatchFace).
+    let pack_face = std::sync::Arc::new(interflow_renewal::PackWatchFace::new(
+        pack.metadata.generation,
+    ));
     tokio::select! {
         () = wait_for_shutdown() => {},
-        result = interflow_renewal::renewal_scheduler(pack_dir, renewal_face) => result?,
+        reason = interflow_renewal::renewal_scheduler(
+            std::sync::Arc::new(pack),
+            pack_face,
+            renewal_face,
+        ) => {
+            reason?;
+        }
     }
     pump.abort();
     handle.shutdown_graceful().await?;
@@ -784,5 +806,107 @@ mod tests {
             err.to_string().contains("not recognized"),
             "version-skew tripwire fails loud: {err}"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // 装配点金集 ③（(internal design notes)）:
+    // init_node_logging 的装配经 core 单出处的 build_journal_subscriber
+    // 构造——与 init_pack_logging（mesh）同一构造，金集真跑捕获。四面同一
+    // 形状规约：任一面被 event_format 整枚替换或旋钮被丢弃，此面即红。
+    // -------------------------------------------------------------------
+
+    /// Same shape spec as core's assembly golden.
+    fn assert_plain_shape(line: &str, journal: bool, level: &str, target: &str, message: &str) {
+        if journal {
+            assert!(
+                line.starts_with('<') && line.contains('>'),
+                "journal-connected line must open with the priority prefix: {line:?}"
+            );
+        } else {
+            assert!(
+                !line.starts_with('<'),
+                "terminal line must not carry a priority prefix: {line:?}"
+            );
+        }
+        assert!(
+            !line.contains("\x1b["),
+            "ANSI-off policy violated: {line:?}"
+        );
+        let body = journal
+            .then(|| line.find('>').map(|i| &line[i + 1..]))
+            .flatten()
+            .unwrap_or(line);
+        let ts = body.split(' ').next().expect("ts is the first token");
+        assert_eq!(ts.len(), 27, "RFC3339 micros shape: {line:?}");
+        assert!(ts.ends_with('Z'), "UTC timestamp: {line:?}");
+        assert!(
+            body[27..].starts_with("  "),
+            "ts→level separator is exactly two spaces: {line:?}"
+        );
+        assert!(body[29..].starts_with(level), "level word: {line:?}");
+        assert!(
+            body.ends_with(&format!("{target}: {message}")),
+            "target: message tail missing: {line:?}"
+        );
+    }
+
+    #[test]
+    fn init_node_logging_assembly_golden() {
+        use interflow_core::telemetry::build_journal_subscriber;
+        struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct CaptureMW(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureMW {
+            type Writer = CaptureWriter;
+            fn make_writer(&self) -> Self::Writer {
+                CaptureWriter(self.0.clone())
+            }
+        }
+        for journal in [false, true] {
+            let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber = build_journal_subscriber(
+                CaptureMW(capture.clone()),
+                false,
+                journal,
+                tracing_subscriber::EnvFilter::new("info"),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "interflow_cli::runtime", "hello info");
+                tracing::warn!(target: "interflow_cli::runtime", "hello warn");
+            });
+            let bytes = capture.lock().unwrap().clone();
+            let lines: Vec<String> = String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(lines.len(), 2, "one line per event: {lines:?}");
+            assert_plain_shape(
+                &lines[0],
+                journal,
+                "INFO",
+                "interflow_cli::runtime",
+                "hello info",
+            );
+            assert_plain_shape(
+                &lines[1],
+                journal,
+                "WARN",
+                "interflow_cli::runtime",
+                "hello warn",
+            );
+            if journal {
+                assert!(lines[0].starts_with("<6>"), "INFO → 6: {:?}", lines[0]);
+                assert!(lines[1].starts_with("<4>"), "WARN → 4: {:?}", lines[1]);
+            }
+        }
     }
 }

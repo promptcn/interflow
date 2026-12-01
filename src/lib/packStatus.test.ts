@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { DeployPackDto } from "../api";
-import { packDistributeSource, packIdentities, packUpdateAction, packUpdateSource } from "./packStatus";
+import type { DeployPackDto, PackWatchPlaneDto } from "../api";
+import {
+  packDistributeSource,
+  packIdentities,
+  packMovedOn,
+  packUpdateAction,
+  packUpdateSource,
+  packWatchAction,
+} from "./packStatus";
 
 const pack = (over: Partial<DeployPackDto>): DeployPackDto =>
   ({
@@ -196,5 +203,44 @@ describe("action sources — one identity, one resolved directory per intent", (
     const closed = { principal: "p", current: pack({}), window: null };
     expect(packUpdateSource(closed).dir_name).toBe("agent-leo-mesh");
     expect(packDistributeSource(closed).dir_name).toBe("agent-leo-mesh");
+  });
+});
+
+describe("packWatch — a running node against its own directory", () => {
+  const face = (
+    relation: PackWatchPlaneDto["relation"],
+    over: Partial<PackWatchPlaneDto> = {},
+  ): PackWatchPlaneDto =>
+    ({
+      boot_generation: 6,
+      on_disk_generation: 7,
+      relation,
+      changed_at_unix: 1_700_000_000,
+      ...over,
+    }) as PackWatchPlaneDto;
+
+  it("the steady state is no face: the directory holds the boot pack", () => {
+    expect(packMovedOn(null)).toBe(false);
+    expect(packMovedOn(undefined)).toBe(false);
+    expect(packMovedOn(face("same"))).toBe(false);
+    expect(packWatchAction(face("same"))).toBe("none");
+  });
+
+  it("the 2026-11-28 incident: an out-of-band rotate is a newer generation to adopt", () => {
+    // `rotate --out` on the live directory: the node runs gen 6, disk holds gen 7.
+    expect(packMovedOn(face("advanced"))).toBe(true);
+    expect(packWatchAction(face("advanced"))).toBe("apply");
+  });
+
+  it("a same-generation re-render is a move too — only the digest catches it", () => {
+    const rewritten = face("rewritten", { on_disk_generation: 6 });
+    expect(packMovedOn(rewritten)).toBe(true);
+    expect(packWatchAction(rewritten)).toBe("apply");
+  });
+
+  it("a rollback is shown but never offered: no button restarts onto older material", () => {
+    const rolledBack = face("rolled_back", { on_disk_generation: 5 });
+    expect(packMovedOn(rolledBack)).toBe(true);
+    expect(packWatchAction(rolledBack)).toBe("none");
   });
 });

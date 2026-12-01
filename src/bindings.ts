@@ -131,109 +131,12 @@ export const commands = {
 	/**
 	 *  The running hub's operator overview (watermarks + fleet presence and
 	 *  pull convergence) — the Apply-result card and the fleet table's online
-	 *  column. `None` = the manifest names no hub endpoint. Errors (hub
-	 *  unreachable / issuer unreadable) surface as the caller's hint text.
+	 *  column. The dial's VERDICT rides out whole (the same
+	 *  [`HubObservationDto`] vocabulary as `fleet_overview`): an absent
+	 *  picture carries its cause instead of a bare `None`; local failures
+	 *  (manifest unreadable) surface as the caller's hint text.
 	 */
-	deployHubOverview: (manifest: string, issuer: string) => typedError<{
-	/**
-	 *  The answering hub's manifest-declared name (`None` = an older hub
-	 *  that does not self-report).
-	 */
-	hub: string | null,
-	/**  The anti-rollback floor (includes absorbed node watermarks). */
-	floor: number,
-	/**  What the hub actually serves; `None` = this hub cannot report it. */
-	serving: number | null,
-	/**
-	 *  The hub-side capture instant (unix seconds) — the anchor every
-	 *  per-leg recency judgment reads against; `None` = an older hub
-	 *  (recency then stays unjudgeable, never guessed).
-	 */
-	captured_at_unix?: number | null,
-	/**
-	 *  The policy-watch silent threshold in seconds (3× the engine's
-	 *  watch interval), self-reported so clients never hardcode a
-	 *  cadence they do not own.
-	 */
-	policy_silent_after_secs?: number,
-	/**
-	 *  The CRL-poll silent threshold in seconds (3× the renewal loop's
-	 *  poll cadence), self-reported so clients never hardcode a cadence
-	 *  they do not own (same discipline as
-	 *  [`Self::policy_silent_after_secs`]).
-	 */
-	crl_silent_after_secs?: number,
-	/**
-	 *  Unix seconds of THIS hub's own last successful CRL poll (its
-	 *  renewal loop's liveness face, self slot); `None` = an older hub
-	 *  or no renewal loop.
-	 */
-	crl_last_success_unix?: number | null,
-	/**  Failed CRL polls since this hub process started. */
-	crl_failures_total?: number | null,
-	/**
-	 *  The currently-OPEN route breakers (edge gateways; empty on plain
-	 *  mesh hubs) — the hub card's ⚠ chips and the doctor line read this.
-	 */
-	route_breakers_open?: RouteBreakerOpenRowDto[],
-	/**
-	 *  The resident-task watchdog's rows (the armed-assertion face): every
-	 *  long-lived hub task with its cadence anchor and last tick. Empty on
-	 *  older hubs — the assertion is then unjudgeable, never passed.
-	 */
-	watchers?: WatcherFaceRowDto[],
-	/**
-	 *  The silence judgment factor (a row is silent strictly past this
-	 *  multiple of its own interval), self-reported so clients never
-	 *  hardcode a threshold they do not own.
-	 */
-	watcher_silent_factor?: number,
-	/**
-	 *  The proposals queue's watermark face (`None` when nothing is
-	 *  pending or the hub carries no store).
-	 */
-	proposals_pending?: ProposalsPendingDto | null,
-	/**
-	 *  The hub's currently-admitted streams across all agents (`None` on
-	 *  older hubs).
-	 */
-	streams_in_flight_total?: number | null,
-	/**
-	 *  The admission caps the headroom judgments read against (`None` on
-	 *  older hubs).
-	 */
-	stream_limits?: StreamLimitsDto | null,
-	/**
-	 *  The fossil-judgment anchors, self-reported so clients never
-	 *  hardcode thresholds they do not own: a budgeted stream reads
-	 *  fossil quiet past this multiple of its own budget.
-	 */
-	fossil_idle_multiple?: number,
-	/**  The fossil line for streams with NO idle budget (days). */
-	fossil_unbudgeted_days?: number,
-	/**
-	 *  The headroom warn ratio (percent; a scope under this remaining
-	 *  capacity reads tight).
-	 */
-	headroom_warn_pct?: number,
-	/**
-	 *  The credential-expiry face's thresholds, self-reported so clients
-	 *  never hardcode lines they do not own: the offline tier's yellow
-	 *  line (days remaining).
-	 */
-	offline_warn_days?: number,
-	/**  The offline tier's red line (days). */
-	offline_critical_days?: number,
-	/**  The registrar tier's yellow line (percent of the span remaining). */
-	registrar_warn_pct?: number,
-	/**  The registrar tier's red line (percent of the span). */
-	registrar_critical_pct?: number,
-	/**
-	 *  Every registered fleet member with presence and last-pulled
-	 *  watermark.
-	 */
-	agents: HubAgentRowDto[],
-} | null, string>(__TAURI_INVOKE("deploy_hub_overview", { manifest, issuer })),
+	deployHubOverview: (manifest: string, issuer: string) => typedError<HubObservationDto, string>(__TAURI_INVOKE("deploy_hub_overview", { manifest, issuer })),
 	/**
 	 *  Stream pause/resume, hub path (for streams whose source node runs
 	 *  elsewhere): queues the op under a minted control credential. The
@@ -290,6 +193,13 @@ export const commands = {
 	 *  (state carried, `.previous` kept) → restore the start intent.
 	 */
 	deployUpdateNode: (nodeId: string, sourceDir: string) => typedError<UpdatedNodeDto_Serialize, string>(__TAURI_INVOKE("deploy_update_node", { nodeId, sourceDir })),
+	/**
+	 *  Makes a running node adopt the pack now at its directory — the action
+	 *  behind the card's "pack changed on disk" face. Validated first (it must
+	 *  still be this node's pack, and not an older generation); then a stop and
+	 *  a start onto the new content. Idempotent.
+	 */
+	reconcileNode: (nodeId: string) => typedError<UpdatedNodeDto_Serialize, string>(__TAURI_INVOKE("reconcile_node", { nodeId })),
 	/**  Rotates one node's credential (issues the next generation). */
 	deployRotate: (manifest: string, issuer: string, node: string, pack: string | null) => typedError<string[], string>(__TAURI_INVOKE("deploy_rotate", { manifest, issuer, node, pack })),
 	/**
@@ -344,11 +254,18 @@ export const commands = {
 	 *  as one. The shell shows each once; the dismissal key (`id`, tied to the
 	 *  format epoch) makes each era notify exactly once.
 	 */
-	guiStartupNotices: () => typedError<StartupNoticeDto[], string>(__TAURI_INVOKE("gui_startup_notices")),
+	guiStartupNotices: () => typedError<StartupNoticeDto_Serialize[], string>(__TAURI_INVOKE("gui_startup_notices")),
 	/**
 	 *  Lists the deployments under `~/interflow-deployments` (name-sorted). A
 	 *  missing root is an empty list — the first-run onboarding entry, not an
 	 *  error.
+	 * 
+	 *  Each row carries its machine role. The disk-floor reading comes from
+	 *  discovery itself; the observation face sits ABOVE it: when the machine's
+	 *  recorded hub verdict (the watcher's last cycle, the fleet's last pull)
+	 *  against THIS folder says trust-mismatch, the row is stranded no matter
+	 *  what it carries on disk — reading the record costs no dial, so hub
+	 *  latency still cannot hold the local view hostage.
 	 */
 	deploymentList: () => typedError<DeploymentDto[], string>(__TAURI_INVOKE("deployment_list")),
 	/**
@@ -367,6 +284,12 @@ export const commands = {
 	out_path: string,
 	has_issuer: boolean,
 	has_dist: boolean,
+	/**
+	 *  What this folder is on this machine (the composed reading: disk
+	 *  shape, observation-stranded override applied — see
+	 *  `deployment_list`).
+	 */
+	role: DeploymentRoleDto,
 } | null, string>(__TAURI_INVOKE("deployment_current")),
 	/**
 	 *  Opens (and persists) the current deployment. The folder must be a
@@ -374,6 +297,23 @@ export const commands = {
 	 *  user's language.
 	 */
 	deploymentSetCurrent: (root: string) => typedError<DeploymentDto, string>(__TAURI_INVOKE("deployment_set_current", { root })),
+	/**
+	 *  Forgets this machine's copy of one deployment — the open/import
+	 *  inverse the list never had: the folder is ARCHIVED (never deleted) as
+	 *  `.retired-<name>-<timestamp>` beside itself by the shared core
+	 *  (`interflow-cli deployment forget` drives the same function), so
+	 *  regret is moving it back. When the copy is the OPEN scope, the close
+	 *  is part of the same action — the tree's watcher stopped with its
+	 *  in-flight cycle joined (the rename needs a handle-free tree on
+	 *  Windows), remembered current cleared, tray refreshed. Failures are
+	 *  TYPED verdicts carrying their prescriptions ([`ForgetErrorDto`]: a
+	 *  locked tree names retry and the manual `.retired-` rename), never a
+	 *  bare io error. Sealed imports, managed packs and running nodes are
+	 *  untouched by construction (the core moves one folder).
+	 *  ((internal design notes) §3a;
+	 *  (internal design notes))
+	 */
+	deploymentForget: (root: string, allowOperator: boolean) => typedError<DeploymentForgetDto, ForgetErrorDto>(__TAURI_INVOKE("deployment_forget", { root, allowOperator })),
 	/**
 	 *  The deployment-scoped composed read model — ONE round trip backing the
 	 *  总览/流/服务 views: declared state + change classification + (when
@@ -396,11 +336,17 @@ export const commands = {
 	 *  Starts the deployment's hub floor watcher — the background task that
 	 *  holds one blocking watch on the hub's floor version and emits
 	 *  `hub-floor` on every advance (the fleet read model's invalidation
-	 *  signal; see `hub_watch`). Pre-empts any previous watcher, so a
-	 *  deployment switch never leaves the old hub's task running.
+	 *  signal; see `hub_watch`). Pre-empts any previous watcher THROUGH the
+	 *  stop contract (abort + budgeted join, restore on timeout), so a
+	 *  deployment switch never leaves the old hub's task running — and never
+	 *  leaves an unaccounted cycle holding files open in a tree a later
+	 *  forget might rename.
 	 */
 	hubFloorWatchStart: (manifest: string, issuer: string) => typedError<null, string>(__TAURI_INVOKE("hub_floor_watch_start", { manifest, issuer })),
-	/**  Stops the hub floor watcher (deployment close). Idempotent. */
+	/**
+	 *  Stops the hub floor watcher (deployment close) through the stop
+	 *  contract — abort + budgeted join, restore on timeout. Idempotent.
+	 */
 	hubFloorWatchStop: () => typedError<null, string>(__TAURI_INVOKE("hub_floor_watch_stop")),
 };
 
@@ -414,6 +360,7 @@ export const events = {
 	meshPeers: makeEvent<MeshPeersEvent>("mesh-peers"),
 	meshProposals: makeEvent<MeshProposalsEvent>("mesh-proposals"),
 	nodeState: makeEvent<NodeStateEvent_Deserialize>("node-state"),
+	packWatch: makeEvent<PackWatchEvent>("pack-watch"),
 	policyPlane: makeEvent<PolicyPlaneEvent>("policy-plane"),
 };
 
@@ -474,6 +421,13 @@ export type ApplyReportDto = {
 	 *  generation it confirmed.
 	 */
 	generation: number,
+	/**
+	 *  The nginx fragments the front proxy serves changed in the dist tree,
+	 *  and nothing delivers them but the operator: the publish card states
+	 *  the copy + reload as an open step. Always false outside the
+	 *  frontend-proxy topology.
+	 */
+	front_proxy_handoff: boolean,
 };
 
 /**
@@ -517,10 +471,11 @@ export type ChangeStateDto =
 { kind: "identity_edits_pending" } | 
 /**
  *  The declaration is unchanged but the rendered pack tree is not
- *  "applied" — a retired pack format, or an embedded CRL snapshot
- *  predating the issuer's deny list. The next apply re-renders every
- *  pack and publishes a new generation above the watermarks; local
- *  nodes restart per their captured intent.
+ *  "applied" — a retired pack format, an embedded CRL snapshot
+ *  predating the issuer's deny list, or a baked role / trust scope the
+ *  declaration no longer gives the node. The next apply re-renders
+ *  every pack and publishes a new generation above the watermarks;
+ *  local nodes restart per their captured intent.
  */
 { kind: "pack_tree_stale" } | 
 /**
@@ -701,6 +656,28 @@ export type DeploymentDto = {
 	out_path: string,
 	has_issuer: boolean,
 	has_dist: boolean,
+	/**
+	 *  What this folder is on this machine (the composed reading: disk
+	 *  shape, observation-stranded override applied — see
+	 *  `deployment_list`).
+	 */
+	role: DeploymentRoleDto,
+};
+
+/**
+ *  `deployment_forget` result: where the copy went and whether the open
+ *  scope just closed with it — the narrative the shell states plainly
+ *  (archive location, regret = move it back).
+ */
+export type DeploymentForgetDto = {
+	name: string,
+	/**  The archive folder (`.retired-<name>-<timestamp>` beside the copy). */
+	archived_to: string,
+	/**
+	 *  The forgotten copy WAS the open scope — its close rode the forget
+	 *  (watcher aborted, remembered current cleared).
+	 */
+	was_current: boolean,
 };
 
 /**  The deployment a node/pack belongs to — the new IA's navigation anchor. */
@@ -710,6 +687,27 @@ export type DeploymentRefDto = {
 	/**  The deployment folder's absolute path. */
 	root: string,
 };
+
+/**
+ *  What a deployment folder IS on this machine — the axis the list was
+ *  missing (2026-11-14): the same folder shape is the realm's source
+ *  original on the operator machine, dead weight on a participant, a
+ *  poison copy on a stranded machine. The wire tags are the product
+ *  vocabulary (never localized, never overridable).
+ */
+export type DeploymentRoleDto = 
+/**
+ *  Issuer store with a configured backup — plausibly the realm's
+ *  source original; forgetting it is an escalated action.
+ */
+"operator" | 
+/**  Packs but no issuer — a participant's copy. */
+"participant" | 
+/**
+ *  Everything else issuer-less, or named so by the observation face
+ *  (a recorded trust-mismatch strands any shape).
+ */
+"stranded";
 
 /**
  *  One structured manifest edit — the Form view's whole submission
@@ -787,10 +785,10 @@ export type FleetDto_Deserialize = {
 	summary: ManifestSummaryDto,
 	change_state: ChangeStateDto,
 	/**
-	 *  The hub's operator overview; `None` = not requested or unreachable
-	 *  (the caller decides whether to dial — `include_hub`).
+	 *  The hub observation dial's verdict (see [`HubObservationDto`]) —
+	 *  never a bare `None`: absent pictures carry their cause.
 	 */
-	hub: HubOverviewDto | null,
+	hub: HubObservationDto,
 	/**
 	 *  One row per DECLARED node (manifest truth): agents, hubs,
 	 *  ingresses.
@@ -825,10 +823,10 @@ export type FleetDto_Serialize = {
 	summary: ManifestSummaryDto,
 	change_state: ChangeStateDto,
 	/**
-	 *  The hub's operator overview; `None` = not requested or unreachable
-	 *  (the caller decides whether to dial — `include_hub`).
+	 *  The hub observation dial's verdict (see [`HubObservationDto`]) —
+	 *  never a bare `None`: absent pictures carry their cause.
 	 */
-	hub: HubOverviewDto | null,
+	hub: HubObservationDto,
 	/**
 	 *  One row per DECLARED node (manifest truth): agents, hubs,
 	 *  ingresses.
@@ -885,6 +883,43 @@ export type FleetNodeDto_Serialize = {
 	 */
 	remote: RemoteFaceDto | null,
 };
+
+/**
+ *  `deployment_forget`'s error face: a typed kind plus the fully
+ *  authored, already-localized message (cause + prescription in the
+ *  user's language) and the retryability the kind implies.
+ */
+export type ForgetErrorDto = {
+	kind: ForgetErrorKindDto,
+	message: string,
+	/**  Whether re-invoking can succeed — the Retry button's contract. */
+	retryable: boolean,
+};
+
+/**
+ *  The forget failure's cause class — the machine-readable half of the
+ *  verdict-and-prescription pair. The frontend never guesses from
+ *  message text: the class says which prescriptions apply (retry lives
+ *  exactly on the retryable kinds, never on a guard refusal).
+ */
+export type ForgetErrorKindDto = 
+/**
+ *  The archive rename was refused — another process holds the tree
+ *  open (an AV/sync scan, an in-flight observation cycle).
+ */
+"TreeLocked" | 
+/**
+ *  The deployment's own observation loop did not quiet down within
+ *  its stop budget; nothing was moved.
+ */
+"WatchQuiesce" | 
+/**
+ *  A guard refusal (not a deployment, operator tree without the
+ *  explicit confirm) — retrying cannot change the answer.
+ */
+"Refused" | 
+/**  Anything else (the bare io/engine chain, message verbatim). */
+"Other";
 
 /**
  *  The GUI's interface language (wire form of `gui_prefs::Lang`; English
@@ -1010,6 +1045,49 @@ export type HubFloorEvent = {
 	 */
 	version: number,
 };
+
+/**
+ *  The hub observation dial's VERDICT — the banner's vocabulary: one
+ *  cause, one sentence, one operator action (2026-11-13
+ *  gui-hub-observation-dead-trust-anchor backlog: the old `None` said
+ *  "unreachable" for three different causes, and home-win spent nine days
+ *  reading it while the hub was healthy). `Reached` carries the overview
+ *  itself; every other variant names WHY there is no picture.
+ * 
+ *  The size skew (`Reached` alone carries the overview) is deliberate:
+ *  this enum crosses IPC, never a hot loop — no boxing indirection.
+ */
+export type HubObservationDto = 
+/**  The caller did not ask for the hub dial (`include_hub = false`). */
+{ kind: "not_requested" } | 
+/**
+ *  The manifest names no hub endpoint — nothing to observe, not
+ *  degraded.
+ */
+{ kind: "not_declared" } | 
+/**
+ *  This machine holds no issuer material (agent-only machines import
+ *  a node pack; node-mode observation works without it). Nothing was
+ *  minted — the dial never bootstraps realm material.
+ */
+{ kind: "never_configured" } | 
+/**
+ *  Issuer material is present but incomplete or unloadable — restore
+ *  from backup or re-import the pack.
+ */
+{ kind: "material_unusable" } | 
+/**
+ *  This machine's trust anchor does not verify the hub (or the hub
+ *  declined this machine's credential) — re-import the current pack
+ *  or switch to node mode.
+ */
+{ kind: "trust_mismatch" } | 
+/**  The hub did not answer the dial — check the hub node or the path. */
+{ kind: "unreachable" } | 
+/**  One answered overview. */
+{ kind: "reached"; 
+/**  The hub's operator overview. */
+overview: HubOverviewDto };
 
 /**
  *  The running hub's operator overview: watermarks plus the fleet's
@@ -1319,12 +1397,12 @@ export type LocalFaceDto_Serialize = {
 export type LocalNodeRefDto = {
 	id: string,
 	name: string,
-	/**  Generation of the pack currently in place. */
-	generation: number,
 	/**
-	 *  Content digest of the pack currently in place (display cache from
-	 *  the node spec, refreshed at every GUI start and every update).
+	 *  Generation of the pack the node is on (what its engine booted on,
+	 *  else what is installed at its directory).
 	 */
+	generation: number,
+	/**  Content digest of that pack, read from the pack itself. */
 	digest: string,
 };
 
@@ -1410,6 +1488,11 @@ export type ManifestSummaryDto = {
 	agents: AgentSummaryDto[],
 	ingress: IngressNodeDto[],
 	routes: RouteDto[],
+	/**
+	 *  The ceiling a route that declares no `max_body_size` renders — the
+	 *  renderer's own constant, so a hint can never disagree with the vhost.
+	 */
+	default_max_body_size: string,
 	hubs: HubDto[],
 	issues: string[],
 };
@@ -1597,8 +1680,19 @@ export type NodeInfo_Deserialize = {
 	mesh_egress_rules: MeshEgressRuleDto[],
 	/**  Public/control listener the pack declares (hub/ingress). */
 	listen: string | null,
-	/**  Rotation generation of the pack (display cache for update hints). */
+	/**
+	 *  Rotation generation of the pack this node is on — what its engine
+	 *  booted on while that runs, else what is installed at its directory.
+	 *  Derived on every read from the pack itself (the commands layer merges
+	 *  it): there is no cached copy to go stale.
+	 */
 	generation: number,
+	/**
+	 *  The pack-watch plane (running nodes): the directory against the pack
+	 *  the engine started on. `None` for stopped nodes — a node that is not
+	 *  running cannot be behind its disk.
+	 */
+	pack: PackWatchPlaneDto | null,
 	/**
 	 *  Leaf-credential health (earliest active expiry, phased). `None`
 	 *  when the pack has no active credential set. Color-code `phase`:
@@ -1702,8 +1796,19 @@ export type NodeInfo_Serialize = {
 	mesh_egress_rules: MeshEgressRuleDto[],
 	/**  Public/control listener the pack declares (hub/ingress). */
 	listen: string | null,
-	/**  Rotation generation of the pack (display cache for update hints). */
+	/**
+	 *  Rotation generation of the pack this node is on — what its engine
+	 *  booted on while that runs, else what is installed at its directory.
+	 *  Derived on every read from the pack itself (the commands layer merges
+	 *  it): there is no cached copy to go stale.
+	 */
 	generation: number,
+	/**
+	 *  The pack-watch plane (running nodes): the directory against the pack
+	 *  the engine started on. `None` for stopped nodes — a node that is not
+	 *  running cannot be behind its disk.
+	 */
+	pack: PackWatchPlaneDto | null,
 	/**
 	 *  Leaf-credential health (earliest active expiry, phased). `None`
 	 *  when the pack has no active credential set. Color-code `phase`:
@@ -1894,6 +1999,60 @@ export type PackInspection = {
 	credential: CredentialHealthDto | null,
 };
 
+/**
+ *  How a running node's pack directory relates to the pack its engine
+ *  started on — the lifecycle loop's one comparison, as a value.
+ */
+export type PackRelationDto = 
+/**  The directory holds the pack the node started on. */
+"same" | 
+/**  A newer generation: a restart adopts it. */
+"advanced" | 
+/**
+ *  The same generation, re-rendered (a re-applied manifest): a restart
+ *  adopts it too — only the digest catches this move.
+ */
+"rewritten" | 
+/**
+ *  An older generation: the node keeps what it runs; a restart onto it
+ *  is refused (rollbacks are typed, in the CLI).
+ */
+"rolled_back";
+
+/**
+ *  `pack-watch` event payload: a running node's pack-watch level moved
+ *  (lifecycle loop → ticking forwarder → here). The node card's "pack
+ *  changed on disk" face patches its node's `pack` field from these pushes
+ *  — `list_nodes` remains the on-demand/baseline read of the same values
+ *  (same push-not-poll contract as [`MeshCrlEvent`]).
+ */
+export type PackWatchEvent = {
+	id: string,
+	plane: PackWatchPlaneDto,
+};
+
+/**
+ *  The pack-watch plane of one running node: what its directory holds
+ *  against the pack its engine started on. `relation != "same"` means the
+ *  node is behind its own disk — an out-of-band rotate, a full-render
+ *  apply — and adopting it is a restart (the card's Apply action).
+ */
+export type PackWatchPlaneDto = {
+	/**  Generation the node started on. */
+	boot_generation: number,
+	/**
+	 *  Generation on disk at the loop's last pass (`0` = the directory did
+	 *  not read as a pack).
+	 */
+	on_disk_generation: number,
+	relation: PackRelationDto,
+	/**
+	 *  Unix seconds of the moment the relation last moved (`0` = it never
+	 *  did in this run).
+	 */
+	changed_at_unix: number,
+};
+
 /**  One peer as the node's peer watcher reads it. */
 export type PeerStatusDto = {
 	/**  Qualified peer id (`tenant/agent`). */
@@ -1950,6 +2109,11 @@ export type PolicyPlaneDto = {
 	 *  `None` = never polled / the hub did not report / node not running.
 	 */
 	hub_generation: number | null,
+	/**
+	 *  A bundle in `state/policy` was rejected (older than the embedded
+	 *  snapshot, or unverifiable) — the embedded snapshot serves.
+	 */
+	rejected: boolean,
 	/**
 	 *  The control-plane pull channel's own health while the node runs;
 	 *  `None` = the node is stopped.
@@ -2182,12 +2346,23 @@ export type RouteBreakerOpenRowDto = {
 export type RouteDto = {
 	host: string,
 	service: string,
+	/**
+	 *  The route's declared request-body ceiling, canonically spelled
+	 *  (`"25m"`). `None` = the front proxy renders
+	 *  [`ManifestSummaryDto::default_max_body_size`].
+	 */
+	max_body_size: string | null,
 };
 
 /**  One public route. */
 export type RouteEditDto = {
 	host: string,
 	service: string,
+	/**
+	 *  The route's request-body ceiling as typed (`"25m"`); `null` or blank
+	 *  leaves the renderer's default.
+	 */
+	max_body_size: string | null,
 };
 
 /**
@@ -2271,11 +2446,46 @@ export type ServiceFaceDto = {
  *  One startup notice: a known retirement this build narrates instead of
  *  silently absorbing. `id` is the stable dismissal key — tied to the
  *  format epoch whose retirement produced the notice, so each era
- *  notifies exactly once per machine.
+ *  notifies exactly once per machine. `detail` carries the event's
+ *  subject when the id alone does not name it (a retired deployment's
+ *  name).
  */
-export type StartupNoticeDto = {
+export type StartupNoticeDto = StartupNoticeDto_Serialize | StartupNoticeDto_Deserialize;
+
+/**
+ *  One startup notice: a known retirement this build narrates instead of
+ *  silently absorbing. `id` is the stable dismissal key — tied to the
+ *  format epoch whose retirement produced the notice, so each era
+ *  notifies exactly once per machine. `detail` carries the event's
+ *  subject when the id alone does not name it (a retired deployment's
+ *  name).
+ */
+export type StartupNoticeDto_Deserialize = {
 	id: string,
 	kind: StartupNoticeKindDto,
+	/**
+	 *  The event's subject (e.g. the forgotten deployment's name); absent
+	 *  when the kind says it all.
+	 */
+	detail: string | null,
+};
+
+/**
+ *  One startup notice: a known retirement this build narrates instead of
+ *  silently absorbing. `id` is the stable dismissal key — tied to the
+ *  format epoch whose retirement produced the notice, so each era
+ *  notifies exactly once per machine. `detail` carries the event's
+ *  subject when the id alone does not name it (a retired deployment's
+ *  name).
+ */
+export type StartupNoticeDto_Serialize = {
+	id: string,
+	kind: StartupNoticeKindDto,
+	/**
+	 *  The event's subject (e.g. the forgotten deployment's name); absent
+	 *  when the kind says it all.
+	 */
+	detail?: string | null,
 };
 
 /**
@@ -2293,7 +2503,14 @@ export type StartupNoticeKindDto =
  *  retired by an upgrade or moved; open a current one or import a node
  *  pack.
  */
-"deployment_gone";
+"deployment_gone" | 
+/**
+ *  A deployment copy this machine FORGOT (`deployment forget`): the
+ *  `.retired-*` archive is still on disk — regret is moving it back.
+ *  The dismissal key is the archive's own name (the event), never a
+ *  format epoch.
+ */
+"deployment_retired";
 
 /**
  *  One mesh stream (the 流 view's row): a cross-machine pairing object —

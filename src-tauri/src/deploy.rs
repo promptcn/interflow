@@ -196,8 +196,8 @@ mod tests {
     /// (`<pack>.previous`) and staging dirs (dot-prefixed) never list;
     /// one unreadable pack dir is skipped with a warning instead of
     /// failing the whole tree.
-    #[test]
-    fn list_packs_skips_backups_staging_and_unreadable_children() {
+    #[tokio::test]
+    async fn list_packs_skips_backups_staging_and_unreadable_children() {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("interflow.toml");
         std::fs::write(
@@ -226,6 +226,7 @@ mod tests {
             },
             false,
         )
+        .await
         .expect("apply");
 
         let packs_dir = out.join("packs");
@@ -255,8 +256,8 @@ mod tests {
     /// identity's base pack is not — the badge must survive staging
     /// directories accumulating beside the base pack, which is exactly the
     /// scene the 2026-10-14 backlog filed.
-    #[test]
-    fn list_packs_flags_rotate_staging_directories() {
+    #[tokio::test]
+    async fn list_packs_flags_rotate_staging_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("interflow.toml");
         std::fs::write(
@@ -285,6 +286,7 @@ mod tests {
             },
             false,
         )
+        .await
         .expect("apply");
         interflow_cli::plan::rotate(
             &manifest,
@@ -317,8 +319,8 @@ mod tests {
 
     /// The template → apply → list_packs loop over a temp deployment: the
     /// same plan code the CLI runs, exercised end to end.
-    #[test]
-    fn template_validate_apply_lists_packs() {
+    #[tokio::test]
+    async fn template_validate_apply_lists_packs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("interflow.toml");
         let text = interflow_cli::plan::setup_template(
@@ -348,6 +350,7 @@ mod tests {
             },
             false,
         )
+        .await
         .expect("applies");
         assert_eq!(apply_report.generation, 1);
         assert!(
@@ -363,8 +366,8 @@ mod tests {
         assert!(packs.iter().all(|p| p.generation == 1));
     }
 
-    #[test]
-    fn sealed_import_round_trips_through_the_managed_root() {
+    #[tokio::test]
+    async fn sealed_import_round_trips_through_the_managed_root() {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("interflow.toml");
         std::fs::write(
@@ -394,6 +397,7 @@ mod tests {
             },
             false,
         )
+        .await
         .expect("apply");
 
         let sealed = dir.path().join("agent.iflowpack");
@@ -415,8 +419,8 @@ mod tests {
         assert!(node::inspect_pack(&report.installed_to).is_ok());
     }
 
-    #[test]
-    fn list_packs_accepts_bare_pack_dir_and_packs_root() {
+    #[tokio::test]
+    async fn list_packs_accepts_bare_pack_dir_and_packs_root() {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("interflow.toml");
         std::fs::write(
@@ -446,6 +450,7 @@ mod tests {
             },
             false,
         )
+        .await
         .expect("apply");
 
         // The primary dist shape.

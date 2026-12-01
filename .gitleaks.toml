@@ -10,10 +10,18 @@ title = "interflow gitleaks config"
 useDefault = true
 
 [allowlist]
-description = "opaque-token test/doc fixtures (fake data-plane tokens); target/ is the export-time bindings-regeneration build cache (gitignored, toolchain-written binaries trip heuristics)"
+description = "opaque-token test/doc fixtures (fake data-plane tokens); target/ is the export-time bindings-regeneration build cache (gitignored, toolchain-written binaries trip heuristics); plus one expect-message whose prose reads like a key assignment"
 paths = [
     '''crates/core/src/tunnel/negotiation\.rs''',
     '''crates/mesh/tests/e2e_data_plane_stall\.rs''',
     '''crates/mesh/tests/e2e_request_establish_timeout\.rs''',
     '''target/''',
+]
+# An `.expect(..)` message in the sealed envelope — "file key is 32 bytes,
+# ChaCha20-Poly1305's key size" — trips the generic-api-key heuristic, which
+# captures the cipher's name as the "secret". Allowlist regexes match the
+# captured secret, so the entry is that name and nothing else: a real
+# secret on the same line, or any other capture, still fires.
+regexes = [
+    '''^ChaCha20-Poly1305$''',
 ]

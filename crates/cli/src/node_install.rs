@@ -10,10 +10,11 @@
 //! - first run  — creates the layout, installs the pack, enables + starts
 //!   the unit (systemd's `Type=notify` start job blocks until the engine
 //!   itself signals `READY=1`, or fails after `TimeoutStartSec`);
-//! - re-run     — swaps in the new pack (previous install moves to
-//!   `<kind>-<node>.previous`), restarts, same readiness contract;
-//!   installing moves FORWARD only — a lower generation is refused
-//!   unless `--allow-downgrade` names the rollback explicitly;
+//! - re-run     — stops the unit, swaps in the new pack through the publish
+//!   primitive (previous install moves to `<kind>-<node>.previous`),
+//!   starts it again, same readiness contract; installing moves FORWARD
+//!   only — a lower generation is refused unless `--allow-downgrade` names
+//!   the rollback explicitly;
 //! - user/group creation never duplicates (same guard as `install.sh`).
 //!
 //! There is deliberately no readiness probing here: the engines state their
@@ -29,7 +30,91 @@
 use crate::render;
 use interflow_identity::pack::CredentialPack;
 use interflow_identity::pack::PackKind;
+use interflow_identity::pack::publish::{self, BackupPolicy, Ownership};
 use std::path::{Path, PathBuf};
+
+/// The unit-management boundary install and retire run against.
+///
+/// Production resolves [`RealSystemctl`]; tests inject a recording fake to
+/// assert the ORDER contracts the report face cannot see: an active unit
+/// is stopped BEFORE the pack is swapped and started AFTER it, a failed
+/// publish brings the stopped unit back before reporting, and the
+/// ownership lookup happens before anything is stopped at all (a lookup
+/// failure leaves the machine exactly as it was).
+pub trait ServiceControl {
+    /// Whether this host manages units for this layout. Production: the
+    /// system layout on a systemd box (`systemctl --version` answers).
+    /// An injected fake answers for itself, so a `--root` layout can
+    /// walk the full service path in tests.
+    fn manages(&self, system_layout: bool) -> bool;
+    /// Whether the unit is currently active (the stop-precondition).
+    fn is_active(&self, unit: &str) -> bool;
+    fn stop(&self, unit: &str) -> interflow_core::error::Result<()>;
+    fn start(&self, unit: &str) -> interflow_core::error::Result<()>;
+    fn restart(&self, unit: &str) -> interflow_core::error::Result<()>;
+    fn daemon_reload(&self) -> interflow_core::error::Result<()>;
+    fn enable_now(&self, unit: &str) -> interflow_core::error::Result<()>;
+    fn disable_now(&self, unit: &str) -> interflow_core::error::Result<()>;
+    /// Resolves the service user the published tree belongs to:
+    /// `id -u`/`id -g` on the system layout, [`Ownership::Caller`]
+    /// otherwise. Runs BEFORE anything is stopped or swapped — a lookup
+    /// failure must leave the machine untouched.
+    fn resolve_owner(
+        &self,
+        system_layout: bool,
+        user: &str,
+    ) -> interflow_core::error::Result<Ownership>;
+}
+
+/// The production [`ServiceControl`]: real `systemctl` invocations.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealSystemctl;
+
+impl ServiceControl for RealSystemctl {
+    fn manages(&self, system_layout: bool) -> bool {
+        system_layout && systemctl_available()
+    }
+
+    fn is_active(&self, unit: &str) -> bool {
+        systemctl(&["is-active", "--quiet", unit]).is_ok()
+    }
+
+    fn stop(&self, unit: &str) -> interflow_core::error::Result<()> {
+        systemctl(&["stop", unit])
+    }
+
+    fn start(&self, unit: &str) -> interflow_core::error::Result<()> {
+        systemctl(&["start", unit])
+    }
+
+    fn restart(&self, unit: &str) -> interflow_core::error::Result<()> {
+        systemctl(&["restart", unit])
+    }
+
+    fn daemon_reload(&self) -> interflow_core::error::Result<()> {
+        systemctl(&["daemon-reload"])
+    }
+
+    fn enable_now(&self, unit: &str) -> interflow_core::error::Result<()> {
+        systemctl(&["enable", "--now", unit])
+    }
+
+    fn disable_now(&self, unit: &str) -> interflow_core::error::Result<()> {
+        systemctl(&["disable", "--now", unit])
+    }
+
+    fn resolve_owner(
+        &self,
+        system_layout: bool,
+        user: &str,
+    ) -> interflow_core::error::Result<Ownership> {
+        if system_layout {
+            service_owner(user)
+        } else {
+            Ok(Ownership::Caller)
+        }
+    }
+}
 
 /// Options for [`install`].
 pub struct NodeInstall {
@@ -42,12 +127,104 @@ pub struct NodeInstall {
     /// Passphrase for sealed sources (env `INTERFLOW_PACK_PASSPHRASE`).
     pub passphrase: Option<String>,
     /// Restart OTHER units found still running a replaced engine binary
-    /// (the cross-unit disk-swap detection's kill switch). Without it the
-    /// findings are reported with the exact restart commands instead.
+    /// (the cross-unit disk-swap detection). The DEFAULT since
+    /// 2026-11-29: a unit on a swapped disk has no reason to keep
+    /// running the old bytes — every A1 finding since the detection's
+    /// first deployment was acted on, none was deliberately kept.
+    /// `--no-restart-units` is the explicit opt-out.
     pub restart_stale_units: bool,
     /// Allow installing a pack whose generation is LOWER than the target's
     /// current install — the deliberate, typed rollback path.
     pub allow_downgrade: bool,
+}
+
+/// The engine's own boot narration, read back from the unit journal.
+///
+/// The install's closing output carries the same-batch machine evidence
+/// (`build=`/`watermark=`) the operator used to grep for: the
+/// watcher-armed line trails `Type=notify` ready by up to one watch
+/// interval (10 s default), so an immediate manual grep missed it every
+/// time (mesh 档 §10.24 lesson ⑤).
+#[derive(Debug, Default, Clone)]
+pub struct EngineBootFace {
+    /// `serving policy gen N (from …)` — logged before ready returns.
+    pub serving_line: Option<String>,
+    /// `… watcher armed … build=… watermark=…` — the first tick, up to
+    /// [`ENGINE_BOOT_WAIT`] after start.
+    pub watcher_line: Option<String>,
+}
+
+/// How long install waits for the watcher's first tick before settling
+/// for the "check later" hint (the watch interval is 10 s; 15 is the
+/// comfortable margin).
+const ENGINE_BOOT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Reads the unit journal since `since_unix` and extracts the two boot
+/// narration lines. Polls until the watcher line lands or the deadline
+/// passes; a journal that cannot be read at all (no journalctl, no
+/// journald — containers, tests) degrades immediately to empty. A wait
+/// that times out is a hint on the report, never an install failure: the
+/// readiness contract is systemd's, this is narration.
+fn await_engine_boot_lines(unit: &str, since_unix: i64) -> EngineBootFace {
+    let mut face = EngineBootFace::default();
+    let deadline = std::time::Instant::now() + ENGINE_BOOT_WAIT;
+    loop {
+        // No readable journal on this box: the narration face is
+        // simply absent — nothing to wait for.
+        if !for_each_journal_line_since(unit, since_unix, |line| {
+            classify_boot_line(line.trim(), &mut face);
+        }) {
+            return face;
+        }
+        if face.watcher_line.is_some() || std::time::Instant::now() >= deadline {
+            return face;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// One journal line's contribution to the boot face. The markers are the
+/// engines' own vocabulary (`serving policy gen N (from …)` before ready;
+/// `… watcher armed … build=…` on the first tick — hub, agent and edge
+/// all use it), so the restatement needs no per-engine knowledge.
+fn classify_boot_line(line: &str, face: &mut EngineBootFace) {
+    if face.serving_line.is_none() && line.contains("serving policy gen") {
+        face.serving_line = Some(line.to_owned());
+    }
+    if face.watcher_line.is_none() && line.contains("watcher armed") && line.contains("build=") {
+        face.watcher_line = Some(line.to_owned());
+    }
+}
+
+/// `journalctl -u <unit> -o cat --since @<unix>` streamed into `sink`
+/// line by line. `false` means journalctl itself cannot answer — no
+/// journalctl, no journald (containers, tests). Streaming through the
+/// shared source keeps the never-hold-the-journal invariant here too
+fn for_each_journal_line_since(unit: &str, since_unix: i64, mut sink: impl FnMut(&str)) -> bool {
+    use std::io::BufRead as _;
+    let since = u64::try_from(since_unix).unwrap_or(0);
+    let Ok(mut stream) = crate::journal_source::JournalStream::spawn(
+        &[unit.to_owned()],
+        crate::journal_source::JournalFormat::Cat,
+        Some(since),
+    ) else {
+        return false;
+    };
+    let mut guarded = crate::journal_source::GuardedReader::new(
+        stream.stdout(),
+        crate::journal_source::DEFAULT_MAX_JOURNAL_BYTES,
+    );
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // A guard trip or IO failure only truncates narration — the
+        // readiness contract is systemd's, this is color.
+        match guarded.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => sink(line.trim_end_matches(['\n', '\r'])),
+        }
+    }
+    stream.finish().is_ok()
 }
 
 /// What one install run did — printed by the CLI, asserted by tests.
@@ -61,6 +238,9 @@ pub struct InstallReport {
     /// The unit was started/restarted through systemd this run (with
     /// `Type=notify`, a successful start already implies READY=1).
     pub service_started: bool,
+    /// The engine's boot narration face ([`EngineBootFace`]) — present on
+    /// managed system layouts, empty elsewhere.
+    pub boot: EngineBootFace,
     /// Engine processes found still running a replaced binary AFTER this
     /// install's own unit was restarted (the 换盘不换进程 cross-unit
     /// detection; system layout on Linux, empty elsewhere). This own unit
@@ -83,7 +263,17 @@ impl NodeInstall {
 
 /// Installs the pack described by `opts` onto this machine.
 pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallReport> {
+    install_with(opts, &RealSystemctl)
+}
+
+/// [`install`] against an injected [`ServiceControl`] — the test seam for
+/// the order contracts (see the trait docs).
+pub fn install_with(
+    opts: &NodeInstall,
+    svc: &dyn ServiceControl,
+) -> interflow_core::error::Result<InstallReport> {
     let system_target = opts.system_target();
+    let install_started_unix = interflow_identity::expiry::now_unix();
     if system_target && !running_as_root() {
         return Err(interflow_core::error::InterflowError::config(
             "installing into system paths requires root — re-run with sudo, or pass \
@@ -93,16 +283,12 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
     let packs_root = opts.root.join("packs");
     std::fs::create_dir_all(&packs_root)?;
 
-    // Stage the pack under the install root so the final swap is an atomic
-    // Stage the pack under the install root so the final swap is an atomic
-    // same-filesystem rename. The staged copy also tells us who we are
-    // installing (kind/node derive the unit and the target name).
-    let staging = packs_root.join(format!(".staging-install-{}", std::process::id()));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    let staged_path = staging.join("pack");
-    let pack = stage_pack(&opts.pack, &staged_path, opts.passphrase.as_deref())?;
+    // Stage the pack under the install root through the publish primitive:
+    // the final swap is a validated rename on the same filesystem, and the
+    // staged copy also tells us who we are installing (kind/node derive the
+    // unit and the target name).
+    let staging = publish::stage_in(&packs_root).map_err(crate::runtime::pack_error)?;
+    let pack = stage_pack(&opts.pack, staging.path(), opts.passphrase.as_deref())?;
     let kind = pack.metadata.kind;
     let node = pack.metadata.node.clone();
     let source_generation = pack.metadata.generation;
@@ -119,12 +305,9 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
         ensure_engine_binary_in(Path::new(render::ENGINE_BIN_DIR), kind, mesh_role)?;
     }
 
-    // Swap in: existing install becomes `<kind>-<node>.previous`.
-    // An upgrade carries the node-local `state/` over (the hub's serving
-    // lineage among it — the 2026-10-07 serving-reset bug: with
-    // preserve_state=false every `node install` re-run dropped a gen-8
-    // state lineage into `.previous` and the hub came back serving the
-    // pack's embedded gen 1); a fresh install has nothing to carry.
+    // An upgrade carries the node-local lineage over (the publish primitive
+    // copies `state/` and the audit ledger from the current install); a
+    // fresh install has nothing to carry.
     let target = packs_root.join(format!("{}-{node}", kind.as_str()));
     let upgraded = target.exists();
     // Installing moves forward only: a strict downgrade would put older —
@@ -147,14 +330,48 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
             target.display()
         )));
     }
-    commit_staged(&staging, &staged_path, &target, upgraded)?;
-    if system_target {
-        chown_tree(&target, &opts.user)?;
+
+    // Ownership settles inside the publish primitive, after the lineage
+    // carry: the carried `state/` and audit ledger are copied by this
+    // process (root under sudo), and a chown placed before the carry —
+    // where this used to sit — left exactly those files root-owned on the
+    // live tree.
+    // As a typed argument of publish, the system layout can no longer
+    // express an install that never answers who owns the tree. Resolved
+    // before anything is stopped or swapped, so a lookup failure leaves
+    // the machine exactly as it was.
+    let ownership = svc.resolve_owner(system_target, &opts.user)?;
+
+    // The unit is pack-derived, so it is known before the swap. An active
+    // unit is stopped FIRST: its inputs are replaced while nothing reads or
+    // writes them — a running engine races the lineage copy otherwise —
+    // and started again onto the new install. One interruption, the same
+    // as the restart it replaces.
+    let unit_name = render::unit_file_name(kind, &node);
+    let service_managed = svc.manages(system_target);
+    let was_active = service_managed && svc.is_active(&unit_name);
+    if was_active {
+        svc.stop(&unit_name)?;
     }
+    let installed = match publish::publish(staging, &target, BackupPolicy::Keep, ownership) {
+        Ok(installed) => installed,
+        Err(e) => {
+            // Nothing was swapped in — the previous install is intact.
+            // Bring the stopped unit back before reporting.
+            if was_active {
+                let _ = svc.start(&unit_name);
+            }
+            return Err(interflow_core::error::InterflowError::config(format!(
+                "the pack could not be installed over {} — the previous install is \
+                 untouched",
+                target.display()
+            ))
+            .with_source(e));
+        }
+    };
 
     // Unit: the same pure function `plan apply` rendered on the operator
     // machine — the pack re-derives it, so dist and server cannot drift.
-    let unit_name = format!("interflow-{}-{node}.service", kind.as_str());
     let unit_dir = if system_target {
         PathBuf::from("/etc/systemd/system")
     } else {
@@ -168,16 +385,16 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
     )?;
 
     // Service management: only for the real system layout on a systemd box.
-    // `Type=notify`: restart / enable --now block until the engine signals
+    // `Type=notify`: start / enable --now block until the engine signals
     // READY=1 (listeners bound) or TimeoutStartSec — readiness is the
     // service's own statement, surfaced here as systemctl's exit status.
-    let service_started = system_target && systemctl_available();
+    let service_started = service_managed;
     if service_started {
-        systemctl(&["daemon-reload"])?;
-        let started = if systemctl(&["is-active", "--quiet", &unit_name]).is_ok() {
-            systemctl(&["restart", &unit_name])
+        svc.daemon_reload()?;
+        let started = if was_active {
+            svc.start(&unit_name)
         } else {
-            systemctl(&["enable", "--now", &unit_name])
+            svc.enable_now(&unit_name)
         };
         if let Err(e) = started {
             return Err(interflow_core::error::InterflowError::config(format!(
@@ -185,6 +402,18 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
             )));
         }
     }
+    drop(installed);
+
+    // The engine's own boot narration, read back from the unit journal:
+    // with `Type=notify` the serving-policy line is already there, the
+    // watcher's first tick trails ready by up to one interval — install
+    // waits for it once so the `build=` evidence is part of THIS output
+    // (the operator's immediate grep used to miss it every time).
+    let boot = if service_started {
+        await_engine_boot_lines(&unit_name, install_started_unix)
+    } else {
+        EngineBootFace::default()
+    };
 
     // Cross-unit disk-swap detection (the §10.8 shape): this command
     // restarted only its OWN unit, but the machine's other product units
@@ -205,7 +434,7 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
             targets.sort();
             targets.dedup();
             for unit in &targets {
-                systemctl(&["restart", unit])?;
+                svc.restart(unit)?;
             }
             targets
         } else {
@@ -235,6 +464,7 @@ pub fn install(opts: &NodeInstall) -> interflow_core::error::Result<InstallRepor
         upgraded,
         unit_path,
         service_started,
+        boot,
         stale_processes,
         restarted_units,
         host_findings,
@@ -272,6 +502,14 @@ pub struct RetireReport {
 /// deletion: destructive irreversibility stays with `rm`, where it has
 /// always been.
 pub fn retire(opts: &NodeRetire) -> interflow_core::error::Result<RetireReport> {
+    retire_with(opts, &RealSystemctl)
+}
+
+/// [`retire`] against an injected [`ServiceControl`] — the test seam.
+pub fn retire_with(
+    opts: &NodeRetire,
+    svc: &dyn ServiceControl,
+) -> interflow_core::error::Result<RetireReport> {
     let system_target = opts.root == Path::new(render::DEFAULT_INSTALL_ROOT);
     if system_target && !running_as_root() {
         return Err(interflow_core::error::InterflowError::config(
@@ -288,7 +526,7 @@ pub fn retire(opts: &NodeRetire) -> interflow_core::error::Result<RetireReport> 
             ))
             .with_source(e)
         })?;
-    let unit_name = format!("interflow-{}-{node}.service", kind.as_str());
+    let unit_name = render::unit_file_name(kind, &node);
     let unit_path = if system_target {
         PathBuf::from("/etc/systemd/system").join(&unit_name)
     } else {
@@ -297,16 +535,16 @@ pub fn retire(opts: &NodeRetire) -> interflow_core::error::Result<RetireReport> 
 
     // Stop the service and drop its enablement BEFORE anything else moves:
     // the boot race is the failure this command exists to close.
-    let unit_disabled = system_target && systemctl_available() && unit_path.exists();
+    let unit_disabled = svc.manages(system_target) && unit_path.exists();
     if unit_disabled {
-        systemctl(&["disable", "--now", &unit_name])?;
+        svc.disable_now(&unit_name)?;
     }
     let unit_removed = unit_path.exists();
     if unit_removed {
         std::fs::remove_file(&unit_path)?;
     }
-    if system_target && unit_removed && systemctl_available() {
-        systemctl(&["daemon-reload"])?;
+    if unit_removed && svc.manages(system_target) {
+        svc.daemon_reload()?;
     }
 
     // Archive, never delete: `<name>.retired-<YYYY-MM-DD>` beside the pack.
@@ -340,83 +578,24 @@ pub fn retire(opts: &NodeRetire) -> interflow_core::error::Result<RetireReport> 
     })
 }
 
-/// Atomically swaps a staged pack directory into `target`.
+/// One-shot update of a known install in place (the GUI's
+/// update-local-node action).
 ///
-/// Optionally carries the node-local `state/` over from the current
-/// install, rotates the previous install to `<target>.previous`, renames
-/// the staged copy in, and tightens key permissions. Staging and target
-/// share a filesystem (the caller stages next to the target), so the final
-/// move is a rename.
-///
-/// `preserve_state` carries the node-local `state/` (the accepted-policy
-/// serving lineage, the active credential set, ACME certificates, CRL
-/// snapshots) across the swap. It is the CONTRACT for an in-place update:
-/// `node install` passes `true` on upgrades (`target.exists()` — a
-/// re-install of an existing node is an update, and dropping its lineage
-/// resets the hub's serving to the pack's embedded snapshot); only a
-/// genuinely fresh install (no target) starts from the pack's own material.
-/// The previous install stays at `<target>.previous` for manual rollback.
-pub fn commit_staged(
-    staging_root: &Path,
-    staged: &Path,
-    target: &Path,
-    preserve_state: bool,
-) -> interflow_core::error::Result<()> {
-    if preserve_state && target.is_dir() {
-        let old_state = target.join("state");
-        if old_state.is_dir() {
-            copy_dir_recursive(&old_state, &staged.join("state"))?;
-        }
-    }
-    if target.exists() {
-        let backup = backup_path(target);
-        if backup.exists() {
-            std::fs::remove_dir_all(&backup)?;
-        }
-        std::fs::rename(target, &backup)?;
-    }
-    std::fs::rename(staged, target)?;
-    std::fs::remove_dir_all(staging_root)?;
-    tighten_keys(target)?;
-    Ok(())
-}
-
-/// One-shot [`commit_staged`]: stage, validate, swap into `target`.
-///
-/// Returns the pack as installed at `target`. This is the "update a known
-/// install in place" primitive (the GUI's update-local-node action).
+/// `source` is copied (or unpacked) into a staging directory beside
+/// `target`, then handed to the publish primitive: validated in staging,
+/// the current install's lineage carried, the previous install kept as
+/// `<target>.previous`. Returns the pack as installed at `target`.
 pub fn swap_pack_into(
     source: &Path,
     target: &Path,
     passphrase: Option<&str>,
-    preserve_state: bool,
 ) -> interflow_core::error::Result<CredentialPack> {
-    let staging = target
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".staging-swap-{}", std::process::id()));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    let staged = staging.join("pack");
-    stage_pack(source, &staged, passphrase)?;
-    commit_staged(&staging, &staged, target, preserve_state)?;
-    CredentialPack::load_runtime(target).map_err(crate::runtime::pack_error)
+    let staging = publish::stage(target).map_err(crate::runtime::pack_error)?;
+    stage_pack(source, staging.path(), passphrase)?;
+    publish::publish(staging, target, BackupPolicy::Keep, Ownership::Caller)
+        .map_err(crate::runtime::pack_error)
 }
 
-/// `<dir>` → sibling `<dir>.previous` (same parent, same filesystem).
-fn backup_path(target: &Path) -> PathBuf {
-    let name = format!(
-        "{}.previous",
-        target
-            .file_name()
-            .map_or_else(|| "pack".into(), |n| n.to_string_lossy().into_owned())
-    );
-    target.parent().unwrap_or_else(|| Path::new(".")).join(name)
-}
-
-/// Copies / decrypts the pack source into `staged` and validates it through
-/// the same funnel the start path uses.
 fn stage_pack(
     source: &Path,
     staged: &Path,
@@ -559,70 +738,40 @@ fn run_checked(
     }
 }
 
-/// Tightens every private key under the installed pack to 0600 (same rule
-/// as sealed installs; a no-op for already-tight packs).
-fn tighten_keys(dir: &Path) -> interflow_core::error::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            tighten_keys(&path)?;
-        } else if path.extension().is_some_and(|e| e == "key") {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&path)?.permissions();
-                perms.set_mode(0o600);
-                std::fs::set_permissions(&path, perms)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Recursively gives the tree to the service user (system layout only).
+/// Resolves the service user the published tree belongs to (system layout
+/// only): the name→numbers half of the ownership settle, so the publish
+/// primitive stays free of system-user knowledge. The user exists by here
+/// — `ensure_system_user` ran above.
 #[cfg(unix)]
-fn chown_tree(dir: &Path, user: &str) -> interflow_core::error::Result<()> {
-    let uid_gid = || -> interflow_core::error::Result<(u32, u32)> {
-        let lookup = |flag: &str| -> interflow_core::error::Result<u32> {
-            let out = std::process::Command::new("id")
-                .args([flag, user])
-                .output()?;
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<u32>()
-                .map_err(|e| {
-                    interflow_core::error::InterflowError::config(format!(
-                        "id {flag} {user} lookup failed"
-                    ))
-                    .with_source(e)
-                })
-        };
-        Ok((lookup("-u")?, lookup("-g")?))
+fn service_owner(user: &str) -> interflow_core::error::Result<Ownership> {
+    let lookup = |flag: &str| -> interflow_core::error::Result<u32> {
+        let out = std::process::Command::new("id")
+            .args([flag, user])
+            .output()?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| {
+                interflow_core::error::InterflowError::config(format!(
+                    "id {flag} {user} lookup failed"
+                ))
+                .with_source(e)
+            })
     };
-    let (uid, gid) = uid_gid()?;
-    fn walk(dir: &Path, uid: u32, gid: u32) -> interflow_core::error::Result<()> {
-        std::os::unix::fs::chown(dir, Some(uid), Some(gid))?;
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                walk(&path, uid, gid)?;
-            } else {
-                std::os::unix::fs::chown(&path, Some(uid), Some(gid))?;
-            }
-        }
-        Ok(())
-    }
-    walk(dir, uid, gid)
+    Ok(Ownership::Service {
+        uid: lookup("-u")?,
+        gid: lookup("-g")?,
+    })
 }
 
 /// Off unix there is no ownership to transfer (the service-install face is
-/// Linux-shaped; see the Windows platform inventory). The fallible shape is
-/// the unix contract callers compile against.
+/// Linux-shaped; see the Windows platform inventory), so the system layout
+/// publishes as the caller. The fallible shape is the unix contract
+/// callers compile against.
 #[cfg(not(unix))]
 #[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
-fn chown_tree(_dir: &Path, _user: &str) -> interflow_core::error::Result<()> {
-    Ok(())
+fn service_owner(_user: &str) -> interflow_core::error::Result<Ownership> {
+    Ok(Ownership::Caller)
 }
 
 /// The one recursive copy in the product — `plan stage` copies packs with
@@ -640,6 +789,55 @@ mod tests {
     fn wildcard_listens_probe_over_loopback() {
         assert_eq!(probe_address("0.0.0.0:8443"), "127.0.0.1:8443");
         assert_eq!(probe_address("127.0.0.1:16666"), "127.0.0.1:16666");
+    }
+
+    /// The boot-narration classifier reads the engines' own vocabulary —
+    /// hub, agent, and edge shapes all land, decoys don't. Lines arrive
+    /// as `journalctl -o cat` emits them: message only, no journal prefix.
+    #[test]
+    fn boot_line_classification_matches_every_engine_shape() {
+        let mut face = EngineBootFace::default();
+        classify_boot_line("serving policy gen 3 (from pack snapshot)", &mut face);
+        assert_eq!(
+            face.serving_line.as_deref(),
+            Some("serving policy gen 3 (from pack snapshot)")
+        );
+
+        classify_boot_line("noise line before the tick", &mut face);
+        // First watcher line wins; a later one does not replace it.
+        classify_boot_line(
+            "hub policy watcher armed (cross-workspace admission hot-swap) \
+             build=2026-11-29_573cc57 watermark=3 interval_secs=10",
+            &mut face,
+        );
+        classify_boot_line(
+            "hub policy watcher armed (cross-workspace admission hot-swap) \
+             build=LATER watermark=4 interval_secs=10",
+            &mut face,
+        );
+        assert_eq!(
+            face.watcher_line.as_deref(),
+            Some(
+                "hub policy watcher armed (cross-workspace admission hot-swap) \
+                 build=2026-11-29_573cc57 watermark=3 interval_secs=10"
+                    .trim()
+            )
+        );
+
+        // The agent/edge shapes classify the same way.
+        let mut agent = EngineBootFace::default();
+        classify_boot_line(
+            "policy watcher armed (node-local channel + hub control-plane \
+             pull) build=2026-11-29_573cc57 watermark=7",
+            &mut agent,
+        );
+        assert!(agent.watcher_line.is_some(), "the agent shape lands");
+
+        // A `watcher armed` without `build=` (other armed tasks) is not
+        // the machine-check evidence.
+        let mut decoy = EngineBootFace::default();
+        classify_boot_line("peer watcher armed (hub agents control plane)", &mut decoy);
+        assert!(decoy.watcher_line.is_none());
     }
 
     /// The acceptance case from the deployment review: a missing engine

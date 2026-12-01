@@ -36,17 +36,9 @@ use interflow_identity::pack::render::{AgentCredentialPack, HubCredentialPack};
 use interflow_mesh::agent::AgentClient;
 use interflow_mesh::hub::HubServer;
 use interflow_mesh::pack::{build_agent_config, build_hub_config};
+use interflow_testkit::net::free_port;
 use interflow_testkit::wait::eventually_async;
-use std::path::Path;
 use std::time::Duration;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 async fn wait_connected(agent: &interflow_mesh::agent::AgentHandle) {
     let mut state = agent.subscribe_state();
@@ -79,52 +71,43 @@ struct Site {
     hub_task: tokio::task::JoinHandle<()>,
 }
 
-async fn boot_hub(
-    hub_dir: &Path,
-    hub_port: u16,
-) -> (
-    tokio_util::sync::CancellationToken,
-    tokio::task::JoinHandle<()>,
-) {
-    let mut last_err = String::new();
-    for _ in 0..10 {
-        let hub_pack = CredentialPack::load_runtime(hub_dir).unwrap();
-        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-        let hub_config = build_hub_config(&hub_pack, &hub_active, hub_dir).unwrap();
-        let audit = AuditSink::spawn(&hub_config.audit);
-        let hub = HubServer::new(hub_config, audit).unwrap();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn({
-            let shutdown = shutdown.clone();
-            async move {
-                let _ = hub.run_until_signalled(shutdown, ready_tx).await;
-            }
-        });
-        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
-            Ok(Ok(_ready)) => return (shutdown, task),
-            Ok(Err(_)) => panic!("hub task ended before readiness"),
-            Err(_) => {
-                let _ = task.await;
-                last_err = "hub did not become ready within 2s (bind contention?)".to_owned();
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    panic!("hub never came up on port {hub_port}: {last_err}");
-}
-
 async fn site(tag: &str) -> Site {
-    let hub_port = free_port();
-    let listen_port = free_port();
-    let remote_port = free_port();
     let dir = tempfile::tempdir().unwrap();
     let issuer = IssuerStore::open(dir.path().join("issuer"));
     issuer.ensure_realm().unwrap();
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
-    let manifest = Manifest::parse(&format!(
-        r#"
+
+    // Control-plane creds are port-independent: issued once.
+    let creds_dir = dir.path().join("control-creds");
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    let ttl = interflow_identity::issuance::LeafTtl::new(time::Duration::hours(1));
+    let material = issuer
+        .issue_hub_member_with_ttl(&format!("test-{tag}"), "doctor-hub", ttl)
+        .unwrap();
+    let (ca, cert, key) = (
+        creds_dir.join("ca.crt"),
+        creds_dir.join("client.crt"),
+        creds_dir.join("client.key"),
+    );
+    std::fs::write(&ca, issuer.realm_issuer().unwrap().cert_pem()).unwrap();
+    std::fs::write(&cert, &material.chain_pem).unwrap();
+    std::fs::write(&key, &material.key_pem).unwrap();
+
+    // Site assembly with port re-roll (the doctrine-compliant recipe for
+    // manifest-signed ports — see interflow_testkit::net): the pack model
+    // signs ports before any listener exists, so the hub's bind races the
+    // ephemeral allocator; a lost race kills the boot (the task ends
+    // before readiness) and the site re-draws, re-signs, and re-renders
+    // (fixed filenames — the same dirs overwrite cleanly) instead of
+    // failing the run.
+    let mut last_err = String::new();
+    for _ in 0..10 {
+        let hub_port = free_port();
+        let listen_port = free_port();
+        let remote_port = free_port();
+        let manifest = Manifest::parse(&format!(
+            r#"
 [realm]
 id = "test-{tag}"
 [registrar]
@@ -146,41 +129,56 @@ workspace = "main"
 name = "svc"
 target_addr = "127.0.0.1:{remote_port}"
 "#
-    ))
-    .unwrap();
-
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let agent_pack = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &agent_pack).unwrap();
-
-    let creds_dir = dir.path().join("control-creds");
-    std::fs::create_dir_all(&creds_dir).unwrap();
-    let ttl = interflow_identity::issuance::LeafTtl::new(time::Duration::hours(1));
-    let material = issuer
-        .issue_hub_member_with_ttl(&format!("test-{tag}"), "doctor-hub", ttl)
+        ))
         .unwrap();
-    let (ca, cert, key) = (
-        creds_dir.join("ca.crt"),
-        creds_dir.join("client.crt"),
-        creds_dir.join("client.key"),
-    );
-    std::fs::write(&ca, issuer.realm_issuer().unwrap().cert_pem()).unwrap();
-    std::fs::write(&cert, &material.chain_pem).unwrap();
-    std::fs::write(&key, &material.key_pem).unwrap();
 
-    let (hub_shutdown, hub_task) = boot_hub(&hub_dir, hub_port).await;
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
+        let agent_pack = dir.path().join("packs/agent-lan-a");
+        AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &agent_pack).unwrap();
 
-    Site {
-        dir,
-        agent_pack,
-        endpoint: format!("127.0.0.1:{hub_port}"),
-        ca,
-        cert,
-        key,
-        hub_shutdown,
-        hub_task,
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let _ = hub.run_until_signalled(shutdown, ready_tx).await;
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => {
+                return Site {
+                    dir,
+                    agent_pack,
+                    endpoint: format!("127.0.0.1:{hub_port}"),
+                    ca,
+                    cert,
+                    key,
+                    hub_shutdown: shutdown,
+                    hub_task: task,
+                };
+            }
+            Ok(Err(_)) => {
+                // The bind-failure signature: the hub task ended before
+                // readiness (the signed port lost to a concurrent binder).
+                last_err = String::from(
+                    "hub task ended before readiness (port lost to a concurrent binder?)",
+                );
+            }
+            Err(_) => {
+                shutdown.cancel();
+                let _ = task.await;
+                last_err = String::from("hub not ready within 2s");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    panic!("site never came up: {last_err}");
 }
 
 impl Site {

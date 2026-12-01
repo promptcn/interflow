@@ -269,6 +269,9 @@ pub struct PolicyPlaneDto {
     /// The hub's serving generation as of the watcher's last poll;
     /// `None` = never polled / the hub did not report / node not running.
     pub hub_generation: Option<u32>,
+    /// A bundle in `state/policy` was rejected (older than the embedded
+    /// snapshot, or unverifiable) — the embedded snapshot serves.
+    pub rejected: bool,
     /// The control-plane pull channel's own health while the node runs;
     /// `None` = the node is stopped.
     pub pull: Option<PullHealthDto>,
@@ -309,6 +312,7 @@ impl From<crate::node::PolicyPlane> for PolicyPlaneDto {
                 crate::node::PolicySource::StatePolicy => PolicySourceDto::StatePolicy,
             },
             hub_generation: p.hub_generation.and_then(|g| u32::try_from(g).ok()),
+            rejected: p.rejected,
             pull: p.pull.map(|h| PullHealthDto {
                 last_ok_unix: u32::try_from(h.last_ok_unix).unwrap_or(u32::MAX),
                 failures_total: u32::try_from(h.failures_total).unwrap_or(u32::MAX),
@@ -350,6 +354,57 @@ impl From<crate::node::CrlPollPlane> for CrlPollPlaneDto {
         Self {
             last_success_unix: u32::try_from(p.last_success_unix).unwrap_or(u32::MAX),
             failures_total: u32::try_from(p.failures_total).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// How a running node's pack directory relates to the pack its engine
+/// started on — the lifecycle loop's one comparison, as a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum PackRelationDto {
+    /// The directory holds the pack the node started on.
+    Same,
+    /// A newer generation: a restart adopts it.
+    Advanced,
+    /// The same generation, re-rendered (a re-applied manifest): a restart
+    /// adopts it too — only the digest catches this move.
+    Rewritten,
+    /// An older generation: the node keeps what it runs; a restart onto it
+    /// is refused (rollbacks are typed, in the CLI).
+    RolledBack,
+}
+
+/// The pack-watch plane of one running node: what its directory holds
+/// against the pack its engine started on. `relation != "same"` means the
+/// node is behind its own disk — an out-of-band rotate, a full-render
+/// apply — and adopting it is a restart (the card's Apply action).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct PackWatchPlaneDto {
+    /// Generation the node started on.
+    pub boot_generation: u32,
+    /// Generation on disk at the loop's last pass (`0` = the directory did
+    /// not read as a pack).
+    pub on_disk_generation: u32,
+    pub relation: PackRelationDto,
+    /// Unix seconds of the moment the relation last moved (`0` = it never
+    /// did in this run).
+    pub changed_at_unix: u32,
+}
+
+impl From<interflow_renewal::PackWatchSnapshot> for PackWatchPlaneDto {
+    fn from(p: interflow_renewal::PackWatchSnapshot) -> Self {
+        let relation = match p.relation {
+            interflow_identity::PackRelation::Same => PackRelationDto::Same,
+            interflow_identity::PackRelation::Advanced => PackRelationDto::Advanced,
+            interflow_identity::PackRelation::Rewritten => PackRelationDto::Rewritten,
+            interflow_identity::PackRelation::RolledBack => PackRelationDto::RolledBack,
+        };
+        Self {
+            boot_generation: u32::try_from(p.boot_generation).unwrap_or(u32::MAX),
+            on_disk_generation: u32::try_from(p.on_disk_generation).unwrap_or(u32::MAX),
+            relation,
+            changed_at_unix: u32::try_from(p.changed_at_unix).unwrap_or(u32::MAX),
         }
     }
 }
@@ -551,8 +606,15 @@ pub struct NodeInfo {
     pub mesh_egress_rules: Vec<MeshEgressRuleDto>,
     /// Public/control listener the pack declares (hub/ingress).
     pub listen: Option<String>,
-    /// Rotation generation of the pack (display cache for update hints).
+    /// Rotation generation of the pack this node is on — what its engine
+    /// booted on while that runs, else what is installed at its directory.
+    /// Derived on every read from the pack itself (the commands layer merges
+    /// it): there is no cached copy to go stale.
     pub generation: u32,
+    /// The pack-watch plane (running nodes): the directory against the pack
+    /// the engine started on. `None` for stopped nodes — a node that is not
+    /// running cannot be behind its disk.
+    pub pack: Option<PackWatchPlaneDto>,
     /// Leaf-credential health (earliest active expiry, phased). `None`
     /// when the pack has no active credential set. Color-code `phase`:
     /// warn = amber, critical = red (the dirty-build visual language).
@@ -642,7 +704,12 @@ impl From<NodeSnapshot> for NodeInfo {
             mesh_ingress_rules,
             mesh_egress_rules,
             listen: snapshot.spec.pack_listen,
-            generation: u32::try_from(snapshot.spec.generation).unwrap_or(u32::MAX),
+            // The booted stamp when the node started this session; the
+            // command layer completes it for stopped nodes from disk.
+            generation: u32::try_from(snapshot.booted.as_ref().map_or(0, |s| s.generation))
+                .unwrap_or(u32::MAX),
+            // Merged by the command layer from the manager's pack-watch face.
+            pack: None,
             // Merged by the command layer from the manager's health cache
             // (the snapshot is pure node state).
             credential: None,
@@ -681,6 +748,34 @@ pub struct DeploymentRefDto {
     pub root: String,
 }
 
+/// What a deployment folder IS on this machine — the axis the list was
+/// missing (2026-11-14): the same folder shape is the realm's source
+/// original on the operator machine, dead weight on a participant, a
+/// poison copy on a stranded machine. The wire tags are the product
+/// vocabulary (never localized, never overridable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentRoleDto {
+    /// Issuer store with a configured backup — plausibly the realm's
+    /// source original; forgetting it is an escalated action.
+    Operator,
+    /// Packs but no issuer — a participant's copy.
+    Participant,
+    /// Everything else issuer-less, or named so by the observation face
+    /// (a recorded trust-mismatch strands any shape).
+    Stranded,
+}
+
+impl From<interflow_cli::deployment::DeploymentRole> for DeploymentRoleDto {
+    fn from(role: interflow_cli::deployment::DeploymentRole) -> Self {
+        match role {
+            interflow_cli::deployment::DeploymentRole::Operator => Self::Operator,
+            interflow_cli::deployment::DeploymentRole::Participant => Self::Participant,
+            interflow_cli::deployment::DeploymentRole::Stranded => Self::Stranded,
+        }
+    }
+}
+
 /// One discovered deployment folder (`deployment_list`) — the switcher's
 /// row and the open-deployment flow's unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -694,6 +789,10 @@ pub struct DeploymentDto {
     pub out_path: String,
     pub has_issuer: bool,
     pub has_dist: bool,
+    /// What this folder is on this machine (the composed reading: disk
+    /// shape, observation-stranded override applied — see
+    /// `deployment_list`).
+    pub role: DeploymentRoleDto,
 }
 
 impl From<crate::deployment::DeploymentDir> for DeploymentDto {
@@ -706,8 +805,52 @@ impl From<crate::deployment::DeploymentDir> for DeploymentDto {
             out_path: d.out.display().to_string(),
             has_issuer: d.has_issuer,
             has_dist: d.has_dist,
+            role: d.role.into(),
         }
     }
+}
+
+/// `deployment_forget` result: where the copy went and whether the open
+/// scope just closed with it — the narrative the shell states plainly
+/// (archive location, regret = move it back).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+pub struct DeploymentForgetDto {
+    pub name: String,
+    /// The archive folder (`.retired-<name>-<timestamp>` beside the copy).
+    pub archived_to: String,
+    /// The forgotten copy WAS the open scope — its close rode the forget
+    /// (watcher aborted, remembered current cleared).
+    pub was_current: bool,
+}
+
+/// The forget failure's cause class — the machine-readable half of the
+/// verdict-and-prescription pair. The frontend never guesses from
+/// message text: the class says which prescriptions apply (retry lives
+/// exactly on the retryable kinds, never on a guard refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+pub enum ForgetErrorKindDto {
+    /// The archive rename was refused — another process holds the tree
+    /// open (an AV/sync scan, an in-flight observation cycle).
+    TreeLocked,
+    /// The deployment's own observation loop did not quiet down within
+    /// its stop budget; nothing was moved.
+    WatchQuiesce,
+    /// A guard refusal (not a deployment, operator tree without the
+    /// explicit confirm) — retrying cannot change the answer.
+    Refused,
+    /// Anything else (the bare io/engine chain, message verbatim).
+    Other,
+}
+
+/// `deployment_forget`'s error face: a typed kind plus the fully
+/// authored, already-localized message (cause + prescription in the
+/// user's language) and the retryability the kind implies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+pub struct ForgetErrorDto {
+    pub kind: ForgetErrorKindDto,
+    pub message: String,
+    /// Whether re-invoking can succeed — the Retry button's contract.
+    pub retryable: bool,
 }
 
 /// What the add-node flow shows after a pack directory is picked (validated
@@ -806,6 +949,11 @@ pub struct ApplyReportDto {
     /// The policy generation this apply minted — or, on a no-op, the live
     /// generation it confirmed.
     pub generation: u32,
+    /// The nginx fragments the front proxy serves changed in the dist tree,
+    /// and nothing delivers them but the operator: the publish card states
+    /// the copy + reload as an open step. Always false outside the
+    /// frontend-proxy topology.
+    pub front_proxy_handoff: bool,
 }
 
 /// The bookkeeping-level "would apply do anything" pre-check (no minting,
@@ -826,10 +974,11 @@ pub enum ChangeStateDto {
     /// every pack.
     IdentityEditsPending,
     /// The declaration is unchanged but the rendered pack tree is not
-    /// "applied" — a retired pack format, or an embedded CRL snapshot
-    /// predating the issuer's deny list. The next apply re-renders every
-    /// pack and publishes a new generation above the watermarks; local
-    /// nodes restart per their captured intent.
+    /// "applied" — a retired pack format, an embedded CRL snapshot
+    /// predating the issuer's deny list, or a baked role / trust scope the
+    /// declaration no longer gives the node. The next apply re-renders
+    /// every pack and publishes a new generation above the watermarks;
+    /// local nodes restart per their captured intent.
     PackTreeStale,
     /// The declaration is unchanged but the dist tree's signed artifacts
     /// sit above the issuer bookkeeping — the next apply re-publishes the
@@ -931,6 +1080,44 @@ pub struct HubOverviewDto {
     pub agents: Vec<HubAgentRowDto>,
 }
 
+/// The hub observation dial's VERDICT — the banner's vocabulary: one
+/// cause, one sentence, one operator action (2026-11-13
+/// gui-hub-observation-dead-trust-anchor backlog: the old `None` said
+/// "unreachable" for three different causes, and home-win spent nine days
+/// reading it while the hub was healthy). `Reached` carries the overview
+/// itself; every other variant names WHY there is no picture.
+///
+/// The size skew (`Reached` alone carries the overview) is deliberate:
+/// this enum crosses IPC, never a hot loop — no boxing indirection.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum HubObservationDto {
+    /// The caller did not ask for the hub dial (`include_hub = false`).
+    NotRequested,
+    /// The manifest names no hub endpoint — nothing to observe, not
+    /// degraded.
+    NotDeclared,
+    /// This machine holds no issuer material (agent-only machines import
+    /// a node pack; node-mode observation works without it). Nothing was
+    /// minted — the dial never bootstraps realm material.
+    NeverConfigured,
+    /// Issuer material is present but incomplete or unloadable — restore
+    /// from backup or re-import the pack.
+    MaterialUnusable,
+    /// This machine's trust anchor does not verify the hub (or the hub
+    /// declined this machine's credential) — re-import the current pack
+    /// or switch to node mode.
+    TrustMismatch,
+    /// The hub did not answer the dial — check the hub node or the path.
+    Unreachable,
+    /// One answered overview.
+    Reached {
+        /// The hub's operator overview.
+        overview: HubOverviewDto,
+    },
+}
+
 /// The deployment-scoped composed read model (2026-10-10 IA) — ONE command
 /// backing the 总览/流/服务 views: the declared desired state (manifest
 /// summary), the bookkeeping change classification, the hub's fleet face
@@ -941,9 +1128,9 @@ pub struct HubOverviewDto {
 pub struct FleetDto {
     pub summary: ManifestSummaryDto,
     pub change_state: ChangeStateDto,
-    /// The hub's operator overview; `None` = not requested or unreachable
-    /// (the caller decides whether to dial — `include_hub`).
-    pub hub: Option<HubOverviewDto>,
+    /// The hub observation dial's verdict (see [`HubObservationDto`]) —
+    /// never a bare `None`: absent pictures carry their cause.
+    pub hub: HubObservationDto,
     /// One row per DECLARED node (manifest truth): agents, hubs,
     /// ingresses.
     pub nodes: Vec<FleetNodeDto>,
@@ -1454,6 +1641,7 @@ impl From<interflow_cli::plan::ApplyReport> for ApplyReportDto {
         Self {
             lines: r.lines,
             generation: u32::try_from(r.generation).unwrap_or(u32::MAX),
+            front_proxy_handoff: r.front_proxy_handoff,
         }
     }
 }
@@ -1638,10 +1826,10 @@ pub struct DeployPackDto {
 pub struct LocalNodeRefDto {
     pub id: String,
     pub name: String,
-    /// Generation of the pack currently in place.
+    /// Generation of the pack the node is on (what its engine booted on,
+    /// else what is installed at its directory).
     pub generation: u32,
-    /// Content digest of the pack currently in place (display cache from
-    /// the node spec, refreshed at every GUI start and every update).
+    /// Content digest of that pack, read from the pack itself.
     pub digest: String,
 }
 
@@ -1697,16 +1885,27 @@ pub enum StartupNoticeKindDto {
     /// retired by an upgrade or moved; open a current one or import a node
     /// pack.
     DeploymentGone,
+    /// A deployment copy this machine FORGOT (`deployment forget`): the
+    /// `.retired-*` archive is still on disk — regret is moving it back.
+    /// The dismissal key is the archive's own name (the event), never a
+    /// format epoch.
+    DeploymentRetired,
 }
 
 /// One startup notice: a known retirement this build narrates instead of
 /// silently absorbing. `id` is the stable dismissal key — tied to the
 /// format epoch whose retirement produced the notice, so each era
-/// notifies exactly once per machine.
+/// notifies exactly once per machine. `detail` carries the event's
+/// subject when the id alone does not name it (a retired deployment's
+/// name).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 pub struct StartupNoticeDto {
     pub id: String,
     pub kind: StartupNoticeKindDto,
+    /// The event's subject (e.g. the forgotten deployment's name); absent
+    /// when the kind says it all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// `deploy_install_sealed` result: ready to "add as node".
@@ -2000,6 +2199,10 @@ pub struct IngressNodeDto {
 pub struct RouteDto {
     pub host: String,
     pub service: String,
+    /// The route's declared request-body ceiling, canonically spelled
+    /// (`"25m"`). `None` = the front proxy renders
+    /// [`ManifestSummaryDto::default_max_body_size`].
+    pub max_body_size: Option<String>,
 }
 
 /// One `[mesh.hub.<name>]`.
@@ -2024,6 +2227,9 @@ pub struct ManifestSummaryDto {
     pub agents: Vec<AgentSummaryDto>,
     pub ingress: Vec<IngressNodeDto>,
     pub routes: Vec<RouteDto>,
+    /// The ceiling a route that declares no `max_body_size` renders — the
+    /// renderer's own constant, so a hint can never disagree with the vhost.
+    pub default_max_body_size: String,
     pub hubs: Vec<HubDto>,
     pub issues: Vec<String>,
 }
@@ -2120,8 +2326,10 @@ impl From<interflow_cli::manifest_edit::ManifestSummary> for ManifestSummaryDto 
                 .map(|route| RouteDto {
                     host: route.host.clone(),
                     service: route.service.clone(),
+                    max_body_size: route.max_body_size.map(|size| size.to_string()),
                 })
                 .collect(),
+            default_max_body_size: summary.default_max_body_size.to_string(),
             hubs: manifest
                 .mesh
                 .hub
@@ -2235,6 +2443,9 @@ pub struct MeshEgressEditDto {
 pub struct RouteEditDto {
     pub host: String,
     pub service: String,
+    /// The route's request-body ceiling as typed (`"25m"`); `null` or blank
+    /// leaves the renderer's default.
+    pub max_body_size: Option<String>,
 }
 
 /// Whole-node creation with role content — the same append the issue
@@ -2454,6 +2665,7 @@ impl From<EditActionDto> for interflow_cli::manifest_edit::ManifestEdit {
             EditActionDto::UpsertRoute(edit) => Self::UpsertRoute(RouteEdit {
                 host: edit.host,
                 service: edit.service,
+                max_body_size: edit.max_body_size,
             }),
             EditActionDto::RemoveRoute { host } => Self::RemoveRoute { host },
         }
@@ -2667,6 +2879,18 @@ pub struct MeshListenersEvent {
     pub listeners: Vec<ListenerStatusDto>,
 }
 
+/// `pack-watch` event payload: a running node's pack-watch level moved
+/// (lifecycle loop → ticking forwarder → here). The node card's "pack
+/// changed on disk" face patches its node's `pack` field from these pushes
+/// — `list_nodes` remains the on-demand/baseline read of the same values
+/// (same push-not-poll contract as [`MeshCrlEvent`]).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[tauri_specta(event_name = "pack-watch")]
+pub struct PackWatchEvent {
+    pub id: String,
+    pub plane: PackWatchPlaneDto,
+}
+
 /// `hub-floor` event payload: the deployment's hub floor version advanced
 /// (hub floor watcher → here). The composed fleet read model is a pull
 /// over `/policy/floor`; this event is its invalidation signal — the
@@ -2708,6 +2932,97 @@ mod tests {
         );
     }
 
+    /// The front-proxy handoff reaches the publish card as a structured
+    /// fact on its own wire field — never as a line of narration to parse,
+    /// and never folded into the "hot" summary.
+    #[test]
+    fn apply_report_carries_the_front_proxy_handoff() {
+        for handoff in [true, false] {
+            let dto = ApplyReportDto::from(interflow_cli::plan::ApplyReport {
+                lines: vec!["a line".to_owned()],
+                generation: 3,
+                front_proxy_handoff: handoff,
+            });
+            assert_eq!(dto.front_proxy_handoff, handoff);
+            assert_eq!(dto.generation, 3);
+            let wire = serde_json::to_value(&dto).unwrap();
+            assert_eq!(wire["front_proxy_handoff"], serde_json::json!(handoff));
+        }
+    }
+
+    /// A route's ceiling reaches the form canonically spelled, beside the
+    /// ceiling an undeclared route renders: the form hints from what the
+    /// renderer will do, never from a second copy of the default. What the
+    /// form sends back is what the editor parses — and an equal ceiling
+    /// leaves the operator's document alone.
+    #[test]
+    fn route_ceiling_reaches_the_form_with_the_default_beside_it() {
+        const MANIFEST: &str = r#"
+[realm]
+id = "form"
+control_endpoint = "tunnel.example.com:443"
+
+[public_tls]
+mode = "frontend-proxy"
+
+[identity]
+mode = "offline"
+
+[ingress.edge]
+workspaces = ["main"]
+
+[workspace.main]
+
+[agent.desktop]
+workspace = "main"
+
+[[agent.desktop.services]]
+id = "portal"
+address = "127.0.0.1:8080"
+
+[[route]]
+host = "portal.example.com"
+service = "main/desktop/portal"
+max_body_size = "25M"
+
+[[route]]
+host = "api.example.com"
+service = "main/desktop/portal"
+"#;
+        let dto =
+            ManifestSummaryDto::from(interflow_cli::manifest_edit::summarize(MANIFEST).unwrap());
+        assert!(dto.issues.is_empty(), "{:?}", dto.issues);
+        assert_eq!(
+            dto.default_max_body_size,
+            interflow_cli::render::DEFAULT_MAX_BODY_SIZE.to_string()
+        );
+        assert_eq!(
+            dto.routes[0].max_body_size.as_deref(),
+            Some("25m"),
+            "canonical, whatever spelling the document used"
+        );
+        assert_eq!(dto.routes[1].max_body_size, None);
+        let wire = serde_json::to_value(&dto).unwrap();
+        assert_eq!(wire["default_max_body_size"], "100m");
+        assert_eq!(wire["routes"][0]["max_body_size"], "25m");
+        assert_eq!(wire["routes"][1]["max_body_size"], serde_json::Value::Null);
+
+        // The form resubmits what it shows; an equal ceiling is no edit.
+        let edit = interflow_cli::manifest_edit::ManifestEdit::from(EditActionDto::UpsertRoute(
+            RouteEditDto {
+                host: dto.routes[0].host.clone(),
+                service: dto.routes[0].service.clone(),
+                max_body_size: dto.routes[0].max_body_size.clone(),
+            },
+        ));
+        let again = interflow_cli::manifest_edit::apply_edit(MANIFEST, &edit).unwrap();
+        assert_eq!(
+            again.trim(),
+            MANIFEST.trim(),
+            "a form round-trip must not rewrite the operator's spelling"
+        );
+    }
+
     /// The inspection carries the pack's signed transport default through to
     /// the wire (the add dialog's transport control starts from it — the
     /// 2026-09-29 bug was exactly this field not existing).
@@ -2718,8 +3033,6 @@ mod tests {
                 kind: crate::node::NodeKind::MeshAgent,
                 name: "lan-a".into(),
                 principal: "promptcn/-/agent/lan-a".into(),
-                generation: 1,
-                digest: "sha256:abc".into(),
                 control_endpoint: "hub.invalid:443".into(),
                 services: Vec::new(),
                 mesh: None,
@@ -2809,12 +3122,19 @@ mod tests {
     /// `kind` tags are stable spellings, and the epoch-suffixed `id` is
     /// what the localStorage dismissal keys on — a re-spelled tag or a
     /// missing field would silently re-notify (or never notify) every
-    /// machine that lived through a retirement.
+    /// machine that lived through a retirement. The retired-copy notice
+    /// (2026-11-14) adds `detail` and keys dismissal on the EVENT (the
+    /// archive's own name), so a future retirement is a new id and
+    /// re-notifies — the epoch suffixed ids above and the event-keyed id
+    /// below are two deliberate keying disciplines, not drift.
+    /// ((internal design notes) §3b;
+    /// (internal design notes) §3a)
     #[test]
     fn startup_notice_wire_tags_are_exhaustive_and_stable() {
         let prefs_retired = StartupNoticeDto {
             id: "prefs-retired@3".to_owned(),
             kind: StartupNoticeKindDto::PrefsRetired,
+            detail: None,
         };
         assert_eq!(
             serde_json::to_string(&prefs_retired).unwrap(),
@@ -2823,28 +3143,92 @@ mod tests {
         let deployment_gone = StartupNoticeDto {
             id: "deployment-gone@3".to_owned(),
             kind: StartupNoticeKindDto::DeploymentGone,
+            detail: None,
         };
         assert_eq!(
             serde_json::to_string(&deployment_gone).unwrap(),
             r#"{"id":"deployment-gone@3","kind":"deployment_gone"}"#
         );
+        let deployment_retired = StartupNoticeDto {
+            id: ".retired-home-win-2026-11-14T153000".to_owned(),
+            kind: StartupNoticeKindDto::DeploymentRetired,
+            detail: Some("home-win".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_string(&deployment_retired).unwrap(),
+            r#"{"id":".retired-home-win-2026-11-14T153000","kind":"deployment_retired","detail":"home-win"}"#
+        );
+    }
+
+    /// The deployment role's wire tags are the product vocabulary the
+    /// switcher badges render verbatim — and the forget result's shape is
+    /// the narrative's data: where the copy went, whether the open scope
+    /// closed with it.
+    #[test]
+    fn deployment_role_and_forget_wire_tags_are_stable() {
+        use interflow_cli::deployment::DeploymentRole;
+        assert_eq!(
+            serde_json::to_string(&DeploymentRoleDto::from(DeploymentRole::Operator)).unwrap(),
+            r#""operator""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DeploymentRoleDto::from(DeploymentRole::Participant)).unwrap(),
+            r#""participant""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DeploymentRoleDto::from(DeploymentRole::Stranded)).unwrap(),
+            r#""stranded""#
+        );
+        let forgot = DeploymentForgetDto {
+            name: "home-win".to_owned(),
+            archived_to: "/home/o/interflow-deployments/.retired-home-win-2026-11-14T153000"
+                .to_owned(),
+            was_current: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&forgot).unwrap(),
+            r#"{"name":"home-win","archived_to":"/home/o/interflow-deployments/.retired-home-win-2026-11-14T153000","was_current":true}"#
+        );
+        // The error face carries its cause class + retryability — the
+        // frontend's Retry button keys on the typed kind, never on
+        // message text (the verdict-prescription discipline on the wire).
+        for (kind, tag, retryable) in [
+            (ForgetErrorKindDto::TreeLocked, "TreeLocked", true),
+            (ForgetErrorKindDto::WatchQuiesce, "WatchQuiesce", true),
+            (ForgetErrorKindDto::Refused, "Refused", false),
+            (ForgetErrorKindDto::Other, "Other", false),
+        ] {
+            let err = ForgetErrorDto {
+                kind,
+                message: "verdict + prescription".to_owned(),
+                retryable,
+            };
+            assert_eq!(
+                serde_json::to_string(&err).unwrap(),
+                format!(
+                    r#"{{"kind":"{tag}","message":"verdict + prescription","retryable":{retryable}}}"#
+                )
+            );
+        }
     }
 
     /// The GUI face classifies the SHARED corpus (the same bytes the CLI's
     /// released-binary contract test drives) and lands on the same forks:
     /// a retired pack format is a full re-render, a node state mirror above
     /// the bookkeeping is a re-publish.
-    #[test]
-    fn gui_face_classifies_the_shared_corpus() {
+    #[tokio::test]
+    async fn gui_face_classifies_the_shared_corpus() {
         use interflow_testkit::plan_corpus;
 
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("interflow.toml");
         let issuer = dir.path().join("issuer");
         let out = dir.path().join("dist");
-        let classify = || {
+        let classify = || async {
             serde_json::to_string(&ChangeStateDto::from(
-                interflow_cli::plan::change_state(&manifest_path, &issuer, &out).unwrap(),
+                interflow_cli::plan::change_state(&manifest_path, &issuer, &out)
+                    .await
+                    .unwrap(),
             ))
             .unwrap()
         };
@@ -2862,11 +3246,12 @@ mod tests {
             &interflow_cli::plan::BackupInitOptions::default(),
             false,
         )
+        .await
         .unwrap();
-        assert_eq!(classify(), r#"{"kind":"applied","generation":1}"#);
+        assert_eq!(classify().await, r#"{"kind":"applied","generation":1}"#);
 
         plan_corpus::deprecate_pack_format(&out.join("packs/agent-svc-host"));
-        assert_eq!(classify(), r#"{"kind":"pack_tree_stale"}"#);
+        assert_eq!(classify().await, r#"{"kind":"pack_tree_stale"}"#);
 
         // Restore a current-format pack.toml by re-rendering, then plant a
         // node state mirror above the bookkeeping.
@@ -2878,8 +3263,9 @@ mod tests {
             &interflow_cli::plan::BackupInitOptions::default(),
             false,
         )
+        .await
         .unwrap();
         plan_corpus::write_state_policy_mirror(&out, "home-win", 6);
-        assert_eq!(classify(), r#"{"kind":"watermarks_diverged"}"#);
+        assert_eq!(classify().await, r#"{"kind":"watermarks_diverged"}"#);
     }
 }

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { useT } from "../i18n";
+import { routeCeilingSubmission } from "../lib/routeForm";
 import {
   Button,
   DialogFooter,
@@ -24,6 +25,7 @@ import type {
   ManifestServiceDto,
   MeshProtocolDto,
   RouteDto,
+  RouteEditDto,
 } from "../api";
 
 /// Modal editors for the manifest Form view — one per creation/editable
@@ -299,20 +301,29 @@ export function MeshEgressRuleDialog({
   );
 }
 
-/// One `[[route]]`: public host → service identity.
+/// One `[[route]]`: public host → service identity, and behind a front
+/// proxy the request-body ceiling its vhost carries (blank = the default).
 export function RouteDialog({
   initial,
+  frontProxy,
   busy,
   onConfirm,
   onClose,
 }: {
   initial: RouteDto | null;
+  /// `null` where no front proxy carries a ceiling: the field is not
+  /// shown, and a ceiling the document already holds is submitted back
+  /// untouched (see `routeCeilingSubmission`).
+  frontProxy: { defaultMaxBodySize: string } | null;
   busy: boolean;
-  onConfirm: (edit: { host: string; service: string }) => void;
+  /// The generated edit type, not a hand-written copy of it: a field added
+  /// to the contract fails the type check here until the form carries it.
+  onConfirm: (edit: RouteEditDto) => void;
   onClose: () => void;
 }) {
   const [host, setHost] = useState(initial?.host ?? "");
   const [service, setService] = useState(initial?.service ?? "");
+  const [maxBodySize, setMaxBodySize] = useState(initial?.max_body_size ?? "");
   const { t } = useT();
   return (
     <DialogFrame
@@ -325,7 +336,15 @@ export function RouteDialog({
       onClose={onClose}
       busy={busy}
       onConfirm={() =>
-        onConfirm({ host: host.trim(), service: service.trim() })
+        onConfirm({
+          host: host.trim(),
+          service: service.trim(),
+          max_body_size: routeCeilingSubmission(
+            frontProxy,
+            maxBodySize,
+            initial?.max_body_size ?? null,
+          ),
+        })
       }
     >
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -333,6 +352,21 @@ export function RouteDialog({
         <span className="text-small text-fg-3">→</span>
         {field(service, setService, "workspace/agent/service")}
       </div>
+      {frontProxy !== null && (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <label className="text-small text-fg-3">
+            {t("dialogs.maxBodySizeLabel")}
+          </label>
+          {field(
+            maxBodySize,
+            setMaxBodySize,
+            t("dialogs.phBlankMaxBodySize", {
+              size: frontProxy.defaultMaxBodySize,
+            }),
+            "w-[200px]",
+          )}
+        </div>
+      )}
     </DialogFrame>
   );
 }

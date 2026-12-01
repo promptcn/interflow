@@ -43,20 +43,35 @@ humantime = "2.3"
 thiserror = { workspace = true }
 hex = { workspace = true }
 
-# Rejection logging on the fail-keep policy-update path (state/policy).
+# Best-effort-path logging (backup retention prune, publish discard, issuer
+# checkpoint) — never for conditions of loaded data, which ride out as data.
 tracing = { workspace = true }
 
 # Policy signing (realm issuer policy key, independent of X.509 CAs).
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-getrandom = "0.3"
+# 3.x tracks curve25519-dalek 5 (RUSTSEC-2026-0620 patched line); the
+# `rand_core` feature of 2.x was never used — seed entropy comes from
+# getrandom directly.
+ed25519-dalek = "3"
+getrandom = "0.4"
 
 # Range egress authorization (`mesh_egress.target_cidr`) — the same crate
 # the engine matches with (`is_target_allowed`), so manifest validation and
 # runtime matching can never drift apart.
 ipnetwork = { workspace = true }
 
-# Sealed Credential Packs (.iflowpack = age-encrypted tar).
-age = "0.12"
+# Sealed Credential Packs (.iflowpack) and encrypted issuer backups: the
+# in-house IFSEAL envelope (see src/envelope.rs). RFC 9180 HPKE does the
+# public-key work (DHKEM-X25519 + HKDF-SHA256 + ChaCha20-Poly1305 — the
+# standard construction, not a bespoke one); scrypt wraps the passphrase
+# path. This replaces age, whose subtree (x25519-dalek 2 → curve25519-dalek
+# 4, p256 → crypto-bigint) carried two RUSTSEC advisories with no upstream
+# exit.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "chacha", "getrandom"] }
+# Payload AEAD of the envelope (hpke carries the same crate for its own
+# stanza AEADs; both name 0.11 so the tree unifies).
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+scrypt = { version = "0.11", default-features = false }
+zeroize = { workspace = true }
 tar = { workspace = true }
 
 # The issuer store's bookkeeping db (binding + applied state + applied

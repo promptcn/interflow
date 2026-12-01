@@ -17,6 +17,9 @@
 //! - [`http`]: the direct-dial reqwest constructor every test client goes through (ambient-proxy immunity)
 //! - [`logging`]: global test-process tracing sink (stderr + ring mirror, `RUST_LOG`-overridable)
 //! - [`metrics`]: quantiles and scenario result types (bench artifact schema)
+//! - [`net`]: ephemeral-port helpers — bind-`:0`-and-read-back for owned
+//!   listeners (zero window), free-port probe + the re-roll recipe for
+//!   manifest-signed ports
 //! - [`registrar`]: in-process registrar fixture (dead-then-alive port, asserted readiness)
 //! - [`soak`]: long-running regression gate (real process topology + eight assertions; CLI in `bin/soak.rs`)
 //! - [`supervisor`]: bounded Restart=on-success loop (the renewal exit contract's e2e harness)
@@ -49,6 +52,7 @@ pub mod impair;
 pub mod logging;
 pub mod metrics;
 pub mod metrics_harness;
+pub mod net;
 pub mod plan_corpus;
 pub mod registrar;
 pub mod soak;

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { MoreVertical } from "lucide-react";
 import { api } from "../api";
 import { useT } from "../i18n";
+import { routeFrontProxy } from "../lib/routeForm";
 import { RouteDialog, ServiceDialog } from "../components/ManifestDialogs";
 import {
   Button,
@@ -25,7 +26,7 @@ import {
   useToast,
 } from "../components/ui";
 import { DialogFooter, DialogTitle } from "../components/ui/dialog";
-import type { RouteDto } from "../api";
+import type { RouteDto, RouteEditDto } from "../api";
 import { useDeployment } from "./DeploymentContext";
 
 interface Props {
@@ -68,9 +69,11 @@ export default function ServicesView({ onOpenNode }: Props) {
 
   const routes = fleet.summary.routes;
   const services = fleet.services;
+  // Behind a front proxy each route carries a request-body ceiling.
+  const frontProxy = routeFrontProxy(fleet.summary);
 
-  const editRoute = async (host: string, service: string) => {
-    const error = await applyEdit({ UpsertRoute: { host, service } });
+  const editRoute = async (edit: RouteEditDto) => {
+    const error = await applyEdit({ UpsertRoute: edit });
     if (error !== null) say([`✘ ${error}`]);
     else void refresh(true);
   };
@@ -98,6 +101,9 @@ export default function ServicesView({ onOpenNode }: Props) {
                 <Tr>
                   <Th>{t("dep.services.col.host")}</Th>
                   <Th>{t("dep.services.col.service")}</Th>
+                  {frontProxy !== null && (
+                    <Th>{t("dep.services.col.maxBodySize")}</Th>
+                  )}
                   <Th />
                 </Tr>
               </THead>
@@ -112,6 +118,19 @@ export default function ServicesView({ onOpenNode }: Props) {
                         {r.service}
                       </span>
                     </Td>
+                    {frontProxy !== null && (
+                      <Td>
+                        <span className="font-mono text-small text-fg-2">
+                          {r.max_body_size ?? frontProxy.defaultMaxBodySize}
+                        </span>
+                        {r.max_body_size === null && (
+                          <span className="text-small text-fg-3">
+                            {" "}
+                            {t("dep.services.maxBodyDefault")}
+                          </span>
+                        )}
+                      </Td>
+                    )}
                     <Td className="whitespace-nowrap">
                       <span className="flex items-center justify-end gap-1">
                         <Button
@@ -292,10 +311,11 @@ export default function ServicesView({ onOpenNode }: Props) {
       {routeEdit !== null && (
         <RouteDialog
           initial={routeEdit.initial}
+          frontProxy={frontProxy}
           busy={busy}
           onClose={() => setRouteEdit(null)}
           onConfirm={async (edit) => {
-            await editRoute(edit.host, edit.service);
+            await editRoute(edit);
             setRouteEdit(null);
           }}
         />

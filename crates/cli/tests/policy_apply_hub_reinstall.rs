@@ -5,6 +5,8 @@
 //! (bootstrapped from the rendered pack, exactly like a fresh install from
 //! stale artifacts); `plan apply` runs as the real CLI binary against it.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 use common::{RunOutcome, bin};
 
@@ -13,16 +15,10 @@ use interflow_identity::credentials::ActiveCredentialSet;
 use interflow_identity::pack::CredentialPack;
 use interflow_mesh::hub::HubServer;
 use interflow_mesh::pack::build_hub_config;
+use interflow_testkit::net::free_port;
 use std::path::PathBuf;
 use std::process::Command;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+use std::time::Duration;
 
 /// A mesh manifest whose hub endpoint is a REAL port (the in-process hub
 /// listens there); the extra rule toggles the policy-only change.
@@ -100,6 +96,73 @@ impl Env {
     }
 }
 
+/// Site assembly with port re-roll (the doctrine-compliant recipe for
+/// manifest-signed ports — see `interflow_testkit::net`): each attempt
+/// runs the whole two-apply flow against a FRESH Env (per-attempt
+/// tempdir — the gen-1/gen-2 bookkeeping semantics must not be polluted
+/// by retries), then boots the hub from the gen-1 pack. A boot lost to
+/// the ephemeral allocator (the hub task ends before readiness — the
+/// signed port went to a concurrent `:0` binder) re-runs the flow with
+/// fresh ports instead of failing the run.
+///
+/// Two applies with the hub DOWN: bookkeeping and dist reach gen 2; the
+/// hub pack stays at its first render (gen 1) — policy-only changes
+/// never re-render packs. The "reinstall": a hub booted from the gen-1
+/// pack, floor seeded at the embedded generation 1, below the issuer
+/// bookkeeping's 2.
+async fn boot_site_after_two_applies() -> (
+    u16,
+    Env,
+    String,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut last_err = String::new();
+    for _ in 0..10 {
+        let hub_port = free_port();
+        let env = Env::new();
+
+        let v1 = env.write_manifest(&manifest_text(hub_port, false));
+        let first = env.apply(&v1);
+        assert!(first.success, "first apply: {}", first.stderr);
+        let v2 = env.write_manifest(&manifest_text(hub_port, true));
+        let second = env.apply(&v2);
+        assert!(second.success, "policy-only apply: {}", second.stderr);
+
+        let hub_dir = env.dir.join("dist/packs/hub-promptcn");
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let _ = hub.run_until_signalled(shutdown, ready_tx).await;
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => return (hub_port, env, v2, shutdown, hub_task),
+            Ok(Err(_)) => {
+                // The bind-failure signature: the hub task ended before
+                // readiness (the signed port lost to a concurrent binder).
+                last_err = String::from(
+                    "hub task ended before readiness (port lost to a concurrent binder?)",
+                );
+            }
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                last_err = String::from("hub not ready within 2s");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("site never came up: {last_err}");
+}
+
 /// Bookkeeping gen 2 + a hub reinstalled from the gen-1 pack (floor 1) +
 /// an UNCHANGED manifest → the watermark-aware gate re-publishes
 /// generation 3 instead of "nothing to do" (which would leave every
@@ -112,31 +175,7 @@ impl Env {
 #[tokio::test(flavor = "multi_thread")]
 async fn hub_reinstall_below_bookkeeping_republishes_unchanged_manifest() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let env = Env::new();
-
-    // Two applies with the hub DOWN: bookkeeping and dist reach gen 2; the
-    // hub pack stays at its first render (gen 1) — policy-only changes
-    // never re-render packs.
-    let v1 = env.write_manifest(&manifest_text(hub_port, false));
-    let first = env.apply(&v1);
-    assert!(first.success, "first apply: {}", first.stderr);
-    let v2 = env.write_manifest(&manifest_text(hub_port, true));
-    let second = env.apply(&v2);
-    assert!(second.success, "policy-only apply: {}", second.stderr);
-
-    // The "reinstall": a hub booted from the gen-1 pack, floor seeded at
-    // the embedded generation 1, below the issuer bookkeeping's 2.
-    let hub_dir = env.dir.join("dist/packs/hub-promptcn");
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+    let (hub_port, env, v2, shutdown, hub_task) = boot_site_after_two_applies().await;
 
     // The UNCHANGED manifest: digest match, but the hub floor (1) has
     // fallen behind the bookkeeping (2) → re-publish at 3 repairs the
@@ -182,31 +221,7 @@ async fn hub_reinstall_below_bookkeeping_republishes_unchanged_manifest() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hub_floor_absorbed_but_serving_behind_still_republishes() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let env = Env::new();
-
-    // Two applies with the hub DOWN: bookkeeping and dist reach gen 2; the
-    // hub pack stays at its first render (gen 1) — policy-only changes
-    // never re-render packs (same setup as the sibling test above).
-    let v1 = env.write_manifest(&manifest_text(hub_port, false));
-    let first = env.apply(&v1);
-    assert!(first.success, "first apply: {}", first.stderr);
-    let v2 = env.write_manifest(&manifest_text(hub_port, true));
-    let second = env.apply(&v2);
-    assert!(second.success, "policy-only apply: {}", second.stderr);
-
-    // The "reinstall": a hub booted from the gen-1 pack — floor seeded at
-    // the embedded generation 1, serving the embedded snapshot.
-    let hub_dir = env.dir.join("dist/packs/hub-promptcn");
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+    let (hub_port, env, v2, shutdown, hub_task) = boot_site_after_two_applies().await;
 
     // The absorption (the exact 4b33307 mechanism): a mesh agent built from
     // the rendered gen-1 agent pack registers and pulls with seen=2 — the

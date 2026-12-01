@@ -8,11 +8,24 @@
 //! renewal and CRL updates into a graceful process exit so the supervisor
 //! restarts onto the new material — no TLS session outlives the credential
 //! that created it.
+//!
+//! The same loop is the node's one observer of its own pack directory.
+//! TLS consumption is startup-only, so the pack an engine RUNS is fixed at
+//! boot while the directory is a shared, writable thing — `rotate --out`,
+//! `plan apply`, `node install` and the GUI's update all replace it. The
+//! loop takes the boot pack as its input, probes the directory every pass,
+//! and publishes the relation on a [`PackWatchFace`]: while the directory
+//! has moved on, the loop keeps serving the boot pack (the registrar, trust
+//! anchors and leaf TTL the engine actually runs with) instead of silently
+//! adopting a pack the engine is not running, and a restart is what adopts
+//! the new content. See [`PackWatchFace`] and
+//! (internal design notes).
 
 use interflow_core::error::{InterflowError, Result};
 use interflow_identity::credentials::ActiveCredentialSet;
 use interflow_identity::issuance::generate_csr;
 use interflow_identity::pack::{CredentialPack, IdentityEntry};
+use interflow_identity::{PackRelation, PackStamp, PolicyOrigin};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,10 +50,46 @@ pub struct RenewalReport {
     pub renewed: Vec<String>,
 }
 
+/// The lifecycle loop's one pacing fact: how long a pass may sleep.
+///
+/// Online, the sleep is capped here so the CRL pull lane keeps its
+/// freshness while renewal backs off. Offline — nothing renews, nothing is
+/// fetched — the same tick paces the expiry check and the pack watch. The
+/// offline tier used to look once an hour, which was the only observer of
+/// an offline node's pack directory: a pack replaced under a running node
+/// went unnoticed for up to an hour, and an expired credential was refused
+/// up to an hour late. One tick for both tiers; a pass is two small reads
+/// and a ledger read, so the cost is nothing.
+pub const LIFECYCLE_TICK: Duration = Duration::from_secs(60);
+
 /// The CRL poll cadence the scheduler enforces even while renewal is
 /// backing off (the loop's sleep cap) — the pacing fact the liveness
 /// face's silent threshold derives from.
-pub const CRL_POLL: Duration = Duration::from_secs(60);
+pub const CRL_POLL: Duration = LIFECYCLE_TICK;
+
+/// How long a pass waits before its one re-probe of a missing directory.
+///
+/// The publish primitive replaces a directory with two renames; between
+/// them the path does not exist for microseconds. A pass that lands in that
+/// window re-probes once after this pause before calling the directory
+/// damaged — a writer that does not stop the node first (`rotate --out` on
+/// a running install) must not be able to take the node down by timing.
+pub const PROBE_RETRY: Duration = Duration::from_millis(250);
+
+/// Why the lifecycle loop asked the process to exit cleanly so the
+/// supervisor restarts it.
+///
+/// `Err` stays for failures. The clean exit used to be an untyped `Ok(())`
+/// read as "credentials renewed" by every caller — including the GUI,
+/// which reported a CRL-only restart as a renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartReason {
+    /// Renewal issued new leaf material; a restart pins the engine to it.
+    CredentialsRenewed,
+    /// The pull lane observed new CRL material and this node cannot hot
+    /// swap its verification plane.
+    CrlUpdated,
+}
 
 /// How long without a successful CRL poll a node's liveness face reads
 /// "silent".
@@ -161,6 +210,110 @@ impl CrlPollFace {
 impl Default for CrlPollFace {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The lifecycle loop's pack-watch face: the content this node STARTED on
+/// against the content on disk at its directory, published every pass.
+///
+/// A node's TLS consumption is startup-only, so the pack an engine runs is
+/// fixed at boot while its directory is a shared, writable thing. Until
+/// this face the loop re-read that directory every pass and silently
+/// adopted whatever it found — the registrar, the trust anchors, the leaf
+/// TTL of a pack the engine was not running — and nothing anywhere said the
+/// node had fallen behind its own disk
+///
+/// The face is the fact, not a decision: whoever supervises the node
+/// decides what a moved-on directory means (the GUI offers the restart;
+/// a systemd unit's journal carries the transition line). Same shape as
+/// [`CrlPollFace`]: plain atomics, shared by `Arc`, no runtime dependency —
+/// consumers poll a snapshot and keep their own change guard.
+#[derive(Debug)]
+pub struct PackWatchFace {
+    boot_generation: std::sync::atomic::AtomicU64,
+    on_disk_generation: std::sync::atomic::AtomicU64,
+    relation: std::sync::atomic::AtomicU8,
+    changed_at_unix: std::sync::atomic::AtomicU64,
+}
+
+/// The read-side snapshot of [`PackWatchFace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackWatchSnapshot {
+    /// The generation this node booted on.
+    pub boot_generation: u64,
+    /// The generation on disk at the last pass. `0` = the directory did not
+    /// read as a pack (the loop fails closed on that; the face keeps the
+    /// last good reading only until the process exits).
+    pub on_disk_generation: u64,
+    /// How the on-disk content relates to the boot pack. `Same` is the
+    /// steady state; anything else means a restart adopts new content.
+    pub relation: PackRelation,
+    /// Unix seconds of the moment the relation last moved. `0` = it never
+    /// did in this process.
+    pub changed_at_unix: u64,
+}
+
+const RELATION_SAME: u8 = 0;
+const RELATION_ADVANCED: u8 = 1;
+const RELATION_REWRITTEN: u8 = 2;
+const RELATION_ROLLED_BACK: u8 = 3;
+
+impl PackWatchFace {
+    /// A face for a node that started on `boot_generation`, before its
+    /// first pass: the directory is assumed to be what it started on.
+    #[must_use]
+    pub const fn new(boot_generation: u64) -> Self {
+        Self {
+            boot_generation: std::sync::atomic::AtomicU64::new(boot_generation),
+            on_disk_generation: std::sync::atomic::AtomicU64::new(boot_generation),
+            relation: std::sync::atomic::AtomicU8::new(RELATION_SAME),
+            changed_at_unix: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The current level.
+    #[must_use]
+    pub fn snapshot(&self) -> PackWatchSnapshot {
+        let relation = match self.relation.load(std::sync::atomic::Ordering::Relaxed) {
+            RELATION_ADVANCED => PackRelation::Advanced,
+            RELATION_REWRITTEN => PackRelation::Rewritten,
+            RELATION_ROLLED_BACK => PackRelation::RolledBack,
+            _ => PackRelation::Same,
+        };
+        PackWatchSnapshot {
+            boot_generation: self
+                .boot_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            on_disk_generation: self
+                .on_disk_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            relation,
+            changed_at_unix: self
+                .changed_at_unix
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// One pass's reading of the directory. The instant is refreshed only
+    /// when the relation moves, so `changed_at_unix` stays the moment of
+    /// the change across the passes that follow it.
+    pub fn note_on_disk(&self, generation: u64, relation: PackRelation, unix: u64) {
+        self.on_disk_generation
+            .store(generation, std::sync::atomic::Ordering::Relaxed);
+        let code = match relation {
+            PackRelation::Same => RELATION_SAME,
+            PackRelation::Advanced => RELATION_ADVANCED,
+            PackRelation::Rewritten => RELATION_REWRITTEN,
+            PackRelation::RolledBack => RELATION_ROLLED_BACK,
+        };
+        if self
+            .relation
+            .swap(code, std::sync::atomic::Ordering::Relaxed)
+            != code
+        {
+            self.changed_at_unix
+                .store(unix, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -432,34 +585,39 @@ async fn renew_control_one(
     Ok(())
 }
 
+/// Renews every credential of the pack at `pack_dir` now (the `identity
+/// renew` one-shot; the scheduler calls the pack-taking [`renew_all_at`]
+/// with the pack its pass serves).
 pub async fn renew_all(pack_dir: &Path, force: bool) -> Result<RenewalReport> {
-    renew_all_at(pack_dir, force, SystemClock.now_utc()).await
+    let pack = CredentialPack::load_runtime(pack_dir).map_err(pack_error)?;
+    renew_all_at(&pack, force, SystemClock.now_utc()).await
 }
 
-/// [`renew_all`] with the 50% threshold evaluated at `now` instead of the
-/// real wall clock — the scheduler passes its injected clock's reading so a
-/// crossing observed by the scheduler loop and the renewal decision agree.
+/// Renews against `pack` — the pack the caller serves, never a fresh read
+/// of the directory. The scheduler passes the boot pack while the on-disk
+/// pack has moved on, so a renewal is validated by the registrar and the
+/// trust anchors the engine actually runs with.
 async fn renew_all_at(
-    pack_dir: &Path,
+    pack: &CredentialPack,
     force: bool,
     now: time::OffsetDateTime,
 ) -> Result<RenewalReport> {
-    let pack = CredentialPack::load_runtime(pack_dir).map_err(pack_error)?;
+    let pack_dir = pack.dir.clone();
     if pack.metadata.identity_mode == interflow_identity::manifest::IdentityMode::Offline {
         return Err(config_error(
             "identity.mode = \"offline\" — credentials do not renew; `interflow-cli rotate` issues \
              the next generation",
         ));
     }
-    let mut active = ActiveCredentialSet::load_or_bootstrap(&pack).map_err(pack_error)?;
-    let entries = expected_entries(&pack);
+    let mut active = ActiveCredentialSet::load_or_bootstrap(pack).map_err(pack_error)?;
+    let entries = expected_entries(pack);
     let ttl = Duration::from_secs(pack.metadata.leaf_ttl_secs);
     let earliest = active.earliest_expiry().map_err(pack_error)?;
     let remaining = (earliest - now).whole_seconds().max(0);
     let remaining_u64 = u64::try_from(remaining).unwrap_or_default();
     if !force && Duration::from_secs(remaining_u64) > ttl / 2 {
         return Ok(RenewalReport {
-            pack_dir: pack_dir.to_owned(),
+            pack_dir: pack_dir.clone(),
             renewed: Vec::new(),
         });
     }
@@ -471,7 +629,7 @@ async fn renew_all_at(
         }
         // Workspace members and the realm-scoped hub principal both renew
         // themselves through /v1/renew (the registrar picks the issuer).
-        if renew_workspace_one(&pack, &mut active, &stem, &expected).await? {
+        if renew_workspace_one(pack, &mut active, &stem, &expected).await? {
             renewed.push(expected.principal.to_string());
         }
     }
@@ -496,25 +654,33 @@ async fn renew_all_at(
             })?;
         for (stem, expected) in entries.clone() {
             if expected.principal.kind == interflow_identity::PrincipalKind::Control {
-                renew_control_one(&pack, &mut active, &authorizer_stem, &stem, &expected).await?;
+                renew_control_one(pack, &mut active, &authorizer_stem, &stem, &expected).await?;
                 renewed.push(expected.principal.to_string());
             }
         }
     }
     Ok(RenewalReport {
-        pack_dir: pack_dir.to_owned(),
+        pack_dir: pack_dir.clone(),
         renewed,
     })
 }
 
-/// Single-node-process default: attribution is the pack's node name.
+/// The lifecycle loop for a single-node process (the binaries' default):
+/// attribution is the pack's node name, the default CRL-change behavior
+/// (exit onto the supervisor restart), no watchdog notice.
 ///
-/// `face` is the CRL-poll liveness face this scheduler keeps fresh (see
-/// [`CrlPollFace`]); callers that have no use for it construct a throwaway
-/// one, but it is not `Option` — a scheduler whose loop cannot be observed
-/// is exactly the blind spot the face exists to close.
-pub async fn renewal_scheduler(pack_dir: &Path, face: Arc<CrlPollFace>) -> Result<()> {
-    renewal_scheduler_with_log_name(pack_dir, None, face).await
+/// `boot` is the pack the engine started on — the very value the assembler
+/// loaded to build it, so the loop and the engine can never disagree about
+/// what is running. `face` is the CRL-poll liveness face ([`CrlPollFace`])
+/// and `pack_face` the pack-watch face ([`PackWatchFace`]); neither is
+/// `Option` — a scheduler whose loop cannot be observed is exactly the
+/// blind spot the faces exist to close.
+pub async fn renewal_scheduler(
+    boot: Arc<CredentialPack>,
+    pack_face: Arc<PackWatchFace>,
+    face: Arc<CrlPollFace>,
+) -> Result<RestartReason> {
+    renewal_scheduler_with_log_name(boot, None, pack_face, face).await
 }
 
 /// The CRL-change hook: invoked (and awaited) instead of the default
@@ -580,16 +746,18 @@ impl Clock for SystemClock {
 /// [`renewal_scheduler`] with an embedder-supplied log attribution name
 /// and a CRL-change handler (see [`CrlChangeHook`]).
 pub async fn renewal_scheduler_with_crl_reload(
-    pack_dir: &Path,
+    boot: Arc<CredentialPack>,
     log_name: Option<String>,
     on_crl_change: Option<CrlChangeHook>,
+    pack_face: Arc<PackWatchFace>,
     face: Arc<CrlPollFace>,
-) -> Result<()> {
+) -> Result<RestartReason> {
     renewal_scheduler_with_clock(
-        pack_dir,
+        boot,
         log_name,
         on_crl_change,
         Arc::new(SystemClock),
+        pack_face,
         face,
         None,
     )
@@ -602,17 +770,19 @@ pub async fn renewal_scheduler_with_crl_reload(
 /// The hub-process assembly's entry: it registers a watchdog row beside
 /// the engine and needs the loop to attest its own passes.
 pub async fn renewal_scheduler_with_watch(
-    pack_dir: &Path,
+    boot: Arc<CredentialPack>,
     log_name: Option<String>,
     on_crl_change: Option<CrlChangeHook>,
+    pack_face: Arc<PackWatchFace>,
     face: Arc<CrlPollFace>,
     watch: Option<TickWatch>,
-) -> Result<()> {
+) -> Result<RestartReason> {
     renewal_scheduler_with_clock(
-        pack_dir,
+        boot,
         log_name,
         on_crl_change,
         Arc::new(SystemClock),
+        pack_face,
         face,
         watch,
     )
@@ -620,24 +790,23 @@ pub async fn renewal_scheduler_with_watch(
 }
 
 /// The scheduler core over an injected [`Clock`] — the seam the scheduler
-/// tests drive (threshold crossings, backoff ladder, staleness bound)
-/// without waiting on wall time.
+/// tests drive (threshold crossings, backoff ladder, staleness bound, and
+/// the pack watch) without waiting on wall time.
+#[allow(clippy::too_many_arguments)] // one hook and one face per concern, passed explicitly (the family's shape)
 pub async fn renewal_scheduler_with_clock(
-    pack_dir: &Path,
+    boot: Arc<CredentialPack>,
     log_name: Option<String>,
     on_crl_change: Option<CrlChangeHook>,
     clock: Arc<dyn Clock>,
+    pack_face: Arc<PackWatchFace>,
     face: Arc<CrlPollFace>,
     watch: Option<TickWatch>,
-) -> Result<()> {
+) -> Result<RestartReason> {
     // Offline deployments (pack metadata decides — GUI/CLI wiring stays
     // identical): no registrar to renew against and no freshness bound to
     // enforce; watch expiry and remind the operator instead.
-    {
-        let pack = CredentialPack::load_runtime(pack_dir).map_err(pack_error)?;
-        if pack.metadata.identity_mode == interflow_identity::manifest::IdentityMode::Offline {
-            return offline_watch(pack_dir, log_name, clock, watch).await;
-        }
+    if boot.metadata.identity_mode == interflow_identity::manifest::IdentityMode::Offline {
+        return offline_watch(Arc::clone(&boot), log_name, clock, pack_face, watch).await;
     }
     const BACKOFF: [Duration; 5] = [
         Duration::from_secs(60),
@@ -653,6 +822,15 @@ pub async fn renewal_scheduler_with_clock(
     // only the 50% threshold gates renewal.
     let mut next_renewal_at: Option<time::OffsetDateTime> = None;
     let mut last_crl_success = clock.monotonic();
+    let boot_stamp = boot.stamp();
+    // Node name for log attribution (see the fn docs above).
+    let node = log_name.as_deref().unwrap_or(boot.metadata.node.as_str());
+    // Edge-triggered announcements: a standing condition is state on a
+    // face, logged on its transition and never again per pass.
+    let mut announced: Option<PackStamp> = None;
+    let mut serving_origin: Option<PolicyOrigin> = None;
+    let mut on_disk_origin: Option<PolicyOrigin> = None;
+    let mut serving_ignored_os: Vec<String> = Vec::new();
     loop {
         // Each pass attests progress to the watchdog FIRST (if the
         // assembler attached one): everything below — the pack load, the
@@ -661,10 +839,21 @@ pub async fn renewal_scheduler_with_clock(
         if let Some(watch) = &watch {
             watch();
         }
-        let pack = CredentialPack::load_runtime(pack_dir).map_err(pack_error)?;
-        // Node name for log attribution (see the fn docs above).
-        let node = log_name.as_deref().unwrap_or(pack.metadata.node.as_str());
-        let active = ActiveCredentialSet::load_or_bootstrap(&pack).map_err(pack_error)?;
+        // Which pack this pass serves, and what the directory holds now.
+        let serving = serving_pack(
+            &boot,
+            &boot_stamp,
+            node,
+            &pack_face,
+            clock.as_ref(),
+            &mut announced,
+            &mut on_disk_origin,
+        )
+        .await?;
+        let pack = serving.pack(&boot);
+        note_policy_origin(node, &mut serving_origin, &pack.policy_origin);
+        note_ignored_os_metadata(node, &mut serving_ignored_os, &pack.ignored_os_metadata);
+        let active = serving.active_set(&boot)?;
         let expiry = active.earliest_expiry().map_err(pack_error)?;
         let ttl = Duration::from_secs(pack.metadata.leaf_ttl_secs);
         let half_ttl = i64::try_from(ttl.as_secs() / 2).unwrap_or(i64::MAX);
@@ -678,7 +867,7 @@ pub async fn renewal_scheduler_with_clock(
             ));
         }
 
-        match refresh_crls(&pack).await {
+        match refresh_crls(pack).await {
             Ok(true) => {
                 if let Some(hook) = &on_crl_change {
                     // The hot path: the material change is applied in
@@ -693,7 +882,7 @@ pub async fn renewal_scheduler_with_clock(
                     node,
                     "crl_updated: restarting credential verification plane"
                 );
-                return Ok(());
+                return Ok(RestartReason::CrlUpdated);
             }
             Ok(false) => {
                 last_crl_success = clock.monotonic();
@@ -728,7 +917,7 @@ pub async fn renewal_scheduler_with_clock(
         if now >= warning {
             tracing::warn!(node, "credential_expiry_warning: less than 10% TTL remains");
         }
-        match renew_all_at(pack_dir, false, now).await {
+        match renew_all_at(pack, false, now).await {
             Ok(report) => {
                 tracing::info!(
                     node,
@@ -739,7 +928,7 @@ pub async fn renewal_scheduler_with_clock(
                 // shutdown path; the installed unit restarts it with the newly
                 // selected generation. Existing TLS sessions are therefore not
                 // allowed to outlive the credential that created them.
-                return Ok(());
+                return Ok(RestartReason::CredentialsRenewed);
             }
             Err(e) => {
                 failures += 1;
@@ -760,32 +949,247 @@ pub async fn renewal_scheduler_with_clock(
 /// the `node` field, so same-name nodes in different realms/workspaces need
 /// distinct values; `None` = the pack's node name (the CLI/binary default).
 pub async fn renewal_scheduler_with_log_name(
-    pack_dir: &Path,
+    boot: Arc<CredentialPack>,
     log_name: Option<String>,
+    pack_face: Arc<PackWatchFace>,
     face: Arc<CrlPollFace>,
-) -> Result<()> {
-    renewal_scheduler_with_crl_reload(pack_dir, log_name, None, face).await
+) -> Result<RestartReason> {
+    renewal_scheduler_with_crl_reload(boot, log_name, None, pack_face, face).await
+}
+
+/// The pack one pass of the lifecycle loop serves, and why.
+enum Serving {
+    /// The directory still holds the boot pack: the reloaded, re-verified
+    /// tree. The per-pass full load is the integrity tripwire it always
+    /// was — a file tampered with under an unchanged manifest fails the
+    /// pass closed.
+    Steady(Box<CredentialPack>),
+    /// The directory moved on to new content for the same node: this pass
+    /// serves the boot pack, in memory — exactly what the engine runs.
+    Drifted,
+}
+
+impl Serving {
+    const fn pack<'a>(&'a self, boot: &'a CredentialPack) -> &'a CredentialPack {
+        match self {
+            Self::Steady(pack) => pack,
+            Self::Drifted => boot,
+        }
+    }
+
+    /// The credential ledger the pass works on.
+    fn active_set(&self, boot: &CredentialPack) -> Result<ActiveCredentialSet> {
+        match self {
+            // Steady: the ledger self-heals (a revoked sequence is shed and
+            // re-bootstrapped) — bootstrap IS the recovery path.
+            Self::Steady(pack) => ActiveCredentialSet::load_or_bootstrap(pack).map_err(pack_error),
+            // Drifted: strictly the existing ledger. Nothing may conjure
+            // credential material out of a pack that lives only in memory
+            // while the install on disk has moved on; a ledger that is
+            // gone or revoked ends the loop, and the restart sorts the
+            // install out.
+            Self::Drifted => ActiveCredentialSet::load_existing(boot)
+                .map_err(|e| {
+                    InterflowError::config(format!(
+                        "the pack on disk moved on from generation {} and the live credential \
+                         ledger cannot be read against the pack this node started on — a \
+                         restart adopts the new install",
+                        boot.metadata.generation
+                    ))
+                    .with_source(e)
+                })?
+                .ok_or_else(|| {
+                    InterflowError::config(format!(
+                        "the pack on disk moved on from generation {} and the live credential \
+                         ledger is gone — a restart adopts the new install",
+                        boot.metadata.generation
+                    ))
+                }),
+        }
+    }
+}
+
+/// One pass's reading of the node's pack directory, against the pack the
+/// node started on.
+///
+/// - Same content → [`Serving::Steady`]: the full reload every pass always
+///   did.
+/// - Moved on → [`Serving::Drifted`], but only once the new tree loads
+///   clean AND is the same member of the mesh (kind, realm, workspace,
+///   node). The move is published on the face and announced once per
+///   distinct content; adoption is a restart, never this loop's decision.
+/// - Unreadable, or another node's pack in this directory → `Err`: the
+///   install is damaged or foreign, and the loop fails closed exactly as
+///   an unreadable pack always did — now with the on-disk condition named.
+async fn serving_pack(
+    boot: &CredentialPack,
+    boot_stamp: &PackStamp,
+    node: &str,
+    pack_face: &PackWatchFace,
+    clock: &dyn Clock,
+    announced: &mut Option<PackStamp>,
+    on_disk_origin: &mut Option<PolicyOrigin>,
+) -> Result<Serving> {
+    let dir = &boot.dir;
+    let mut probe = PackStamp::probe(dir);
+    if probe.is_none() {
+        // The publish primitive's two renames leave the path absent for
+        // microseconds; a writer that does not stop the node first must
+        // not be able to take it down by timing. One re-probe, then it is
+        // damage.
+        clock.sleep(PROBE_RETRY).await;
+        probe = PackStamp::probe(dir);
+    }
+    let Some(on_disk) = probe else {
+        return Err(damaged_install(
+            boot,
+            CredentialPack::load_runtime(dir).err(),
+        ));
+    };
+    if on_disk == *boot_stamp {
+        return CredentialPack::load_runtime(dir)
+            .map(|pack| Serving::Steady(Box::new(pack)))
+            .map_err(pack_error);
+    }
+    // The directory moved on. The verified load names both the content
+    // (a torn probe can straddle a swap) and whether this is still the
+    // same node.
+    let current = CredentialPack::load_runtime(dir).map_err(|e| damaged_install(boot, Some(e)))?;
+    if !boot.same_identity(&current) {
+        let membership = |p: &CredentialPack| {
+            format!(
+                "{}/{}/{} {}",
+                p.metadata.realm,
+                p.metadata.workspace.as_deref().unwrap_or("-"),
+                p.metadata.kind.as_str(),
+                p.metadata.node
+            )
+        };
+        return Err(InterflowError::config(format!(
+            "the pack at {} is now {} (generation {}) — this node started as {}; refusing to \
+             run beside another node's install",
+            dir.display(),
+            membership(&current),
+            current.metadata.generation,
+            membership(boot)
+        )));
+    }
+    let on_disk = current.stamp();
+    let relation = boot_stamp.relation(&on_disk);
+    note_policy_origin(node, on_disk_origin, &current.policy_origin);
+    if announced.as_ref() != Some(&on_disk) {
+        tracing::warn!(
+            node,
+            "pack_changed: the pack on disk is {} (generation {}; this node started on \
+             generation {}) — a restart adopts it; until then this node keeps the pack it \
+             started with",
+            relation.narrate(),
+            on_disk.generation,
+            boot_stamp.generation
+        );
+        *announced = Some(on_disk.clone());
+    }
+    pack_face.note_on_disk(on_disk.generation, relation, unix_secs(clock));
+    Ok(Serving::Drifted)
+}
+
+/// The install is no longer a readable pack: the loop's fail-closed exit,
+/// naming what the node started on and what the loader saw.
+fn damaged_install(
+    boot: &CredentialPack,
+    source: Option<impl Into<interflow_core::error::BoxError>>,
+) -> InterflowError {
+    let err = InterflowError::config(format!(
+        "the pack at {} no longer reads as this node's install (it started on generation {}) — \
+         refusing to continue",
+        boot.dir.display(),
+        boot.metadata.generation
+    ));
+    match source {
+        Some(source) => err.with_source(source),
+        None => err,
+    }
+}
+
+/// A standing condition is state: it is logged on its transition and never
+/// again per pass. The loader reports a rejected `state/policy` bundle as
+/// data ([`PolicyOrigin`]); this loop is the one every running node has,
+/// so it owns the announcement — attributed to the node, once per
+/// distinct verdict. Before this the loader logged on every load, and each
+/// periodic reader re-announced one stale bundle forever (every 60 s here,
+/// every 5 min in the GUI's health refresh).
+fn note_policy_origin(node: &str, last: &mut Option<PolicyOrigin>, origin: &PolicyOrigin) {
+    if last.as_ref() == Some(origin) {
+        return;
+    }
+    if let PolicyOrigin::Rejected { reason } = origin {
+        tracing::warn!(
+            node,
+            "policy_update_rejected: a bundle in state/policy was rejected — the embedded \
+             snapshot keeps serving: {reason}"
+        );
+    }
+    *last = Some(origin.clone());
+}
+
+/// The OS-metadata twin of [`note_policy_origin`]: the loader reports what
+/// it exempted as data, this loop announces it once per distinct set. The
+/// alternative faces were both wrong — failing closed turned a Finder
+/// browse of `dist/packs` into a node death within one tick
+/// (2026-11-29), and logging per load would re-announce one standing
+/// `.DS_Store` every 60 s.
+fn note_ignored_os_metadata(node: &str, last: &mut Vec<String>, ignored: &[String]) {
+    if last.as_slice() == ignored {
+        return;
+    }
+    tracing::warn!(
+        node,
+        "os_metadata_ignored: {} — the file browser left it there; it is not part of the \
+         pack and does not affect it",
+        ignored.join(", ")
+    );
+    *last = ignored.to_vec();
 }
 
 /// The offline twin of the renewal scheduler: nothing renews, nothing is
 /// fetched. Credentials live until their own expiry (fail-closed there,
 /// exactly like the registrar tier); the operator rotates before that.
+/// Same pack watch on the same [`LIFECYCLE_TICK`]: an offline node is the
+/// one an operator rotates by hand, and its directory was the least
+/// observed.
 async fn offline_watch(
-    pack_dir: &Path,
+    boot: Arc<CredentialPack>,
     log_name: Option<String>,
     clock: Arc<dyn Clock>,
+    pack_face: Arc<PackWatchFace>,
     watch: Option<TickWatch>,
-) -> Result<()> {
-    const CHECK: Duration = Duration::from_secs(3600);
+) -> Result<RestartReason> {
+    let boot_stamp = boot.stamp();
+    let node = log_name.as_deref().unwrap_or(boot.metadata.node.as_str());
     let mut warned = false;
+    let mut announced: Option<PackStamp> = None;
+    let mut serving_origin: Option<PolicyOrigin> = None;
+    let mut on_disk_origin: Option<PolicyOrigin> = None;
+    let mut serving_ignored_os: Vec<String> = Vec::new();
     loop {
         // Same first-thing attestation as the registrar loop above.
         if let Some(watch) = &watch {
             watch();
         }
-        let pack = CredentialPack::load_runtime(pack_dir).map_err(pack_error)?;
-        let node = log_name.as_deref().unwrap_or(pack.metadata.node.as_str());
-        let active = ActiveCredentialSet::load_or_bootstrap(&pack).map_err(pack_error)?;
+        let serving = serving_pack(
+            &boot,
+            &boot_stamp,
+            node,
+            &pack_face,
+            clock.as_ref(),
+            &mut announced,
+            &mut on_disk_origin,
+        )
+        .await?;
+        let pack = serving.pack(&boot);
+        note_policy_origin(node, &mut serving_origin, &pack.policy_origin);
+        note_ignored_os_metadata(node, &mut serving_ignored_os, &pack.ignored_os_metadata);
+        let active = serving.active_set(&boot)?;
         let expiry = active.earliest_expiry().map_err(pack_error)?;
         let now = clock.now_utc();
         if now >= expiry {
@@ -816,7 +1220,7 @@ async fn offline_watch(
                     .unwrap_or_default()
             );
         }
-        clock.sleep(CHECK).await;
+        clock.sleep(LIFECYCLE_TICK).await;
     }
 }
 

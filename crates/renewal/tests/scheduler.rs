@@ -1,5 +1,4 @@
 //! Scheduler-direct tests over the injected clock
-//!:
 //! 50%-TTL threshold triggering, the backoff ladder, expiry fail-closed,
 //! the 10% warning band, the offline watch's once-only 20% warning, and
 //! the CRL staleness bound.
@@ -216,7 +215,7 @@ async fn offline_watch_warns_once_at_twenty_percent_then_fails_closed() {
     capture::install_once();
     capture::clear();
     fault::clear_hook();
-    let (_dir, pack_dir) = offline_pack_dir();
+    let (_dir, pack_dir) = offline_pack_dir().await;
 
     let clock = FakeClock::at_real_now();
     let scheduler = spawn_scheduler(&pack_dir, &clock, &Arc::new(CrlPollFace::new()));

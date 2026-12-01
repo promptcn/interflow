@@ -112,8 +112,12 @@ curl --fail -H 'Host: app.example.com' http://127.0.0.1:8443/
 
 nginx must set `X-Forwarded-For`; the ingress requires it so rate limits,
 connection caps, metrics, and audit use the visitor IP rather than nginx's
-loopback address. Authentication and tunnel authorization always use the
-pack-issued mTLS identity only.
+loopback address. It must also carry a `client_max_body_size`: nginx's own
+default is `1m`, so every larger upload is answered `413` before it reaches
+interflow. Set it to the backend's upload limit — the reference `nginx.conf`
+does, and the vhosts `plan apply` renders take it from each route's
+`max_body_size` (`100m` when a route declares none). Authentication and
+tunnel authorization always use the pack-issued mTLS identity only.
 
 ## Security notes
 

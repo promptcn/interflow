@@ -29,6 +29,6 @@ pub use proxy_protocol::{
     ProxyProtocolPolicy,
 };
 pub use rate_limit::{
-    AuthRateLimiter, ByteRateLimiter, EventRateLimiter, MAX_TRACKED_CLIENTS, RateLimitScope,
-    UdpIngressLimiter,
+    AuthRateLimiter, ByteRateLimiter, EventRateLimiter, IdentityRateLimiter, MAX_TRACKED_CLIENTS,
+    RateLimitScope, UdpIngressLimiter,
 };

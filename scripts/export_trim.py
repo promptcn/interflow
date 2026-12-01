@@ -171,6 +171,33 @@ JUSTFILE_TRIMS = [
         "",
     ),
     (
+        "private-identifiers-recipe",
+        "# Private-identifier guard (export gates 1–4 as a commit-time check: private\n"
+        "# machine/service names, the contact domain outside SECURITY.md, absolute\n"
+        "# local paths, key material — scans the export whitelist, the same list the\n"
+        "# exporter copies from; enforced here and by export_public.sh on both trees)\n"
+        "private-identifiers:\n"
+        "    python3 scripts/check_private_identifiers.py\n"
+        "\n",
+        "",
+    ),
+    (
+        # Its comment cites the private environment-axes table; the recipe's
+        # subject (the dated development archive) never exports.
+        "unverified-axes-recipe",
+        "# Unverified-axis guard: implementation records that self-mark something\n"
+        "# as unverified (尚未验证) must name the environment axis it cannot be\n"
+        "# represented on (未验证项：<项> = <轴>). The enum and the per-axis CI\n"
+        "# state live in the environment-axes table at\n"
+        "# docs/ci-environment-axes.md\n"
+        "# Effective 2026-11-29; earlier records are grandfathered (dated records\n"
+        "# are never edited after the fact).\n"
+        "unverified-axes:\n"
+        "    python3 scripts/check_unverified_axes.py\n"
+        "\n",
+        "",
+    ),
+    (
         "export-trim-recipe",
         "# Export-trim pattern drift guard: the README/justfile trim patterns must\n"
         "# match the private sources exactly once, or the trim stage would fail\n"
@@ -180,12 +207,10 @@ JUSTFILE_TRIMS = [
         "    python3 scripts/export_trim.py --verify\n",
         "",
     ),
-    (
-        "ci-line",
-        "ci: fmt-check lint test deny private-tests config-reference version-contract version-surface changelog-debt product-language doc-surfaces binary-roster export-trim\n",
-        "ci: fmt-check lint test deny version-surface changelog-debt product-language doc-surfaces binary-roster\n",
-    ),
 ]
+# The `ci` recipe needs no trim: it selects stages through
+# scripts/ci_stages.sh --daily, which skips the private-only stages where
+# their scripts are absent — the same recipe line serves both trees.
 
 
 def apply_to_file(path: Path, trims: list[tuple[str, str, str]]) -> None:
@@ -215,10 +240,26 @@ def verify(private_root: Path) -> int:
     for finding in wraps:
         print(f"MISMATCH  {finding}")
         failures += 1
+    # The published copies must carry no private docs/ reference: simulate
+    # the trims in memory and run the exporter's gate-5 pattern on the
+    # result. A recipe whose comment cites docs/ lands green in `just ci`
+    # and dies at export gate 5 — the 2026-11-29 unverified-axes recipe did
+    # exactly that; this check moves that failure to commit time.
+    for file_name, trims in (("README.md", README_TRIMS), ("justfile", JUSTFILE_TRIMS)):
+        published = (private_root / file_name).read_text(encoding="utf-8")
+        for _name, old, new in trims:
+            published = published.replace(old, new)
+        for lineno, line in enumerate(published.splitlines(), start=1):
+            if re.search(r"docs/[A-Za-z0-9_.-]", line):
+                failures += 1
+                print(
+                    f"MISMATCH  published {file_name}:{lineno}: a private docs/ reference "
+                    f"survives the trims — add a trim for that block: {line.strip()[:90]}"
+                )
     if failures:
-        print("FAIL: export trim patterns drifted from the private sources (or a docs/ reference wraps) — update export_trim.py together with README.md/justfile, and keep docs/ paths on one line")
+        print("FAIL: export trim patterns drifted from the private sources (or a docs/ reference wraps, or survives into the published copy) — update export_trim.py together with README.md/justfile, and keep docs/ paths on one line")
         return 1
-    print("export trim patterns verified: each matches the private tree exactly once; no wrapped docs/ references")
+    print("export trim patterns verified: each matches the private tree exactly once; no wrapped docs/ references; the published copies cite no private docs/")
     return 0
 
 

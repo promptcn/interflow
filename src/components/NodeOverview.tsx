@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { api, isRunning, policyInverted, type NodeInfo } from "../api";
 import { useT } from "../i18n";
+import { packMovedOn } from "../lib/packStatus";
 import { shouldPromptStartAll } from "../lib/startupPrompt";
 import AddNodeDialog from "./AddNodeDialog";
 import NodeCard from "./NodeCard";
@@ -75,6 +76,25 @@ export default function NodeOverview({
     }
   };
 
+  // The pack-watch action: a node behind its own disk restarts onto the
+  // pack at its directory. The directory is validated first — a pack that
+  // no longer loads, or an older generation, comes back as this error and
+  // leaves the running node untouched.
+  const applyPack = async (node: NodeInfo) => {
+    try {
+      await api.reconcileNode(node.id);
+      await onChanged();
+    } catch (e) {
+      onError(
+        t("overview.actionFailed", {
+          action: t("common.apply"),
+          name: node.name,
+          error: String(e),
+        }),
+      );
+    }
+  };
+
   // Aggregate line parts, non-zero only — silence when everything is fine.
   const runningCount = nodes.filter((n) => isRunning(n.state)).length;
   const failedCount = nodes.filter(
@@ -93,6 +113,9 @@ export default function NodeOverview({
   // must speak them even when nobody opens a card. Users don't visit a
   // detail page to discover a deadlock.
   const staleCount = nodes.filter((n) => policyInverted(n.policy)).length;
+  // Nodes still running a pack their directory has moved on from — an
+  // out-of-band rotate nobody has adopted yet.
+  const packChangedCount = nodes.filter((n) => packMovedOn(n.pack)).length;
   const pendingCount = nodes.reduce(
     (acc, n) =>
       acc + (n.proposals?.filter((p) => p.status.status === "pending").length ?? 0),
@@ -128,6 +151,16 @@ export default function NodeOverview({
               </Hint>
             </>
           )}
+          {packChangedCount > 0 && (
+            <>
+              {" · "}
+              <Hint text={t("overview.packChangedTitle")}>
+                <span className="text-warn">
+                  {t("overview.packChangedCount", { n: String(packChangedCount) })}
+                </span>
+              </Hint>
+            </>
+          )}
           {pendingCount > 0 && (
             <>
               {" · "}
@@ -148,6 +181,7 @@ export default function NodeOverview({
             node={node}
             onOpen={() => onOpen(node.id)}
             onQuickAction={() => void quickAction(node)}
+            onApply={() => void applyPack(node)}
           />
         ))}
         <button

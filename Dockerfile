@@ -30,7 +30,12 @@
 ARG BINARY=interflow-mesh
 
 # -------- builder stage --------
-FROM rust:1.97-slim AS builder
+# The image's compiler is the pinned one (rust-toolchain.toml; held in
+# lockstep by scripts/check_ci_stages.py) — the same compiler that passed
+# ci and built the release archives. rust-toolchain.toml is in the build
+# context and names this exact toolchain, so rustup inside the image
+# resolves to what is already installed and downloads nothing.
+FROM rust:1.99.1-slim AS builder
 
 ARG BINARY
 

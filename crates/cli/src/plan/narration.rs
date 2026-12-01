@@ -48,6 +48,9 @@ pub mod promise {
     pub const HUB_WATERMARKS_REQUERIED: &str = "re-queried at apply time";
     /// The baseline digest cache heals in the bookkeeping alone.
     pub const BASELINE_CACHE_REFRESH: &str = "refreshes the baseline digest in the bookkeeping";
+    /// The nginx fragments the front proxy serves change with the next
+    /// apply — they have no hot-reload lane, so a copy + reload follows it.
+    pub const FRONT_PROXY_HANDOFF: &str = "the front proxy needs the new nginx fragments";
 }
 
 /// What the write face (`plan apply`) reports having done. Every line that
@@ -63,7 +66,8 @@ pub mod action {
     /// The true no-op's tail.
     pub const NOTHING_TO_DO: &str = "nothing to do";
     /// The bookkeeping-only cache refresh's tail.
-    pub const RESTAMPED: &str = "baseline digest cache refreshed (no render, no publish)";
+    pub const RESTAMPED: &str = "baseline digest cache refreshed (no pack rendered, no policy \
+                                 published)";
     /// A stale tree or diverged watermarks broke the no-op (the ✔'s head).
     pub const MANIFEST_UNCHANGED_BUT: &str = "✔ manifest unchanged, but";
     /// The stale-tree full render: packs re-render AND a generation
@@ -83,6 +87,9 @@ pub mod action {
     /// infrastructure side effect of the first write — NOT a deployment
     /// action diff predicts; listed so the ✔-line scanner knows it).
     pub const BACKUP_CONFIGURED: &str = "✔ issuer store backup configured";
+    /// The served fragment set changed in dist: the front proxy must
+    /// receive it by hand — a new public host is not served until then.
+    pub const FRONT_PROXY_HANDOFF: &str = "front proxy: install the new nginx fragments";
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +184,17 @@ pub(super) fn hub_watermarks_caveat() -> String {
     )
 }
 
+/// The front-proxy handoff, read-face tense: the nginx fragments the front
+/// proxy serves change with the next apply, and nothing delivers them —
+/// the operator does, once apply has run.
+pub(super) fn front_proxy_handoff_preview() -> String {
+    format!(
+        "⚠ {} — the served fragment set changes with the next `plan apply`; copy nginx/ into \
+         the front proxy and reload nginx once it has run",
+        promise::FRONT_PROXY_HANDOFF
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Write face (`plan apply`) — the present tense.
 // ---------------------------------------------------------------------------
@@ -185,6 +203,21 @@ pub(super) fn force_rerender_notice() -> String {
     "⚠ --force-rerender: the no-op gate is skipped — every pack re-renders above the \
      watermarks (generation continuity preserved)"
         .to_owned()
+}
+
+/// The render/engine version-skew verdict: the installed GUI's engine
+/// predates this render, and GUI legs run packs straight from the dist
+/// tree — the strict node.toml parser (fail-closed, by design) refuses the
+/// newer shape on Start. The prescription orders the migration: engine
+/// first, legs second.
+pub(super) fn local_gui_engine_skew(gui_tag: &str) -> String {
+    format!(
+        "⚠ the local GUI engine ({gui_tag}) predates this render ({render}) — GUI legs \
+         run packs straight from the dist tree and may fail to start on the new \
+         node.toml shape; upgrade the local GUI first (just upgrade-gui), then \
+         restart its legs",
+        render = interflow_buildinfo::BUILD_TAG,
+    )
 }
 
 /// The stale-cache ℹ, write-face tense: the snapshot arbitration just
@@ -207,19 +240,20 @@ pub(super) fn pack_tree_stale_action(stale: &TreeStale) -> String {
     )
 }
 
-pub(super) fn already_applied_restamped(generation: u64) -> String {
+/// The no-op fork's headline: the declaration is applied and nothing is
+/// minted. The tail says what else this apply did — a bookkeeping-only
+/// cache refresh, a healed fragment set, or nothing at all. A healed
+/// fragment set is not "nothing to do": the front proxy is waiting.
+pub(super) fn already_applied(generation: u64, restamped: bool, fragments_lagged: bool) -> String {
+    let tail = match (restamped, fragments_lagged) {
+        (false, false) => action::NOTHING_TO_DO.to_owned(),
+        (true, false) => action::RESTAMPED.to_owned(),
+        (false, true) => "but the nginx fragments in dist lagged".to_owned(),
+        (true, true) => format!("{}; the nginx fragments in dist lagged", action::RESTAMPED),
+    };
     format!(
-        "{} — policy generation {generation} is live; {}",
-        action::ALREADY_APPLIED,
-        action::RESTAMPED
-    )
-}
-
-pub(super) fn already_applied_nothing_to_do(generation: u64) -> String {
-    format!(
-        "{} — policy generation {generation} is live, {}",
-        action::ALREADY_APPLIED,
-        action::NOTHING_TO_DO
+        "{} — policy generation {generation} is live, {tail}",
+        action::ALREADY_APPLIED
     )
 }
 
@@ -288,6 +322,59 @@ pub(super) fn embedded_revocation_snapshot() -> String {
     )
 }
 
+/// The front-proxy handoff, write-face tense: the fragment set the front
+/// proxy serves changed in dist and nothing delivers it — these lines are
+/// the operator's whole remaining step.
+///
+/// The copy is the glob form on purpose: `cp -r <dir> <existing dir>`
+/// nests the source inside the target on the second run, and this handoff
+/// is by definition a step that recurs. `first_time` adds the one-time
+/// nginx.conf hook-up; `superseded` names the files the front proxy still
+/// holds that the render set retired; `ingress` (the node whose pack
+/// verifies the result) is absent only for a declaration without one.
+pub(super) fn front_proxy_handoff_action(
+    out_root: &Path,
+    first_time: bool,
+    superseded: &[String],
+    ingress: Option<&str>,
+) -> Vec<String> {
+    let out = out_root.display();
+    // The warning sign marks it as what it is: a step left to the operator
+    // — the same sigil as apply's other attention lines, and as the read
+    // face's promise of this very step.
+    let mut lines = vec![format!("⚠ {} —", action::FRONT_PROXY_HANDOFF)];
+    if first_time {
+        lines.push("  hook the fragments into your nginx (once):".to_owned());
+        lines.push("    http:   include /etc/nginx/interflow/http/*.conf;".to_owned());
+        lines.push(
+            "    stream: stream { include /etc/nginx/interflow/stream/*.conf; }   # nginx.conf \
+             top level"
+                .to_owned(),
+        );
+    }
+    lines.push(format!(
+        "  sudo cp {out}/nginx/http/*.conf {root}/http/",
+        root = crate::render::DEPLOYED_NGINX_ROOT
+    ));
+    lines.push(format!(
+        "  sudo cp {out}/nginx/stream/*.conf {root}/stream/",
+        root = crate::render::DEPLOYED_NGINX_ROOT
+    ));
+    lines.push("  sudo nginx -t && sudo nginx -s reload".to_owned());
+    if !superseded.is_empty() {
+        lines.push(format!(
+            "  remove on the front proxy (no longer rendered): {}",
+            superseded.join(", ")
+        ));
+    }
+    if let Some(node) = ingress {
+        lines.push(format!(
+            "  then verify: interflow-cli doctor ingress --pack {out}/packs/ingress-{node}"
+        ));
+    }
+    lines
+}
+
 // ---------------------------------------------------------------------------
 // Stage face (`plan stage`) — packaging narration.
 // ---------------------------------------------------------------------------
@@ -295,10 +382,9 @@ pub(super) fn embedded_revocation_snapshot() -> String {
 /// The stage drift sentinel: staging renders the nginx fragments fresh
 /// from the current declaration with the current build, and this ℹ names
 /// the gap whenever the dist tree's copies differ — an older build
-/// rendered them, or the declaration moved since the last apply (the
-/// policy-only fast path signs a generation without refreshing the
-/// fragments). The next `plan apply` rewrites dist and the signal
-/// disappears.
+/// rendered them, or the declaration moved since the last apply. Every
+/// `plan apply` converges the derived tree on every fork, so the next one
+/// does refresh dist, whatever it has to mint besides.
 pub(super) fn stage_fragments_re_rendered(rels: &[String]) -> String {
     format!(
         "ℹ nginx fragments re-rendered from the current declaration — the dist copies differ \

@@ -88,6 +88,9 @@ async fn run(
     let mut next_tick = tokio::time::Instant::now() + NODE_STATUS_REPORT_INTERVAL;
     // Warn-once bookkeeping (the distinct-reason discipline).
     let mut warned_error: Option<String> = None;
+    // A 429's server-declared spacing: retrying a rate-limited report on
+    // the tick cadence turned denials into a per-tick spray.
+    let mut retry_gate = super::backoff::RetryGate::default();
 
     loop {
         tokio::select! {
@@ -105,6 +108,10 @@ async fn run(
         }
         next_tick = tokio::time::Instant::now() + NODE_STATUS_REPORT_INTERVAL;
 
+        if retry_gate.paused(tokio::time::Instant::now()) {
+            continue;
+        }
+
         let now = u64::try_from(interflow_identity::expiry::now_unix()).unwrap_or(0);
         let quality = connection.snapshot(now);
         let report = NodeStatusReport {
@@ -119,6 +126,7 @@ async fn run(
         };
         if let Err(e) = tunnel.report_node_status(&report).await {
             metrics::counter!("interflow_agent_node_status_report_failures_total").increment(1);
+            retry_gate.note_rejection(&e, tokio::time::Instant::now(), &log_name, "node-status");
             let reason = e.to_string();
             if warned_error.as_deref() != Some(reason.as_str()) {
                 warn!(
@@ -130,6 +138,7 @@ async fn run(
             }
             continue;
         }
+        retry_gate.note_success(&log_name, "node-status");
         if warned_error.is_some() {
             info!(node = %log_name, "node-status report recovered");
             warned_error = None;

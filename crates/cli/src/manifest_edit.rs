@@ -28,6 +28,7 @@
 //! agent roles).
 
 use interflow_core::error::{InterflowError, Result};
+use interflow_identity::body_size::{BodySizeLimit, BodySizeParseError};
 use interflow_identity::issuance::{
     DEFAULT_LEAF_TTL_SECONDS, MAX_LEAF_TTL_SECONDS, MIN_LEAF_TTL_SECONDS,
     OFFLINE_DEFAULT_LEAF_TTL_SECONDS, OFFLINE_MAX_LEAF_TTL_SECONDS, OFFLINE_MIN_LEAF_TTL_SECONDS,
@@ -53,6 +54,10 @@ pub struct ManifestSummary {
     pub manifest: Manifest,
     pub leaf_ttl: LeafTtlBounds,
     pub agent_roles: BTreeMap<String, AgentRole>,
+    /// The ceiling a route renders when it declares none — the renderer's
+    /// own constant, so the form's hint and the rendered vhost cannot
+    /// disagree.
+    pub default_max_body_size: BodySizeLimit,
     /// Full `validate()` diagnostics, human-readable (the same phrasing
     /// `plan validate` prints). Empty when the document is valid.
     pub issues: Vec<String>,
@@ -159,6 +164,7 @@ pub fn summarize(text: &str) -> Result<ManifestSummary> {
         manifest,
         leaf_ttl,
         agent_roles,
+        default_max_body_size: crate::render::DEFAULT_MAX_BODY_SIZE,
         issues,
     })
 }
@@ -358,6 +364,10 @@ pub struct MeshEgressEdit {
 pub struct RouteEdit {
     pub host: String,
     pub service: String,
+    /// The route's request-body ceiling as typed (`"25m"`); blank leaves
+    /// the renderer's default. Parsed at this boundary — a value that could
+    /// never be rendered is refused before the document moves.
+    pub max_body_size: Option<String>,
 }
 
 /// Applies one edit to the manifest text and returns the rewritten text.
@@ -401,7 +411,7 @@ pub fn apply_edit(text: &str, edit: &ManifestEdit) -> Result<String> {
                 || non_blank(edit.directory.as_deref()).is_some();
             if root.contains_key("public_tls") || carries_something {
                 let tls = section_table(root, "public_tls")?;
-                set_enum(tls, "mode", tls_mode_text(edit.mode), "acme");
+                set_enum(tls, "mode", edit.mode.as_str(), "acme");
                 set_str(tls, "email", non_blank(edit.email.as_deref()));
                 set_str(tls, "directory", non_blank(edit.directory.as_deref()));
             }
@@ -631,10 +641,21 @@ pub fn apply_edit(text: &str, edit: &ManifestEdit) -> Result<String> {
             }
         }
         ManifestEdit::UpsertRoute(edit) => {
+            // Parsed before the document is touched: what is not a ceiling
+            // never becomes text.
+            let ceiling = match non_blank(edit.max_body_size.as_deref()) {
+                Some(typed) => Some(
+                    typed
+                        .parse::<BodySizeLimit>()
+                        .map_err(|e| route_body_size_refused(&edit.host, e))?,
+                ),
+                None => None,
+            };
             let routes = array_of_tables_mut(root, "route")?;
             upsert_entry(routes, "host", edit.host.trim(), |entry| {
                 set_str(entry, "host", Some(edit.host.trim()));
                 set_str(entry, "service", Some(edit.service.trim()));
+                set_body_size(entry, ceiling);
             });
         }
         ManifestEdit::RemoveRoute { host } => {
@@ -661,14 +682,6 @@ pub fn apply_edit(text: &str, edit: &ManifestEdit) -> Result<String> {
     Ok(edited)
 }
 
-const fn tls_mode_text(mode: PublicTlsMode) -> &'static str {
-    match mode {
-        PublicTlsMode::Acme => "acme",
-        PublicTlsMode::FrontendProxy => "frontend-proxy",
-        PublicTlsMode::Manual => "manual",
-    }
-}
-
 const fn identity_mode_text(mode: IdentityMode) -> &'static str {
     match mode {
         IdentityMode::Registrar => "registrar",
@@ -685,6 +698,12 @@ const fn protocol_text(protocol: MeshProtocol) -> &'static str {
 
 fn unknown(kind: &str, name: &str) -> InterflowError {
     InterflowError::config(format!("the manifest declares no {kind} {name:?}"))
+}
+
+/// A typed ceiling the document refused: the route named, the reason the
+/// type gave.
+fn route_body_size_refused(host: &str, reason: BodySizeParseError) -> InterflowError {
+    InterflowError::config(format!("route {host:?} max_body_size: {reason}")).with_source(reason)
 }
 
 /// `Some(trimmed)` for a non-blank optional string, else `None`.
@@ -728,6 +747,32 @@ fn set_str(table: &mut Table, key: &str, desired: Option<&str>) {
             }
         },
     }
+}
+
+/// The route's request-body ceiling: `None` removes the key (the renderer's
+/// default), a value writes the ceiling's canonical spelling.
+///
+/// Ceilings compare by value, not by text. The form shows a route's ceiling
+/// canonically (`25m`) for a document that may say `25M` or `25600K`, and
+/// resubmits what it shows — an equal ceiling therefore rewrites nothing,
+/// and the operator's own spelling and its inline comment survive the
+/// round-trip.
+fn set_body_size(table: &mut Table, desired: Option<BodySizeLimit>) {
+    const KEY: &str = "max_body_size";
+    let Some(desired) = desired else {
+        table.remove(KEY);
+        return;
+    };
+    let same = table
+        .get(KEY)
+        .and_then(Item::as_value)
+        .and_then(Value::as_str)
+        .and_then(|current| current.parse::<BodySizeLimit>().ok())
+        .is_some_and(|current| current == desired);
+    if same {
+        return;
+    }
+    set_str(table, KEY, Some(&desired.to_string()));
 }
 
 /// Integer twin of [`set_str`] (the timeout knobs; bounded 1..=86400 by
@@ -1543,6 +1588,7 @@ target_addr = "127.0.0.1:3000"
 [[route]]
 host = "app.example.com"
 service = "default/desktop/asr"
+max_body_size = "25M" # the backend's own limit, spelled the operator's way
 "#;
         let summary = summarize(KITCHEN_SINK).unwrap();
         assert!(summary.issues.is_empty(), "{:?}", summary.issues);
@@ -1599,6 +1645,9 @@ service = "default/desktop/asr"
             ManifestEdit::UpsertRoute(RouteEdit {
                 host: manifest.route[0].host.clone(),
                 service: manifest.route[0].service.clone(),
+                // What the form shows: the canonical spelling of a document
+                // that says `25M`.
+                max_body_size: manifest.route[0].max_body_size.map(|size| size.to_string()),
             }),
             ManifestEdit::UpsertWorkspace("default".into()),
         ];
@@ -1643,6 +1692,99 @@ service = "default/desktop/asr"
             !cleared.contains("quic_listen"),
             "a blank quic_listen removes the key (QUIC off): {cleared}"
         );
+    }
+
+    /// A route's ceiling sets, updates and clears canonically, is compared
+    /// by value, and refuses what could never be rendered — before the
+    /// document moves.
+    #[test]
+    fn route_body_size_sets_updates_and_clears() {
+        const FRONTED: &str = r#"
+[realm]
+id = "t"
+control_endpoint = "tunnel.example.com:443"
+
+[public_tls]
+mode = "frontend-proxy"
+
+[identity]
+mode = "offline"
+
+[ingress.edge]
+workspaces = ["default"]
+
+[workspace.default]
+
+[agent.desktop]
+workspace = "default"
+
+[[agent.desktop.services]]
+id = "asr"
+address = "127.0.0.1:8080"
+
+[[route]]
+host = "asr.example.com"
+service = "default/desktop/asr"
+"#;
+        let route = |host: &str, max_body_size: Option<&str>| {
+            ManifestEdit::UpsertRoute(RouteEdit {
+                host: host.into(),
+                service: "default/desktop/asr".into(),
+                max_body_size: max_body_size.map(ToOwned::to_owned),
+            })
+        };
+
+        // Set on an existing route.
+        let set = apply_edit(FRONTED, &route("asr.example.com", Some("25M"))).unwrap();
+        assert!(
+            set.contains("max_body_size = \"25m\"\n"),
+            "the ceiling lands canonically: {set}"
+        );
+        assert_eq!(
+            Manifest::parse(&set).unwrap().route[0]
+                .max_body_size
+                .map(BodySizeLimit::as_bytes),
+            Some(25 * 1024 * 1024)
+        );
+
+        // Equal by value, however spelled: the document does not move.
+        for respelling in ["25m", "25600K", "26214400"] {
+            let same = apply_edit(&set, &route("asr.example.com", Some(respelling))).unwrap();
+            assert_eq!(same, set, "{respelling} is the same ceiling");
+        }
+
+        // Update.
+        let updated = apply_edit(&set, &route("asr.example.com", Some("2m"))).unwrap();
+        assert!(updated.contains("max_body_size = \"2m\"\n"), "{updated}");
+
+        // Clear: blank is absence, the renderer's default.
+        for blank in [None, Some("   ")] {
+            let cleared = apply_edit(&updated, &route("asr.example.com", blank)).unwrap();
+            assert!(!cleared.contains("max_body_size"), "{cleared}");
+        }
+
+        // A new route is created carrying its ceiling.
+        let added = apply_edit(FRONTED, &route("tts.example.com", Some("1g"))).unwrap();
+        assert!(
+            added.contains("host = \"tts.example.com\"\nservice = \"default/desktop/asr\"\nmax_body_size = \"1g\"\n"),
+            "{added}"
+        );
+        assert!(Manifest::parse(&added).is_ok());
+
+        // What can never be rendered is refused with the route and the
+        // reason, and the document is untouched.
+        for (typed, reason) in [
+            ("0", "removes the request-body ceiling"),
+            ("1.5m", "invalid size"),
+            ("1m;", "invalid size"),
+        ] {
+            let refused = apply_edit(FRONTED, &route("asr.example.com", Some(typed))).unwrap_err();
+            let chain = error_chain(&refused);
+            assert!(
+                chain.contains("asr.example.com") && chain.contains(reason),
+                "{typed}: {chain}"
+            );
+        }
     }
 
     /// Upsert-by-name patches the matching entry in place (entry comments

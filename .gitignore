@@ -10,6 +10,13 @@ dist/
 stage/
 artifacts/
 
+# pnpm artifacts never land: npm is the sole package manager (CI runs npm ci;
+# node_modules/@tauri-apps/cli is vendored). The corepack pnpm shim ships with
+# node — an agent session ran it once (2026-11-13), and its fresh ^-resolution
+# broke the tauri npm/crate minor alignment that `tauri build` gates on.
+pnpm-lock.yaml
+pnpm-workspace.yaml
+
 # release binaries (scripts/build-*.sh output; artifacts/ itself is ignored above)
 *.zip
 *.log

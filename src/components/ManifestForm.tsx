@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, X } from "lucide-react";
 import { useT, type TFn } from "../i18n";
+import { routeFrontProxy } from "../lib/routeForm";
 import {
   Badge,
   Button,
@@ -83,6 +84,7 @@ export default function ManifestForm({
       <RoutesSection
         key={JSON.stringify(summary.routes)}
         routes={summary.routes}
+        frontProxy={routeFrontProxy(summary)}
         busy={busy}
         onEdit={onEdit}
       />
@@ -1220,10 +1222,12 @@ function IngressSection({
 
 function RoutesSection({
   routes,
+  frontProxy,
   busy,
   onEdit,
 }: {
   routes: ManifestSummaryDto["routes"];
+  frontProxy: { defaultMaxBodySize: string } | null;
   busy: boolean;
   onEdit: Edit;
 }) {
@@ -1257,6 +1261,18 @@ function RoutesSection({
           <span className="font-mono text-small text-fg-2">
             {route.service}
           </span>
+          {/* Behind a front proxy: the ceiling the vhost carries, the
+              default marked as one. */}
+          {frontProxy !== null && (
+            <span className="text-small text-fg-3">
+              ·{" "}
+              {route.max_body_size !== null
+                ? t("form.routeMaxBody", { size: route.max_body_size })
+                : t("form.routeMaxBodyDefault", {
+                    size: frontProxy.defaultMaxBodySize,
+                  })}
+            </span>
+          )}
           <span className="flex-1" />
           <Button
             size="sm"
@@ -1285,12 +1301,11 @@ function RoutesSection({
       {dialog && (
         <RouteDialog
           initial={dialog.route}
+          frontProxy={frontProxy}
           busy={busy}
           onClose={() => setDialog(null)}
           onConfirm={async (edit) => {
-            const ok = await onEdit({
-              UpsertRoute: { host: edit.host, service: edit.service },
-            });
+            const ok = await onEdit({ UpsertRoute: edit });
             if (ok) setDialog(null);
           }}
         />

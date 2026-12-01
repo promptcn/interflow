@@ -13,7 +13,8 @@ use crate::SharedState;
 use crate::contract::{
     AddNodeParams, AddedNodeDto, ApplyReportDto, ChangeStateDto, ControlProposalDto,
     DeployContextDto, DeployDefaultsDto, DeployPackDto, DeployPrefsDto, DeploymentDto,
-    EditActionDto, EditedManifestDto, FleetDto, GuiPrefsDto, HubOverviewDto, ImportedPackDto,
+    DeploymentForgetDto, EditActionDto, EditedManifestDto, FleetDto, ForgetErrorDto,
+    ForgetErrorKindDto, GuiPrefsDto, HubObservationDto, HubOverviewDto, ImportedPackDto,
     IssueNodeParams, LocalNodeRefDto, ManifestSummaryDto, ManifestTemplateParams,
     MeshTemplateParams, NodeInfo, NodePrefs, NodeUpdateFailureDto, PackInspection,
     ProposalSubmitOutcomeDto, PublishKindDto, PublishResultDto, SealedPackDto, StartupNoticeDto,
@@ -80,6 +81,8 @@ pub fn node_infos(manager: &node::NodeManager) -> Vec<NodeInfo> {
         .map(|snapshot| {
             let id = snapshot.spec.id.clone();
             let mut info: NodeInfo = snapshot.into();
+            info = with_installed_generation(manager, info);
+            info.pack = manager.pack_plane(&id).map(Into::into);
             info.credential = manager.credential_health(&id).map(Into::into);
             info.policy = manager.policy_plane(&id).map(Into::into);
             info.peers = manager.peers_plane(&id).map(Into::into);
@@ -96,6 +99,17 @@ pub fn node_infos(manager: &node::NodeManager) -> Vec<NodeInfo> {
             info
         })
         .collect()
+}
+
+/// Completes a node's `generation` from the pack it is on: what its engine
+/// booted on while that runs, else what is installed at its directory. The
+/// snapshot carries only the booted stamp; the manager reads a stopped
+/// node's install off disk (two small reads, no lock held over them).
+fn with_installed_generation(manager: &node::NodeManager, mut info: NodeInfo) -> NodeInfo {
+    if let Some(stamp) = manager.installed_stamp(&info.id) {
+        info.generation = u32::try_from(stamp.generation).unwrap_or(u32::MAX);
+    }
+    info
 }
 
 /// Validates a pack directory through the shared funnel and reports what it
@@ -127,8 +141,6 @@ pub async fn add_node(
         pack_dir: std::path::PathBuf::from(&params.pack_dir),
         transport: params.transport.map(TransportKind::from),
         hub_quic_addr: params.hub_quic_addr.filter(|s| !s.trim().is_empty()),
-        generation: info.generation,
-        pack_digest: info.digest,
         pack_services: info.services,
         pack_mesh: info.mesh,
         pack_listen: info.listen,
@@ -142,7 +154,8 @@ pub async fn add_node(
         .into_iter()
         .find(|s| s.spec.id == id)
         .expect("just inserted");
-    Ok(created.into())
+    let info: NodeInfo = created.into();
+    Ok(with_installed_generation(&manager(&state)?, info))
 }
 
 /// Removes a node (must be stopped).
@@ -507,20 +520,17 @@ pub async fn deploy_apply(
     out: String,
 ) -> Result<ApplyReportDto, String> {
     let (manifest, issuer, out) = (expanded(&manifest), expanded(&issuer), expanded(&out));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::apply(
-            &manifest,
-            &issuer,
-            &out,
-            false,
-            &interflow_cli::plan::BackupInitOptions::default(),
-            false,
-        )
-        .map(ApplyReportDto::from)
-        .map_err(|e| e.to_string())
-    })
+    interflow_cli::plan::apply(
+        &manifest,
+        &issuer,
+        &out,
+        false,
+        &interflow_cli::plan::BackupInitOptions::default(),
+        false,
+    )
     .await
-    .map_err(|e| e.to_string())?
+    .map(ApplyReportDto::from)
+    .map_err(|e| e.to_string())
 }
 
 /// The bookkeeping-level "would apply do anything" pre-check — the Deploy
@@ -537,34 +547,27 @@ pub async fn deploy_change_state(
     out: String,
 ) -> Result<ChangeStateDto, String> {
     let (manifest, issuer, out) = (expanded(&manifest), expanded(&issuer), expanded(&out));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::change_state(&manifest, &issuer, &out)
-            .map(ChangeStateDto::from)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::plan::change_state(&manifest, &issuer, &out)
+        .await
+        .map(ChangeStateDto::from)
+        .map_err(|e| e.to_string())
 }
 
 /// The running hub's operator overview (watermarks + fleet presence and
 /// pull convergence) — the Apply-result card and the fleet table's online
-/// column. `None` = the manifest names no hub endpoint. Errors (hub
-/// unreachable / issuer unreadable) surface as the caller's hint text.
+/// column. The dial's VERDICT rides out whole (the same
+/// [`HubObservationDto`] vocabulary as `fleet_overview`): an absent
+/// picture carries its cause instead of a bare `None`; local failures
+/// (manifest unreadable) surface as the caller's hint text.
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)] // Tauri command parameters must be injected by value
 pub async fn deploy_hub_overview(
     manifest: String,
     issuer: String,
-) -> Result<Option<HubOverviewDto>, String> {
+) -> Result<HubObservationDto, String> {
     let (manifest, issuer) = (expanded(&manifest), expanded(&issuer));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::hub_overview(&manifest, &issuer)
-            .map(|o| o.map(HubOverviewDto::from))
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    hub_observation_dto(interflow_cli::plan::hub_overview(&manifest, &issuer).await)
 }
 
 /// Stream pause/resume, hub path (for streams whose source node runs
@@ -582,13 +585,10 @@ pub async fn stream_pause_hub(
     pause: bool,
 ) -> Result<bool, String> {
     let (manifest, issuer) = (expanded(&manifest), expanded(&issuer));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::streams::queue_stream_op(&manifest, &issuer, &agent, &name, pause)
-            .map(|queued| queued.is_some_and(|q| q.pending))
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::streams::queue_stream_op(&manifest, &issuer, &agent, &name, pause)
+        .await
+        .map(|queued| queued.is_some_and(|q| q.pending))
+        .map_err(|e| e.to_string())
 }
 
 /// Node maintenance on/off, hub path (control credential).
@@ -602,13 +602,10 @@ pub async fn maintenance_hub(
     on: bool,
 ) -> Result<bool, String> {
     let (manifest, issuer) = (expanded(&manifest), expanded(&issuer));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::streams::hub_maintenance(&manifest, &issuer, &agent, on)
-            .map(|note| note.is_some())
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::streams::hub_maintenance(&manifest, &issuer, &agent, on)
+        .await
+        .map(|note| note.is_some())
+        .map_err(|e| e.to_string())
 }
 
 /// Stream pause/resume on a LOCAL node (in-process; no hub dependency —
@@ -636,13 +633,10 @@ pub async fn deploy_list_proposals(
     issuer: String,
 ) -> Result<Option<Vec<ControlProposalDto>>, String> {
     let (manifest, issuer) = (expanded(&manifest), expanded(&issuer));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::list_proposals(&manifest, &issuer)
-            .map(|list| list.map(|l| l.into_iter().map(Into::into).collect()))
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::plan::list_proposals(&manifest, &issuer)
+        .await
+        .map(|list| list.map(|l| l.into_iter().map(Into::into).collect()))
+        .map_err(|e| e.to_string())
 }
 
 /// Approve one stream proposal: edit the manifest (the single source of
@@ -659,13 +653,10 @@ pub async fn deploy_approve_proposal(
     id: String,
 ) -> Result<ApplyReportDto, String> {
     let (manifest, issuer, out) = (expanded(&manifest), expanded(&issuer), expanded(&out));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::approve_proposal(&manifest, &issuer, &out, &id, false)
-            .map(ApplyReportDto::from)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::plan::approve_proposal(&manifest, &issuer, &out, &id, false)
+        .await
+        .map(ApplyReportDto::from)
+        .map_err(|e| e.to_string())
 }
 
 /// Reject one stream proposal with a reason (the requester's GUI shows it
@@ -680,12 +671,9 @@ pub async fn deploy_reject_proposal(
     reason: String,
 ) -> Result<(), String> {
     let (manifest, issuer) = (expanded(&manifest), expanded(&issuer));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::reject_proposal(&manifest, &issuer, &id, &reason)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::plan::reject_proposal(&manifest, &issuer, &id, &reason)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Submits one self-service stream proposal through a running mesh
@@ -719,19 +707,21 @@ pub async fn deploy_list_packs(
     let packs = tauri::async_runtime::spawn_blocking(move || deploy::list_packs(&root))
         .await
         .map_err(|e| e.to_string())??;
-    let local: Vec<(String, String, String, u64, String)> = manager(&state)?
-        .snapshots()
+    // The local side: which pack each managed node is on, read from the
+    // pack itself (booted stamp while running, the install on disk
+    // otherwise) — never a cache that an out-of-band change could stale.
+    let local: Vec<(String, String, String, u32, String)> = manager(&state)?
+        .local_stamps()
         .into_iter()
-        .filter_map(|s| {
-            s.spec.principal.map(|p| {
-                (
-                    p,
-                    s.spec.id,
-                    s.spec.name,
-                    s.spec.generation,
-                    s.spec.pack_digest,
-                )
-            })
+        .filter_map(|(principal, id, name, stamp)| {
+            let stamp = stamp?;
+            Some((
+                principal,
+                id,
+                name,
+                u32::try_from(stamp.generation).unwrap_or(u32::MAX),
+                stamp.digest,
+            ))
         })
         .collect();
     Ok(packs
@@ -743,7 +733,7 @@ pub async fn deploy_list_packs(
                     (principal == &pack.principal).then(|| LocalNodeRefDto {
                         id: id.clone(),
                         name: name.clone(),
-                        generation: u32::try_from(*generation).unwrap_or(u32::MAX),
+                        generation: *generation,
                         digest: digest.clone(),
                     })
                 });
@@ -807,13 +797,46 @@ pub async fn deploy_update_node(
     let report = manager(&state)?
         .update_pack(&node_id, std::path::Path::new(&source_dir))
         .await?;
-    let node = manager(&state)?
+    let node = updated_node(&state, &node_id)?;
+    Ok(UpdatedNodeDto {
+        node,
+        generation_from: u32::try_from(report.generation_from).unwrap_or(u32::MAX),
+        generation_to: u32::try_from(report.generation_to).unwrap_or(u32::MAX),
+        restarted: report.restarted,
+    })
+}
+
+/// The node an update/reconcile command returns: its snapshot with the
+/// installed generation and the pack plane merged (what `list_nodes` would
+/// show for it).
+fn updated_node(state: &State<'_, SharedState>, node_id: &str) -> Result<NodeInfo, String> {
+    let manager = manager(state)?;
+    let node = manager
         .snapshots()
         .into_iter()
         .find(|s| s.spec.id == node_id)
         .ok_or_else(|| i18n::current().err_node_vanished.to_string())?;
+    let mut info: NodeInfo = node.into();
+    info = with_installed_generation(&manager, info);
+    info.pack = manager.pack_plane(node_id).map(Into::into);
+    Ok(info)
+}
+
+/// Makes a running node adopt the pack now at its directory — the action
+/// behind the card's "pack changed on disk" face. Validated first (it must
+/// still be this node's pack, and not an older generation); then a stop and
+/// a start onto the new content. Idempotent.
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)] // Tauri command parameters must be deserialized by value
+pub async fn reconcile_node(
+    state: State<'_, SharedState>,
+    node_id: String,
+) -> Result<UpdatedNodeDto, String> {
+    let report = manager(&state)?.reconcile(&node_id).await?;
+    let node = updated_node(&state, &node_id)?;
     Ok(UpdatedNodeDto {
-        node: node.into(),
+        node,
         generation_from: u32::try_from(report.generation_from).unwrap_or(u32::MAX),
         generation_to: u32::try_from(report.generation_to).unwrap_or(u32::MAX),
         restarted: report.restarted,
@@ -851,11 +874,9 @@ pub async fn deploy_revoke(
     reason: String,
 ) -> Result<Vec<String>, String> {
     let (issuer, pack) = (expanded(&issuer), expanded(&pack));
-    tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::revoke(&issuer, &pack, &reason, None, false).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    interflow_cli::plan::revoke(&issuer, &pack, &reason, None, false)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Appends a node to the manifest — the issue wizard's core step, the GUI
@@ -1072,14 +1093,46 @@ pub fn gui_prefs_save(app: tauri::AppHandle, prefs: GuiPrefsDto) -> Result<(), S
 /// Lists the deployments under `~/interflow-deployments` (name-sorted). A
 /// missing root is an empty list — the first-run onboarding entry, not an
 /// error.
+///
+/// Each row carries its machine role. The disk-floor reading comes from
+/// discovery itself; the observation face sits ABOVE it: when the machine's
+/// recorded hub verdict (the watcher's last cycle, the fleet's last pull)
+/// against THIS folder says trust-mismatch, the row is stranded no matter
+/// what it carries on disk — reading the record costs no dial, so hub
+/// latency still cannot hold the local view hostage.
 #[tauri::command]
 #[specta::specta]
-#[allow(clippy::unnecessary_wraps)] // Tauri command shape
-pub fn deployment_list() -> Result<Vec<DeploymentDto>, String> {
-    Ok(crate::deployment::discover()
+#[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)] // Tauri command shape
+pub fn deployment_list(state: State<'_, SharedState>) -> Result<Vec<DeploymentDto>, String> {
+    Ok(deployment_rows(
+        &state,
+        &crate::deployment::deployments_root(),
+    ))
+}
+
+/// The list's composed reading (the command minus the Tauri parameter
+/// shapes, so tests drive it with a plain state and an explicit root):
+/// disk-floor roles from discovery, observation-stranded override on top.
+fn deployment_rows(state: &SharedState, at: &std::path::Path) -> Vec<DeploymentDto> {
+    let stranded_by_observation = state
+        .lock()
+        .ok()
+        .map(|guard| guard.hub_face.clone())
+        .and_then(|slot| slot.lock().ok().map(|face| face.clone()))
+        .flatten()
+        .filter(|face| face.kind == crate::hub_watch::HubFaceKind::TrustMismatch);
+    crate::deployment::discover(at)
         .into_iter()
+        .map(|mut deployment| {
+            if let Some(face) = stranded_by_observation.as_ref()
+                && face.deployment_root == deployment.root.display().to_string()
+            {
+                deployment.role = interflow_cli::deployment::DeploymentRole::Stranded;
+            }
+            deployment
+        })
         .map(Into::into)
-        .collect())
+        .collect()
 }
 
 /// The deployment the app opens into (persisted in `gui.toml`); `None` on
@@ -1106,25 +1159,78 @@ pub fn deployment_current() -> Result<Option<DeploymentDto>, String> {
 #[specta::specta]
 #[allow(clippy::unnecessary_wraps)] // Tauri command shape
 pub fn gui_startup_notices() -> Result<Vec<StartupNoticeDto>, String> {
+    Ok(startup_notices(
+        &crate::gui_prefs::load_status(),
+        &crate::deployment::deployments_root(),
+    ))
+}
+
+/// The notices' pure half (the command minus the machine's own stores, so
+/// tests bring a prefs view and a tempdir root): preference eras and the
+/// remembered deployment, then the retired copies this machine is
+/// holding — every `.retired-*` archive under the deployments root is a
+/// forget this machine did, narrated once and dismissed by the ARCHIVE'S
+/// OWN NAME (the event, never a format epoch: a future retirement is a
+/// new name and re-notifies). Moving the folder back is the regret path,
+/// and the notice's source disappears with it — disk truth, no side-car
+/// store.
+fn startup_notices(
+    prefs: &interflow_core::error::Result<crate::gui_prefs::GuiPrefs>,
+    deployments_root: &std::path::Path,
+) -> Vec<StartupNoticeDto> {
     let epoch = interflow_contract::FORMAT_VERSION;
     let mut notices = Vec::new();
-    match crate::gui_prefs::load_status() {
+    match prefs {
         Ok(prefs) => {
-            if let Some(root) = prefs.current_deployment
-                && crate::deployment::DeploymentDir::probe(std::path::Path::new(&root)).is_none()
+            if let Some(root) = &prefs.current_deployment
+                && crate::deployment::DeploymentDir::probe(std::path::Path::new(root)).is_none()
             {
                 notices.push(StartupNoticeDto {
                     id: format!("deployment-gone@{epoch}"),
                     kind: StartupNoticeKindDto::DeploymentGone,
+                    detail: None,
                 });
             }
         }
         Err(_) => notices.push(StartupNoticeDto {
             id: format!("prefs-retired@{epoch}"),
             kind: StartupNoticeKindDto::PrefsRetired,
+            detail: None,
         }),
     }
-    Ok(notices)
+    if let Ok(entries) = std::fs::read_dir(deployments_root) {
+        for entry in entries.filter_map(std::result::Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(deployment) =
+                interflow_cli::deployment::retired_deployment_name(&name).map(str::to_owned)
+            {
+                notices.push(StartupNoticeDto {
+                    id: name,
+                    kind: StartupNoticeKindDto::DeploymentRetired,
+                    detail: Some(deployment),
+                });
+            }
+        }
+    }
+    notices
+}
+
+/// The Open door's refusal for retired archives: the folder still carries
+/// its manifest, so the SHAPE alone would pass for a deployment — only
+/// the name can keep the door honest. Regret is moving the folder back to
+/// its original name, and back is the only way in.
+fn retired_open_error(root: &std::path::Path) -> Option<String> {
+    let archived = root.file_name().is_some_and(|n| {
+        n.to_string_lossy()
+            .starts_with(interflow_cli::deployment::ARCHIVE_PREFIX)
+    });
+    archived.then(|| {
+        let s = i18n::current();
+        i18n::render(
+            s.err_retired_archive,
+            &[("path", &root.display().to_string())],
+        )
+    })
 }
 
 /// Opens (and persists) the current deployment. The folder must be a
@@ -1138,6 +1244,9 @@ pub fn deployment_set_current(
     root: String,
 ) -> Result<DeploymentDto, String> {
     let root = expanded(&root);
+    if let Some(err) = retired_open_error(&root) {
+        return Err(err);
+    }
     let deployment = crate::deployment::DeploymentDir::probe(&root).ok_or_else(|| {
         let s = i18n::current();
         i18n::render(
@@ -1154,13 +1263,220 @@ pub fn deployment_set_current(
     Ok(deployment.into())
 }
 
+/// Forgets this machine's copy of one deployment — the open/import
+/// inverse the list never had: the folder is ARCHIVED (never deleted) as
+/// `.retired-<name>-<timestamp>` beside itself by the shared core
+/// (`interflow-cli deployment forget` drives the same function), so
+/// regret is moving it back. When the copy is the OPEN scope, the close
+/// is part of the same action — the tree's watcher stopped with its
+/// in-flight cycle joined (the rename needs a handle-free tree on
+/// Windows), remembered current cleared, tray refreshed. Failures are
+/// TYPED verdicts carrying their prescriptions ([`ForgetErrorDto`]: a
+/// locked tree names retry and the manual `.retired-` rename), never a
+/// bare io error. Sealed imports, managed packs and running nodes are
+/// untouched by construction (the core moves one folder).
+/// ((internal design notes) §3a;
+/// (internal design notes))
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)] // Tauri command parameters arrive by value
+pub async fn deployment_forget(
+    app: tauri::AppHandle,
+    state: State<'_, SharedState>,
+    root: String,
+    allow_operator: bool,
+) -> Result<DeploymentForgetDto, ForgetErrorDto> {
+    let dto = forget_deployment(&state, &expanded(&root), allow_operator).await?;
+    if let Some(tray) = app.tray_by_id("main") {
+        crate::tray::refresh(&app, &tray);
+    }
+    Ok(dto)
+}
+
+/// The forget against the machine's own prefs (the load/save belong to
+/// the running app; tests bring their own view through [`forget_in_world`]
+/// and touch no real db).
+async fn forget_deployment(
+    state: &SharedState,
+    root: &std::path::Path,
+    allow_operator: bool,
+) -> Result<DeploymentForgetDto, ForgetErrorDto> {
+    let mut prefs = crate::gui_prefs::load();
+    let (dto, prefs_dirty) = forget_in_world(state, root, allow_operator, &mut prefs).await?;
+    if prefs_dirty {
+        crate::gui_prefs::save(&prefs).map_err(other_error)?;
+    }
+    Ok(dto)
+}
+
+/// The forget's whole machine-local effect minus the tray refresh and the
+/// prefs store (a Wry face and a config-dir db tests cannot hold): probe →
+/// operator guard (the user's language) → the tree's watcher stopped with
+/// its in-flight cycle JOINED (a Windows rename needs a handle-free tree;
+/// an unquiesced watcher goes back into its slot with an honest error) →
+/// the shared core's archive rename → the open scope's close riding the
+/// same action. A rename failure leaves the remembered current standing
+/// (the folder still probes as a deployment); only the watcher is
+/// stopped, and a retry re-enters without one. The second return says
+/// whether the prefs view changed (the caller persists it).
+async fn forget_in_world(
+    state: &SharedState,
+    root: &std::path::Path,
+    allow_operator: bool,
+    prefs: &mut crate::gui_prefs::GuiPrefs,
+) -> Result<(DeploymentForgetDto, bool), ForgetErrorDto> {
+    let refused = |message: String| ForgetErrorDto {
+        kind: ForgetErrorKindDto::Refused,
+        message,
+        retryable: false,
+    };
+    crate::deployment::DeploymentDir::probe(root)
+        .ok_or_else(|| refused(tree_guard_error(root, |s| s.err_not_deployment)))?;
+    // The operator guard, GUI-side and in the user's language: the dialog
+    // flow passes the flag only after the escalated confirm. The core
+    // enforces the same refusal for the CLI face — the explicit flag is
+    // the only way through on either side.
+    if !allow_operator
+        && interflow_cli::deployment::role_of(root)
+            == Some(interflow_cli::deployment::DeploymentRole::Operator)
+    {
+        return Err(refused(tree_guard_error(root, |s| s.err_operator_original)));
+    }
+
+    // The Windows-honest order: the tree's watcher — when the slot holds
+    // one for THIS tree — is stopped and its in-flight cycle joined
+    // BEFORE the rename. A mid-cycle watcher has the manifest and issuer
+    // material open inside the tree, and Windows refuses to rename a
+    // directory while any handle inside it exists; POSIX does not care,
+    // which is exactly how the race lived green on macOS for a day. A
+    // watcher observing another tree is left running untouched.
+    let watcher = {
+        let mut guard = state.lock().map_err(|_| other_error(lock_error()))?;
+        match guard.hub_watch.take() {
+            Some(w) if w.observes(root) => Some(w),
+            untouched => {
+                guard.hub_watch = untouched;
+                None
+            }
+        }
+    };
+    if let Some(watcher) = watcher
+        && let Err(watcher) = watcher.stop(crate::hub_watch::QUIESCE_BUDGET).await
+    {
+        // Restore-on-timeout: the slot stays the complete set of live
+        // watchers, and the retry re-enters through the same stop.
+        restore_watcher(state, watcher);
+        return Err(ForgetErrorDto {
+            kind: ForgetErrorKindDto::WatchQuiesce,
+            message: watch_quiesce_error(),
+            retryable: true,
+        });
+    }
+
+    let report = interflow_cli::deployment::forget(&interflow_cli::deployment::DeploymentForget {
+        path: root.to_path_buf(),
+        allow_operator,
+    })
+    .map_err(|e| match &e {
+        interflow_core::error::InterflowError::Held { source, .. } => {
+            // The verdict-prescription pair, in the user's language; the
+            // io chain stays English inside it (the diagnostic).
+            let s = i18n::current();
+            let err = source
+                .as_ref()
+                .map_or_else(|| e.to_string(), std::string::ToString::to_string);
+            ForgetErrorDto {
+                kind: ForgetErrorKindDto::TreeLocked,
+                message: format!(
+                    "{}\n\n{}",
+                    i18n::render(
+                        s.err_forget_tree_locked,
+                        &[("path", &root.display().to_string()), ("err", &err)],
+                    ),
+                    s.err_forget_tree_locked_rx,
+                ),
+                retryable: true,
+            }
+        }
+        e => ForgetErrorDto {
+            kind: ForgetErrorKindDto::Other,
+            message: e.to_string(),
+            retryable: false,
+        },
+    })?;
+
+    // Was this the open scope? The close rides the forget: no intermediate
+    // state (the folder is already archived). A persistence failure in the
+    // caller self-heals — the remembered path no longer probes as a
+    // deployment, which is exactly what the deployment-gone startup notice
+    // narrates.
+    let mut was_current = false;
+    if prefs.current_deployment.as_deref() == Some(root.display().to_string().as_str()) {
+        was_current = true;
+        prefs.current_deployment = None;
+    }
+    Ok((
+        DeploymentForgetDto {
+            name: report.name,
+            archived_to: report.archived_to.display().to_string(),
+            was_current,
+        },
+        was_current,
+    ))
+}
+
+/// A guard refusal's localized message (probe / operator), parameterized
+/// by the template — the refusal is not retryable, so the message IS the
+/// whole error.
+fn tree_guard_error(
+    root: &std::path::Path,
+    template: fn(&crate::i18n::Strings) -> &'static str,
+) -> String {
+    let s = i18n::current();
+    i18n::render(template(s), &[("path", &root.display().to_string())])
+}
+
+/// The localized "did not quiet down" verdict for a watcher that outlived
+/// its stop budget — the same honest sentence wherever a stop happens
+/// (forget, watch-start's pre-empt, watch-stop): nothing was moved, the
+/// watcher is back in its slot, try again.
+fn watch_quiesce_error() -> String {
+    let s = i18n::current();
+    i18n::render(
+        s.err_watch_quiesce,
+        &[(
+            "secs",
+            &crate::hub_watch::QUIESCE_BUDGET.as_secs().to_string(),
+        )],
+    )
+}
+
+/// Puts an unquiesced watcher back into its slot — best-effort by
+/// necessity: a poisoned lock means a panic already happened, and the
+/// aborted task keeps dying on its own either way.
+fn restore_watcher(state: &SharedState, watcher: crate::hub_watch::Watcher) {
+    if let Ok(mut guard) = state.lock() {
+        guard.hub_watch = Some(watcher);
+    }
+}
+
+/// Lifts a plain error string into the forget's typed face (not
+/// retryable — the caller already said all it can).
+const fn other_error(message: String) -> ForgetErrorDto {
+    ForgetErrorDto {
+        kind: ForgetErrorKindDto::Other,
+        message,
+        retryable: false,
+    }
+}
+
 /// The deployment-scoped composed read model — ONE round trip backing the
 /// 总览/流/服务 views: declared state + change classification + (when
 /// `include_hub`) the hub's fleet face + every local join. The hub dial is
 /// opt-in so hub latency can never hold the local view hostage.
 #[tauri::command]
 #[specta::specta]
-#[allow(clippy::needless_pass_by_value)] // Tauri command parameters arrive by value
+#[allow(clippy::needless_pass_by_value)] // Tauri command parameters must be injected by value
 pub async fn fleet_overview(
     state: State<'_, SharedState>,
     manifest: String,
@@ -1169,80 +1485,127 @@ pub async fn fleet_overview(
     include_hub: bool,
 ) -> Result<FleetDto, String> {
     let (manifest, issuer, out) = (expanded(&manifest), expanded(&issuer), expanded(&out));
-    let issuer_for_hub = issuer.clone();
-    let manifest_for_hub = manifest.clone();
+    // The face record is the machine's memory of this dial — same slot the
+    // watcher writes each cycle. Grabbed before any await, written after
+    // the dial resolves; `deployment_list` reads it to name a
+    // trust-mismatched copy stranded without dialing anything itself.
+    let face_slot = state.lock().map_err(|_| lock_error())?.hub_face.clone();
+    let deployment_root = manifest
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    // The dial's cause rides out — never `.ok()`-swallowed into a bare
+    // None: the fleet banner's whole vocabulary depends on telling
+    // never-configured / trust-mismatch / unreachable apart (2026-11-13).
     let hub = if include_hub {
-        tauri::async_runtime::spawn_blocking(move || {
-            interflow_cli::plan::hub_overview(&manifest_for_hub, &issuer_for_hub)
-                .ok()
-                .flatten()
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        let outcome = interflow_cli::plan::hub_overview(&manifest, &issuer).await;
+        if let Ok(observed) = &outcome {
+            crate::hub_watch::record_face(
+                &face_slot,
+                &deployment_root,
+                crate::hub_watch::HubFaceKind::of(observed),
+            );
+        }
+        hub_observation_dto(outcome)?
     } else {
-        None
+        HubObservationDto::NotRequested
     };
 
-    // Local faces + bookkeeping classification in one blocking batch.
-    let manifest_for_state = manifest.clone();
-    let issuer_for_state = issuer.clone();
-    let out_for_state = out.clone();
-    let (summary, change_state) = tauri::async_runtime::spawn_blocking(move || {
-        let text = std::fs::read_to_string(&manifest_for_state)
-            .map_err(|e| format!("{}: {e}", manifest_for_state.display()))?;
-        let summary = interflow_cli::manifest_edit::summarize(&text)
-            .map_err(|e| interflow_cli::manifest_edit::error_chain(&e))?;
-        let change_state = interflow_cli::plan::change_state(
-            &manifest_for_state,
-            &issuer_for_state,
-            &out_for_state,
-        )
+    // Local faces + bookkeeping classification (change_state never dials —
+    // its fork closure answers the hub watermarks with None).
+    let text =
+        std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let summary = interflow_cli::manifest_edit::summarize(&text)
+        .map_err(|e| interflow_cli::manifest_edit::error_chain(&e))?;
+    let change_state = interflow_cli::plan::change_state(&manifest, &issuer, &out)
+        .await
         .map_err(|e| e.to_string())?;
-        Ok::<_, String>((summary, change_state))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
 
     let nodes = node_infos(&manager(&state)?);
     Ok(crate::fleet::compose(
         summary.into(),
         change_state.into(),
-        hub.map(Into::into),
+        hub,
         nodes,
     ))
+}
+
+/// The hub dial's verdict → the contract's vocabulary: every dial answer
+/// maps cause-verbatim to its [`HubObservationDto`] variant; only local
+/// failures (manifest unreadable) stay errors.
+fn hub_observation_dto<T: Into<HubOverviewDto>>(
+    outcome: interflow_core::error::Result<interflow_cli::plan::HubDialOutcome<T>>,
+) -> Result<HubObservationDto, String> {
+    use interflow_cli::plan::HubDialOutcome;
+    match outcome {
+        Ok(HubDialOutcome::NoEndpoint) => Ok(HubObservationDto::NotDeclared),
+        Ok(HubDialOutcome::NeverConfigured) => Ok(HubObservationDto::NeverConfigured),
+        Ok(HubDialOutcome::MaterialUnusable(_)) => Ok(HubObservationDto::MaterialUnusable),
+        Ok(HubDialOutcome::TrustMismatch(_)) => Ok(HubObservationDto::TrustMismatch),
+        Ok(HubDialOutcome::Unreachable(_)) => Ok(HubObservationDto::Unreachable),
+        Ok(HubDialOutcome::Reached { value, .. }) => Ok(HubObservationDto::Reached {
+            overview: value.into(),
+        }),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Starts the deployment's hub floor watcher — the background task that
 /// holds one blocking watch on the hub's floor version and emits
 /// `hub-floor` on every advance (the fleet read model's invalidation
-/// signal; see `hub_watch`). Pre-empts any previous watcher, so a
-/// deployment switch never leaves the old hub's task running.
+/// signal; see `hub_watch`). Pre-empts any previous watcher THROUGH the
+/// stop contract (abort + budgeted join, restore on timeout), so a
+/// deployment switch never leaves the old hub's task running — and never
+/// leaves an unaccounted cycle holding files open in a tree a later
+/// forget might rename.
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)] // Tauri command parameters arrive by value
-pub fn hub_floor_watch_start(
+pub async fn hub_floor_watch_start(
     state: State<'_, SharedState>,
     manifest: String,
     issuer: String,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     let (manifest, issuer) = (expanded(&manifest), expanded(&issuer));
-    let mut guard = state.lock().map_err(|_| lock_error())?;
-    if let Some(previous) = guard.hub_watch.take() {
-        previous.abort();
+    let deployment_root = manifest
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let previous = state.lock().map_err(|_| lock_error())?.hub_watch.take();
+    if let Some(previous) = previous {
+        // The Err arm carries the watcher back — restore it and refuse
+        // the start (see forget's stop for the invariant); a retry
+        // pre-empts what is left of the old task.
+        if let Err(previous) = previous.stop(crate::hub_watch::QUIESCE_BUDGET).await {
+            restore_watcher(&state, previous);
+            return Err(watch_quiesce_error());
+        }
     }
-    guard.hub_watch = Some(crate::hub_watch::spawn_watcher(app, manifest, issuer));
+    let mut guard = state.lock().map_err(|_| lock_error())?;
+    let face = guard.hub_face.clone();
+    guard.hub_watch = Some(crate::hub_watch::Watcher::spawn(
+        app,
+        manifest,
+        issuer,
+        face,
+        deployment_root,
+    ));
     Ok(())
 }
 
-/// Stops the hub floor watcher (deployment close). Idempotent.
+/// Stops the hub floor watcher (deployment close) through the stop
+/// contract — abort + budgeted join, restore on timeout. Idempotent.
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)] // Tauri command parameters arrive by value
-pub fn hub_floor_watch_stop(state: State<'_, SharedState>) -> Result<(), String> {
-    let mut guard = state.lock().map_err(|_| lock_error())?;
-    if let Some(previous) = guard.hub_watch.take() {
-        previous.abort();
+pub async fn hub_floor_watch_stop(state: State<'_, SharedState>) -> Result<(), String> {
+    let previous = state.lock().map_err(|_| lock_error())?.hub_watch.take();
+    if let Some(previous) = previous
+        && let Err(previous) = previous.stop(crate::hub_watch::QUIESCE_BUDGET).await
+    {
+        restore_watcher(&state, previous);
+        return Err(watch_quiesce_error());
     }
     Ok(())
 }
@@ -1277,32 +1640,21 @@ pub async fn deployment_publish(
 
     // 2. The pre-apply classification (never minted, never dialed) decides
     //    the orchestration shape — the same fork the apply below executes.
-    let manifest_for_state = manifest.clone();
-    let issuer_for_state = issuer.clone();
-    let out_for_state = out.clone();
-    let kind = tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::change_state(&manifest_for_state, &issuer_for_state, &out_for_state)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let kind = interflow_cli::plan::change_state(&manifest, &issuer, &out)
+        .await
+        .map_err(|e| e.to_string())?;
 
     // 3. Apply.
-    let (manifest_for_apply, issuer_for_apply, out_for_apply) =
-        (manifest.clone(), issuer.clone(), out.clone());
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        interflow_cli::plan::apply(
-            &manifest_for_apply,
-            &issuer_for_apply,
-            &out_for_apply,
-            false,
-            &interflow_cli::plan::BackupInitOptions::default(),
-            false,
-        )
-        .map_err(|e| e.to_string())
-    })
+    let report = interflow_cli::plan::apply(
+        &manifest,
+        &issuer,
+        &out,
+        false,
+        &interflow_cli::plan::BackupInitOptions::default(),
+        false,
+    )
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
 
     // 4. Converge the local fleet. The scope is the deployment the manifest
     //    belongs to — every managed node whose pack renders into this dist
@@ -1362,10 +1714,14 @@ pub async fn deployment_publish(
                     .snapshots()
                     .into_iter()
                     .find(|snap| snap.spec.id == info.id);
-                let Some(snapshot) = node else {
+                // The node must still exist (a concurrent remove).
+                if node.is_none() {
                     continue;
-                };
-                if snapshot.spec.pack_digest == dist.digest {
+                }
+                let on = manager.installed_stamp(&info.id).is_some_and(|stamp| {
+                    stamp.generation == dist.generation && stamp.digest == dist.digest
+                });
+                if on {
                     // Already current (an earlier update landed): converged
                     // untouched.
                     hot_nodes.push(info.name.clone());
@@ -1402,6 +1758,7 @@ pub async fn deployment_publish(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::expanded_existing;
     use crate::i18n;
@@ -1567,5 +1924,355 @@ mod tests {
         );
         assert_eq!(spec.mesh_egress[0].target_addr, None);
         assert_eq!(spec.workspace.as_deref(), Some("main"));
+    }
+
+    // ---- deployment forget / roles / notices (2026-11-14 backlog) -------
+    //
+    // Command-level full-chain tests against the pure halves (explicit
+    // roots and prefs views — the home-anchored store and the config-dir
+    // db belong to the running app) with a REAL SharedState: the watcher
+    // slot, the prefs view mutation and the rename all happen through the
+    // production code paths.
+
+    /// A real AppState with a quiet node manager — the forget/list paths
+    /// touch the hub watcher slot and the log buffer, never the nodes.
+    fn shared_state() -> crate::SharedState {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        // The manager needs the handle but stays quiet in these tests; the
+        // runtime itself is leaked, not dropped — the forget tests are
+        // async, and dropping a runtime from an async context panics. The
+        // test process is short-lived; the idle threads die with it.
+        let handle = rt.handle().clone();
+        std::mem::forget(rt);
+        let manager = crate::node::NodeManager::new(
+            handle,
+            |_, _| (),
+            |_| (),
+            |_, _| (),
+            |_, _| (),
+            |_, _| (),
+            |_, _| (),
+            |_, _| (),
+            |_, _| (),
+            |_, _| (),
+        );
+        std::sync::Mutex::new(crate::AppState {
+            nodes: manager,
+            logs: crate::tracing_capture::LogBuffer::new(),
+            hub_watch: None,
+            hub_face: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
+
+    fn seed_deployment(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("dist/packs/agent-desktop")).unwrap();
+        std::fs::write(root.join("interflow.toml"), "[realm]\nid = \"x\"\n").unwrap();
+        std::fs::write(
+            root.join("dist/packs/agent-desktop/pack.toml"),
+            "node = \"desktop\"\n",
+        )
+        .unwrap();
+    }
+
+    /// The full chain: the forgotten copy IS the open scope — the tree's
+    /// watcher stopped and joined, archive rename, remembered current
+    /// cleared, all in one action; the list that follows is empty and the
+    /// startup notice narrates where the copy went.
+    #[tokio::test]
+    async fn forget_closes_the_open_scope_in_one_action() {
+        let home = tempfile::tempdir().unwrap();
+        let deployments = home.path().join("interflow-deployments");
+        let root = deployments.join("home-win");
+        seed_deployment(&root);
+
+        let mut prefs = crate::gui_prefs::GuiPrefs {
+            current_deployment: Some(root.display().to_string()),
+            ..Default::default()
+        };
+        let state = shared_state();
+        // The watcher stand-in keeps the trust-mismatch loop's SHAPE: a
+        // cycle that opens files inside the tree (the manifest read the
+        // real cycle does), then sleeps — the exact holder home-win's
+        // rename lost to. Forget must stop AND join it before renaming;
+        // on POSIX the join is unobservable, but reaching the rename at
+        // all means stop() returned Ok within budget.
+        let tree = root.clone();
+        let handle = tauri::async_runtime::spawn(async move {
+            loop {
+                let _ = std::fs::read_to_string(tree.join("interflow.toml"));
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        state.lock().unwrap().hub_watch = Some(crate::hub_watch::Watcher {
+            deployment_root: root.display().to_string(),
+            handle,
+        });
+
+        let (dto, prefs_dirty) = super::forget_in_world(&state, &root, false, &mut prefs)
+            .await
+            .expect("forget succeeds");
+        assert!(dto.was_current, "the open scope closed with the copy");
+        assert!(prefs_dirty, "the prefs view says it changed");
+        assert_eq!(dto.name, "home-win");
+        assert!(
+            dto.archived_to.starts_with(
+                deployments
+                    .join(".retired-home-win-")
+                    .display()
+                    .to_string()
+                    .as_str()
+            ),
+            "archived beside itself: {}",
+            dto.archived_to
+        );
+        assert!(!root.exists());
+        assert_eq!(
+            prefs.current_deployment, None,
+            "the remembered current is gone"
+        );
+        assert!(
+            state.lock().unwrap().hub_watch.is_none(),
+            "the watcher left its slot only by the confirmed stop"
+        );
+        assert!(
+            super::deployment_rows(&state, &deployments).is_empty(),
+            "the list no longer sees it"
+        );
+        let notices =
+            super::startup_notices(&Ok(crate::gui_prefs::GuiPrefs::default()), &deployments);
+        let retired = notices
+            .iter()
+            .find(|n| n.kind == crate::contract::StartupNoticeKindDto::DeploymentRetired)
+            .expect("the retirement is narrated");
+        assert_eq!(retired.detail.as_deref(), Some("home-win"));
+        assert!(
+            retired.id.starts_with(".retired-home-win-"),
+            "dismissal keys on the archive's own name: {}",
+            retired.id
+        );
+    }
+
+    /// A watcher whose cycle outlives the quiesce budget (the stand-in
+    /// never yields, so the abort cannot land mid-sleep) is honestly
+    /// refused: nothing moves, the prefs stay, and the watcher goes BACK
+    /// into its slot — the slot stays the complete set of live watchers,
+    /// and a retry re-enters through the same stop. (Eats the full 5s
+    /// budget by construction — the deadline IS the behavior under test.)
+    #[tokio::test]
+    async fn forget_reports_and_restores_when_the_watch_never_quiets() {
+        let home = tempfile::tempdir().unwrap();
+        let deployments = home.path().join("interflow-deployments");
+        let root = deployments.join("home-win");
+        seed_deployment(&root);
+        let mut prefs = crate::gui_prefs::GuiPrefs {
+            current_deployment: Some(root.display().to_string()),
+            ..Default::default()
+        };
+        let state = shared_state();
+        // The start signal closes the abort-before-first-poll race: a task
+        // aborted before it ever runs cancels instantly (and `stop` rightly
+        // returns Ok — nothing was ever opened). The signal fires from
+        // INSIDE the first poll, right before the non-yielding section, so
+        // by the time forget runs, the abort genuinely cannot land.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tauri::async_runtime::spawn(async move {
+            let _ = started_tx.send(());
+            // A future that never reaches an await: abort can only land
+            // at one, so the task survives the whole budget.
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        });
+        started_rx
+            .await
+            .expect("the stand-in entered its non-yielding section");
+        state.lock().unwrap().hub_watch = Some(crate::hub_watch::Watcher {
+            deployment_root: root.display().to_string(),
+            handle,
+        });
+
+        let err = super::forget_in_world(&state, &root, false, &mut prefs)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            crate::contract::ForgetErrorKindDto::WatchQuiesce,
+            "{err:?}"
+        );
+        assert!(err.retryable, "the retry prescription applies");
+        assert!(err.message.contains("quiet down"), "{}", err.message);
+        assert!(root.exists(), "nothing was moved");
+        assert_eq!(
+            prefs.current_deployment.as_deref(),
+            Some(root.display().to_string().as_str()),
+            "the prefs view is untouched"
+        );
+        assert!(
+            state.lock().unwrap().hub_watch.is_some(),
+            "the unquiesced watcher went back into its slot"
+        );
+    }
+
+    /// The live repro as a permanent regression, on the platform where it
+    /// lives: a share-none handle inside the tree (the AV/sync shape)
+    /// drives the rename through its retry ladder and out as the
+    /// TreeLocked verdict — typed kind, retryable, cause + both
+    /// prescriptions in the user's language, and never a bare "IO error".
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn forget_verdicts_a_locked_tree_with_prescriptions() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("interflow-deployments/home-win");
+        seed_deployment(&root);
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("interflow.toml"))
+            .unwrap();
+
+        let state = shared_state();
+        let mut prefs = crate::gui_prefs::GuiPrefs::default();
+        let err = super::forget_in_world(&state, &root, false, &mut prefs)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            crate::contract::ForgetErrorKindDto::TreeLocked,
+            "{err:?}"
+        );
+        assert!(err.retryable, "retry is one of the two prescriptions");
+        assert!(err.message.contains("held open"), "{}", err.message);
+        assert!(
+            err.message.contains(".retired-"),
+            "the manual escape hatch is prescribed: {}",
+            err.message
+        );
+        assert!(
+            !err.message.starts_with("IO error"),
+            "the bare io error must not survive: {}",
+            err.message
+        );
+        assert!(root.exists(), "nothing moved while the tree was held");
+    }
+
+    /// The POSIX counterpart of the same scene: an open handle inside the
+    /// tree does NOT block a directory rename — the platform difference
+    /// that kept this race green on macOS, pinned as a documented fact
+    /// next to its Windows face.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn forget_archives_despite_an_open_handle_on_posix() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("interflow-deployments/home-win");
+        seed_deployment(&root);
+        let _open = std::fs::File::open(root.join("interflow.toml")).unwrap();
+
+        let state = shared_state();
+        let mut prefs = crate::gui_prefs::GuiPrefs::default();
+        let (dto, _) = super::forget_in_world(&state, &root, false, &mut prefs)
+            .await
+            .expect("an open handle never blocks a POSIX rename");
+        assert!(!root.exists());
+        assert!(!dto.was_current);
+    }
+
+    /// The guard speaks the user's language and moves nothing: an operator
+    /// tree without the explicit flag is refused (typed Refused, NOT
+    /// retryable — the Retry button must not lie on a guard); with the
+    /// flag the same call succeeds.
+    #[tokio::test]
+    async fn forget_guard_refuses_operator_trees_in_the_users_language() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("interflow-deployments/promptcn");
+        seed_deployment(&root);
+        std::fs::create_dir_all(root.join("issuer")).unwrap();
+        let cfg = interflow_identity::backup::BackupConfig {
+            version: 2,
+            recipient: "ifseal1-pk-test".to_owned(),
+            backup_dir: root.join("issuer-backups"),
+            retention: interflow_identity::backup::DEFAULT_RETENTION,
+            initialized_at: "2026-11-14T00:00:00Z".to_owned(),
+        };
+        std::fs::write(
+            root.join("issuer/backup.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        let state = shared_state();
+        let mut prefs = crate::gui_prefs::GuiPrefs::default();
+        let refused = super::forget_in_world(&state, &root, false, &mut prefs)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, crate::contract::ForgetErrorKindDto::Refused);
+        assert!(!refused.retryable, "a guard refusal is not retryable");
+        assert!(
+            refused.message.contains("source original"),
+            "localized guard: {}",
+            refused.message
+        );
+        assert!(root.exists(), "nothing moved on refusal");
+
+        super::forget_in_world(&state, &root, true, &mut prefs)
+            .await
+            .expect("the flag really forgets it");
+        assert!(!root.exists());
+    }
+
+    /// The observation override (§3b): a recorded trust-mismatch strands
+    /// the copy it was observed against — the OTHER folders keep their
+    /// disk-floor roles, and the override costs no dial.
+    #[test]
+    fn list_strands_the_recorded_trust_mismatch() {
+        let home = tempfile::tempdir().unwrap();
+        let deployments = home.path().join("interflow-deployments");
+        let poisoned = deployments.join("home-win");
+        let healthy = deployments.join("laptop");
+        seed_deployment(&poisoned);
+        seed_deployment(&healthy);
+
+        let state = shared_state();
+        *state.lock().unwrap().hub_face.lock().unwrap() = Some(crate::hub_watch::HubFaceRecord {
+            deployment_root: poisoned.display().to_string(),
+            kind: crate::hub_watch::HubFaceKind::TrustMismatch,
+            at: std::time::Instant::now(),
+        });
+
+        let rows = super::deployment_rows(&state, &deployments);
+        let by_name = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} missing from {rows:?}"))
+        };
+        assert_eq!(
+            by_name("home-win").role,
+            crate::contract::DeploymentRoleDto::Stranded,
+            "the observed copy is named stranded"
+        );
+        assert_eq!(
+            by_name("laptop").role,
+            crate::contract::DeploymentRoleDto::Participant,
+            "the unobserved copy keeps its disk-floor role"
+        );
+    }
+
+    /// The Open door refuses retired archives by NAME (the manifest inside
+    /// would pass the shape check) — and only ours: a foreign dot-folder
+    /// is simply not a deployment.
+    #[test]
+    fn opening_a_retired_archive_is_refused_by_name() {
+        let err = super::retired_open_error(std::path::Path::new(
+            "/home/o/interflow-deployments/.retired-home-win-2026-11-14T153000",
+        ))
+        .expect("the archive is refused");
+        assert!(err.contains("retired archive"), "{err}");
+        assert!(
+            super::retired_open_error(std::path::Path::new(
+                "/home/o/interflow-deployments/home-win"
+            ))
+            .is_none()
+        );
     }
 }

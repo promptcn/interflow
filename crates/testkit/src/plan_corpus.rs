@@ -15,6 +15,9 @@
 //! | stale tree, trust | deny list past the embedded CRLs | offline_lifecycle.rs |
 //! | stale tree, format | retired pack.toml vintage | pack_retirement.rs |
 //! | watermark divergence | dist floor above bookkeeping | policy_apply_diff.rs |
+//! | derived tree lag | dist's units / nginx fragments / install.sh behind the render | derived_tree_convergence.rs |
+//! | front-proxy handoff | the served fragment set moves under a policy-only edit | derived_tree_convergence.rs |
+//! | baked shape | a pack's role / trust scope ≠ the declaration's (edited or damaged) | derived_tree_convergence.rs |
 //!
 //! The hub endpoint is a closed loopback port (`127.0.0.1:1`): publication
 //! degrades to the manual-drop artifact — fast, deterministic, no network.
@@ -75,15 +78,18 @@ pub fn with_hub_listen(base: &str, listen_port: u16) -> String {
     )
 }
 
-/// Ages one pack directory back to a pre-canonical pack.toml vintage
-/// (drops the `workspace` line): the strict loader must refuse it — the
-/// format-staleness corpus cell.
+/// Ages one pack directory back to an unparseable pack.toml vintage
+/// (drops the REQUIRED constant field `identity_mode`): the strict loader
+/// must refuse it — the format-staleness corpus cell. (The optional
+/// scalars — `workspace` among them — no longer produce this shape by
+/// design: absence is legal since the pack-config evolution contract of
+/// 2026-11-16.)
 pub fn deprecate_pack_format(pack_dir: &Path) {
     let path = pack_dir.join("pack.toml");
     let text = std::fs::read_to_string(&path).expect("pack.toml");
     let legacy = text
         .lines()
-        .filter(|line| !line.starts_with("workspace"))
+        .filter(|line| !line.starts_with("identity_mode"))
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(&path, format!("{legacy}\n")).expect("rewrite pack.toml");
@@ -107,6 +113,140 @@ pub fn write_state_policy_mirror(out_root: &Path, node: &str, generation: u64) {
         format!("generation = {generation}\n"),
     )
     .expect("state policy mirror");
+}
+
+// ---------------------------------------------------------------------------
+// The front-proxy face and the edits that move what it serves.
+// ---------------------------------------------------------------------------
+
+/// The expose face under a front proxy: one ingress, one service-only
+/// agent, one public host. The served nginx fragment set is the derived
+/// artifact a policy-only edit moves — and nothing hot-reloads it.
+#[must_use]
+pub fn frontend_proxy_manifest_text(realm: &str, service_port: u16) -> String {
+    format!(
+        r#"
+[realm]
+id = "{realm}"
+control_endpoint = "127.0.0.1:1"
+
+[public_tls]
+mode = "frontend-proxy"
+
+[identity]
+mode = "offline"
+leaf_ttl = "90d"
+
+[ingress.edge]
+workspaces = ["main"]
+listen = "127.0.0.1:8443"
+control_listen = "127.0.0.1:1"
+
+[workspace.main]
+
+[agent.desktop]
+workspace = "main"
+
+[[agent.desktop.services]]
+id = "asr"
+address = "127.0.0.1:{service_port}"
+
+[[route]]
+host = "asr.example.com"
+service = "main/desktop/asr"
+"#
+    )
+}
+
+/// Adds a second service and its public route — a policy-only edit the
+/// served fragment set follows (a new `server` block, a new name on the
+/// port-80 redirect).
+#[must_use]
+pub fn with_second_route(base: &str, service_port: u16) -> String {
+    format!(
+        "{base}\
+[[agent.desktop.services]]
+id = \"tts\"
+address = \"127.0.0.1:{service_port}\"
+
+[[route]]
+host = \"tts.example.com\"
+service = \"main/desktop/tts\"
+"
+    )
+}
+
+/// Moves the service's address — a policy-only edit the served fragment
+/// set does not feel (every derived file still re-stamps its vintage).
+#[must_use]
+pub fn with_service_port(base: &str, from: u16, to: u16) -> String {
+    base.replace(
+        &format!("address = \"127.0.0.1:{from}\""),
+        &format!("address = \"127.0.0.1:{to}\""),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// What a pack bakes in — the identity face's edge.
+// ---------------------------------------------------------------------------
+
+/// Flips the service-only agent to the mesh role: the edit that changes
+/// what its pack bakes (the engine, the dial endpoint, the trust bundle).
+#[must_use]
+pub fn with_role_flip(base: &str, remote_port: u16) -> String {
+    let start = base
+        .find("[[agent.svc-host.services]]")
+        .expect("corpus anchor: the service-only agent's services");
+    let end = base[start..]
+        .find("[agent.leo-mesh]")
+        .map(|offset| start + offset)
+        .expect("corpus anchor: the mesh agent that follows");
+    format!(
+        "{}[[agent.svc-host.mesh_ingress]]\nname = \"asr-remote\"\nlisten = \
+         \"127.0.0.1:24100\"\ntarget_agent = \"home-win\"\nremote_addr = \
+         \"127.0.0.1:{remote_port}\"\n\n{}",
+        &base[..start],
+        &base[end..]
+    )
+}
+
+/// Grows the mesh agent's trust scope: a rule naming a peer in a workspace
+/// it did not trust yet. The signed policy authorizes the pair; the pack's
+/// trust bundle is what lets the node verify the peer.
+#[must_use]
+pub fn with_cross_workspace_peer(base: &str, remote_port: u16) -> String {
+    let grown = format!(
+        "{base}[workspace.other]\n\n[agent.remote]\nworkspace = \"other\"\n\n\
+         [[agent.remote.mesh_egress]]\nname = \"loopback\"\ntarget_cidr = \"127.0.0.0/8\"\n"
+    );
+    grown.replace(
+        "[agent.home-win]\n",
+        &format!(
+            "[[agent.leo-mesh.mesh_ingress]]\nname = \"cross\"\nlisten = \
+             \"127.0.0.1:24101\"\ntarget_agent = \"remote\"\nremote_addr = \
+             \"127.0.0.1:{}\"\n\n[agent.home-win]\n",
+            remote_port + 1
+        ),
+    )
+}
+
+/// Removes one `[section]` of a TOML document — header through the last
+/// line before the next header (or the end). The corpus's way of damaging
+/// what a pack baked.
+#[must_use]
+pub fn without_toml_section(text: &str, header: &str) -> String {
+    let start = text
+        .find(&format!("\n{header}\n"))
+        .map(|offset| offset + 1)
+        .or_else(|| text.starts_with(&format!("{header}\n")).then_some(0))
+        .expect("corpus anchor: the section header");
+    let end = text[start + header.len() + 1..]
+        .find("\n[")
+        .map(|offset| start + header.len() + 1 + offset + 1);
+    match end {
+        Some(end) => format!("{}{}", &text[..start], &text[end..]),
+        None => text[..start].to_owned(),
+    }
 }
 
 /// Convenience wrapper for the corpus consumers that load the declaration

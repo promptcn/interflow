@@ -241,6 +241,7 @@ async fn quic_mtls_valid_client_cert() {
     let mut hub_cfg = hub_quic_config(0, certs(), Vec::new());
     hub_cfg.auth = AuthConfig {
         rate_limit_per_minute: 0,
+        identity_rate_limit_per_minute: 0,
         max_tracked_clients: interflow_core::security::MAX_TRACKED_CLIENTS,
         tenants: vec![TenantConfig {
             name: interflow_testkit::TEST_TENANT.to_string(),
@@ -318,6 +319,7 @@ async fn quic_mtls_cn_mismatch_rejected() {
     let mut hub_cfg = hub_quic_config(0, certs(), vec![]);
     hub_cfg.auth = AuthConfig {
         rate_limit_per_minute: 0,
+        identity_rate_limit_per_minute: 0,
         max_tracked_clients: interflow_core::security::MAX_TRACKED_CLIENTS,
         tenants: vec![TenantConfig {
             name: interflow_testkit::TEST_TENANT.to_string(),

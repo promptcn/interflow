@@ -82,6 +82,9 @@ pub fn describe(kind: &AuditKind) -> String {
         AuditKind::MaintenanceDeparture { reason, .. } => format!(
             "departed under maintenance (reason={reason}, maintenance_departed=true, evicted=false)"
         ),
+        AuditKind::ShutdownDeparture { reason, .. } => format!(
+            "departed on hub shutdown (reason={reason}, shutdown_departed=true, evicted=false)"
+        ),
         AuditKind::PolicyPublished { generation } => {
             format!("policy published (generation {generation})")
         }

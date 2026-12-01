@@ -305,6 +305,15 @@ pub struct AuthConfig {
     /// remaining job is churn/DoS suppression on the registration endpoints.
     #[serde(default = "default_rate_limit_per_minute")]
     pub rate_limit_per_minute: u32,
+    /// Maximum requests per mTLS IDENTITY per minute on the control plane
+    /// (identity = tenant/agent, the leaf CN's qualified id). 0 means
+    /// unlimited. Defaults to 600 — the request-level gate sits past mTLS
+    /// where every caller is an authenticated principal, so the quota
+    /// sizes ONE principal's legitimate envelope (~26 control
+    /// reports/min + stream establishment bursts), not a shared IP's.
+    /// The connection-level gates stay IP-keyed (handshake-flood duty).
+    #[serde(default = "default_identity_rate_limit_per_minute")]
+    pub identity_rate_limit_per_minute: u32,
     /// The most distinct clients the rate limiter tracks at once — its
     /// memory bound (≈3 MB at the default). Beyond it the limiter forgets
     /// the debt of clients idle for a whole generation first (counted in
@@ -324,10 +333,18 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             rate_limit_per_minute: default_rate_limit_per_minute(),
+            identity_rate_limit_per_minute: default_identity_rate_limit_per_minute(),
             max_tracked_clients: default_max_tracked_clients(),
             tenants: Vec::new(),
         }
     }
+}
+
+/// 600 requests/min/identity — one principal's legitimate envelope with
+/// generous headroom (see the field docs); the §11.24 precedent for
+/// quota-follows-key-precision.
+const fn default_identity_rate_limit_per_minute() -> u32 {
+    600
 }
 
 /// One tenant's client-CA trust entry.

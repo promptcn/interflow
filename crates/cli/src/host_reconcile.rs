@@ -272,6 +272,70 @@ pub fn installed_ingress_nodes(packs_root: &Path) -> Vec<String> {
     nodes
 }
 
+/// Whether the machine doctor runs on hosts the pack's node.
+///
+/// The axis every host-local check needs as an INPUT and the old
+/// file-world matrix lacked: "no certificate at the path" has two causes
+/// (真缺件 vs 你不在那台机器上) and only placement separates them.
+/// (internal design notes)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodePlacement {
+    /// This machine is the node's host (or the operator declared the layout
+    /// local) — host-local checks run for real and missing files are red.
+    OnThisHost,
+    /// Neither the machine's own records nor the operator claim the node
+    /// here — host-local checks skip with a note; the fix is "run doctor
+    /// on the right machine", never a prescription executed here.
+    OffHost,
+}
+
+/// The four facts `resolve_placement` decides on.
+///
+/// Every one is a record that EXISTS at birth (the install landing,
+/// nginx's own fragment, the conventional layout, the operator's flag);
+/// none is guessed downstream.
+// Four independent records, honestly one bit each — collapsing them into
+// a bitmask or an enum would hide which records were consulted.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementFacts {
+    /// `--certs-dir` was passed explicitly — the operator declares the
+    /// layout lives on THIS machine (strongest intent; overrides all).
+    pub certs_dir_explicit: bool,
+    /// The conventional certificate directory exists locally.
+    pub certs_dir_present: bool,
+    /// The install record (`<root>/packs/<kind>-<node>`, where
+    /// `node install` lands packs) contains this node — the pack landing
+    /// is what binds a node to a machine.
+    pub node_installed_here: bool,
+    /// This node's deployed vhost fragment is on this machine — nginx's
+    /// own record that it terminates this node's public TLS here.
+    pub node_vhost_fragment_here: bool,
+}
+
+/// The pure core: any one claiming signal places the node on this host.
+///
+/// Off-host is the single cell where nothing does; the installed-record
+/// signal is what keeps a freshly-installed node whose placement never ran
+/// a TRUE red on the right machine instead of an off-host skip.
+pub const fn resolve_placement(facts: &PlacementFacts) -> NodePlacement {
+    let PlacementFacts {
+        certs_dir_explicit,
+        certs_dir_present,
+        node_installed_here,
+        node_vhost_fragment_here,
+    } = facts;
+    if *certs_dir_explicit
+        || *certs_dir_present
+        || *node_installed_here
+        || *node_vhost_fragment_here
+    {
+        NodePlacement::OnThisHost
+    } else {
+        NodePlacement::OffHost
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +549,53 @@ mod tests {
         let lines = described(&scan(&units, &packs));
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("agent-old-laptop"), "{lines:?}");
+    }
+
+    /// The placement matrix: all sixteen signal combinations, the missing
+    /// vantage axis made testable — the same file world resolves
+    /// differently for an observer on the node's host vs anywhere else.
+    /// Off-host is exactly the one cell where nothing claims the node here.
+    #[test]
+    fn placement_matrix_has_exactly_one_off_host_cell() {
+        let mut off_host_cells = 0;
+        for explicit in [false, true] {
+            for certs_present in [false, true] {
+                for installed in [false, true] {
+                    for fragment in [false, true] {
+                        let facts = PlacementFacts {
+                            certs_dir_explicit: explicit,
+                            certs_dir_present: certs_present,
+                            node_installed_here: installed,
+                            node_vhost_fragment_here: fragment,
+                        };
+                        let placement = resolve_placement(&facts);
+                        if explicit || certs_present || installed || fragment {
+                            assert_eq!(placement, NodePlacement::OnThisHost, "{facts:?}");
+                        } else {
+                            assert_eq!(placement, NodePlacement::OffHost, "{facts:?}");
+                            off_host_cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(off_host_cells, 1, "off-host is the nothing-claims-it cell");
+    }
+
+    /// The installed record alone places the node here — a freshly
+    /// installed node whose certificate placement never ran stays a TRUE
+    /// red on the right machine (the case a layout-probe-only gate would
+    /// have wrongly skipped).
+    #[test]
+    fn install_record_alone_places_the_node_on_this_host() {
+        assert_eq!(
+            resolve_placement(&PlacementFacts {
+                certs_dir_explicit: false,
+                certs_dir_present: false,
+                node_installed_here: true,
+                node_vhost_fragment_here: false,
+            }),
+            NodePlacement::OnThisHost
+        );
     }
 }

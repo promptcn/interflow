@@ -12,17 +12,10 @@ use interflow_identity::pack::render::{AgentCredentialPack, HubCredentialPack};
 use interflow_mesh::agent::AgentClient;
 use interflow_mesh::hub::HubServer;
 use interflow_mesh::pack::{build_agent_config, build_hub_config};
+use interflow_testkit::net::{ephemeral_tcp_listener, free_port};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 async fn wait_connected(agent: &interflow_mesh::agent::AgentHandle) {
     let mut state = agent.subscribe_state();
@@ -43,17 +36,37 @@ async fn wait_connected(agent: &interflow_mesh::agent::AgentHandle) {
     }
 }
 
+/// Site assembly with port re-roll (the doctrine-compliant recipe for
+/// manifest-signed ports — see `interflow_testkit::net`): the pack model
+/// signs ports before any listener exists, so a site's hub bind races the
+/// kernel's ephemeral allocator. `assemble` draws its OWN fresh ports,
+/// builds the manifest, renders the packs, and boots; returning `None`
+/// (a boot lost to a concurrent binder — the hub task ended before
+/// readiness) re-runs it from scratch with fresh ports (render_pack
+/// writes fixed filenames, so the same dirs overwrite cleanly) instead
+/// of failing the run.
+async fn reroll_site<T, F, Fut>(mut assemble: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    for _ in 0..10 {
+        if let Some(site) = assemble().await {
+            return site;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("site never came up: the hub lost its port to a concurrent binder on every attempt");
+}
+
 #[tokio::test]
 async fn pack_site_to_site_forwards_tcp_across_workspaces() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let echo_port = free_port();
-    let listen_port = free_port();
 
-    // The service behind lan-b: a plain TCP echo server.
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", echo_port))
-        .await
-        .unwrap();
+    // The service behind lan-b: a plain TCP echo server, doctrine form
+    // (bind `:0`, read the ACTUAL port — it feeds the manifest after the
+    // listener exists, no free-port window).
+    let (echo, echo_port) = ephemeral_tcp_listener().await.unwrap();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -82,8 +95,11 @@ async fn pack_site_to_site_forwards_tcp_across_workspaces() {
     issuer.ensure_workspace("beta").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest = Manifest::parse(&format!(
-        r#"
+    let (listen_port, pack_dir_a, pack_dir_b, shutdown, hub_task) = reroll_site(|| async {
+        let hub_port = free_port();
+        let listen_port = free_port();
+        let manifest = Manifest::parse(&format!(
+            r#"
 [realm]
 id = "test"
 [registrar]
@@ -106,27 +122,37 @@ workspace = "beta"
 name = "svc"
 target_addr = "127.0.0.1:{echo_port}"
 "#
-    ))
-    .unwrap();
+        ))
+        .unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
+        let pack_dir_a = dir.path().join("packs/agent-lan-a");
+        AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
+        let pack_dir_b = dir.path().join("packs/agent-lan-b");
+        AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
 
-    // Hub from the pack (config_path is only read on SIGHUP, which tests
-    // never send).
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+        // Hub from the pack (config_path is only read on SIGHUP, which tests
+        // never send).
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((listen_port, pack_dir_a, pack_dir_b, shutdown, hub_task)),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
 
     // Agents from their packs.
     let start = |pack_dir: &Path| {
@@ -248,17 +274,14 @@ udp_idle_timeout_secs = 90
 #[tokio::test]
 async fn pack_site_to_site_range_authorizes_ports_without_per_service_egress() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let ollama_port = free_port();
-    let tts_port = free_port();
-    let listen_ollama = free_port();
-    let listen_tts = free_port();
 
+    // The services behind lan-b: plain TCP echo servers, doctrine form
+    // (bind `:0`, read the ACTUAL ports — they feed the manifest after the
+    // listeners exist, no free-port window).
+    let (echo_ollama, ollama_port) = ephemeral_tcp_listener().await.unwrap();
+    let (echo_tts, tts_port) = ephemeral_tcp_listener().await.unwrap();
     let mut backends = Vec::new();
-    for port in [ollama_port, tts_port] {
-        let echo = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+    for echo in [echo_ollama, echo_tts] {
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = echo.accept().await else {
@@ -289,8 +312,13 @@ async fn pack_site_to_site_range_authorizes_ports_without_per_service_egress() {
     issuer.ensure_workspace("beta").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest = Manifest::parse(&format!(
-        r#"
+    let (listen_ollama, listen_tts, pack_dir_a, pack_dir_b, shutdown, hub_task) =
+        reroll_site(|| async {
+            let hub_port = free_port();
+            let listen_ollama = free_port();
+            let listen_tts = free_port();
+            let manifest = Manifest::parse(&format!(
+                r#"
 [realm]
 id = "test"
 [registrar]
@@ -318,25 +346,42 @@ workspace = "beta"
 name = "loopback"
 target_cidr = "127.0.0.0/8"
 "#
-    ))
-    .unwrap();
+            ))
+            .unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
+            let hub_dir = dir.path().join("packs/hub-central");
+            HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
+            let pack_dir_a = dir.path().join("packs/agent-lan-a");
+            AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
+            let pack_dir_b = dir.path().join("packs/agent-lan-b");
+            AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+            let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+            let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+            let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+            let audit = AuditSink::spawn(&hub_config.audit);
+            let hub = HubServer::new(hub_config, audit).unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+            match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+                Ok(Ok(_ready)) => Some((
+                    listen_ollama,
+                    listen_tts,
+                    pack_dir_a,
+                    pack_dir_b,
+                    shutdown,
+                    hub_task,
+                )),
+                Ok(Err(_)) => None, // hub task ended before readiness: port lost
+                Err(_) => {
+                    shutdown.cancel();
+                    let _ = hub_task.await;
+                    None
+                }
+            }
+        })
+        .await;
 
     let start = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -456,16 +501,11 @@ target_addr = "127.0.0.1:{delayed_port}"
 #[tokio::test]
 async fn pack_site_to_site_idle_timeout_cuts_silent_streams_and_spares_raised_ones() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let silent_port = free_port();
-    let delayed_port = free_port();
-    let listen_cut = free_port();
-    let listen_keep = free_port();
 
-    // Backend 1: accepts, reads, never speaks.
-    let silent = tokio::net::TcpListener::bind(("127.0.0.1", silent_port))
-        .await
-        .unwrap();
+    // Backend 1: accepts, reads, never speaks. Doctrine form (bind `:0`,
+    // read the ACTUAL port — it feeds the manifest after the listener
+    // exists, no free-port window).
+    let (silent, silent_port) = ephemeral_tcp_listener().await.unwrap();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = silent.accept().await else {
@@ -485,9 +525,7 @@ async fn pack_site_to_site_idle_timeout_cuts_silent_streams_and_spares_raised_on
 
     // Backend 2: accepts, reads, stays silent for 3s, then echoes — the
     // "non-streaming LLM call" shape.
-    let delayed = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
-        .await
-        .unwrap();
+    let (delayed, delayed_port) = ephemeral_tcp_listener().await.unwrap();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = delayed.accept().await else {
@@ -509,8 +547,13 @@ async fn pack_site_to_site_idle_timeout_cuts_silent_streams_and_spares_raised_on
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest = Manifest::parse(&format!(
-        r#"
+    let (listen_cut, listen_keep, pack_dir_a, pack_dir_b, shutdown, hub_task) =
+        reroll_site(|| async {
+            let hub_port = free_port();
+            let listen_cut = free_port();
+            let listen_keep = free_port();
+            let manifest = Manifest::parse(&format!(
+                r#"
 [realm]
 id = "test"
 [registrar]
@@ -542,25 +585,42 @@ target_addr = "127.0.0.1:{silent_port}"
 name = "keep"
 target_addr = "127.0.0.1:{delayed_port}"
 "#
-    ))
-    .unwrap();
+            ))
+            .unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
+            let hub_dir = dir.path().join("packs/hub-central");
+            HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
+            let pack_dir_a = dir.path().join("packs/agent-lan-a");
+            AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
+            let pack_dir_b = dir.path().join("packs/agent-lan-b");
+            AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+            let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+            let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+            let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+            let audit = AuditSink::spawn(&hub_config.audit);
+            let hub = HubServer::new(hub_config, audit).unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+            match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+                Ok(Ok(_ready)) => Some((
+                    listen_cut,
+                    listen_keep,
+                    pack_dir_a,
+                    pack_dir_b,
+                    shutdown,
+                    hub_task,
+                )),
+                Ok(Err(_)) => None, // hub task ended before readiness: port lost
+                Err(_) => {
+                    shutdown.cancel();
+                    let _ = hub_task.await;
+                    None
+                }
+            }
+        })
+        .await;
 
     let start = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -637,17 +697,14 @@ fn drop_policy_update(issuer: &IssuerStore, pack_dir: &Path, generation: u64, ma
 #[tokio::test]
 async fn policy_update_hot_reloads_rules_without_pack_swap() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let ollama_port = free_port();
-    let tts_port = free_port();
-    let listen_a = free_port();
-    let listen_b = free_port();
 
+    // The services behind lan-b: plain TCP echo servers, doctrine form
+    // (bind `:0`, read the ACTUAL ports — they feed the manifest after the
+    // listeners exist, no free-port window).
+    let (echo_ollama, ollama_port) = ephemeral_tcp_listener().await.unwrap();
+    let (echo_tts, tts_port) = ephemeral_tcp_listener().await.unwrap();
     let mut backends = Vec::new();
-    for port in [ollama_port, tts_port] {
-        let echo = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+    for echo in [echo_ollama, echo_tts] {
         backends.push(tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = echo.accept().await else {
@@ -676,7 +733,9 @@ async fn policy_update_hot_reloads_rules_without_pack_swap() {
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest_text = |remote_port: u16, listen_port: u16| {
+    // The re-drawn ports are PARAMETERS so the re-roll below can re-sign
+    // against fresh ones (the fixed backend ports stay captured).
+    let manifest_text = |hub_port: u16, remote_port: u16, listen_port: u16| {
         format!(
             r#"
 [realm]
@@ -702,27 +761,54 @@ target_addr = "127.0.0.1:{remote_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text(ollama_port, listen_a)).unwrap();
-    // v2 replaces the offer: svc-a gone, svc-b (different backend + listen)
-    // in its place — the TTS scenario.
-    let manifest_v2 = Manifest::parse(&manifest_text(tts_port, listen_b)).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+    let (listen_a, listen_b, manifest_v1, manifest_v2, pack_dir_a, pack_dir_b, shutdown, hub_task) =
+        reroll_site(|| async {
+            let hub_port = free_port();
+            let listen_a = free_port();
+            let listen_b = free_port();
+            let manifest_v1 =
+                Manifest::parse(&manifest_text(hub_port, ollama_port, listen_a)).unwrap();
+            // v2 replaces the offer: svc-a gone, svc-b (different backend + listen)
+            // in its place — the TTS scenario.
+            let manifest_v2 =
+                Manifest::parse(&manifest_text(hub_port, tts_port, listen_b)).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+            let hub_dir = dir.path().join("packs/hub-central");
+            HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+            let pack_dir_a = dir.path().join("packs/agent-lan-a");
+            AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+            let pack_dir_b = dir.path().join("packs/agent-lan-b");
+            AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+
+            let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+            let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+            let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+            let audit = AuditSink::spawn(&hub_config.audit);
+            let hub = HubServer::new(hub_config, audit).unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+            match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+                Ok(Ok(_ready)) => Some((
+                    listen_a,
+                    listen_b,
+                    manifest_v1,
+                    manifest_v2,
+                    pack_dir_a,
+                    pack_dir_b,
+                    shutdown,
+                    hub_task,
+                )),
+                Ok(Err(_)) => None, // hub task ended before readiness: port lost
+                Err(_) => {
+                    shutdown.cancel();
+                    let _ = hub_task.await;
+                    None
+                }
+            }
+        })
+        .await;
 
     // The REAL start path: the engine arms the policy watcher from the
     // config's policy plane — the same path the CLI binary and the GUI
@@ -856,13 +942,11 @@ target_addr = "127.0.0.1:{remote_port}"
 #[tokio::test]
 async fn rule_rename_same_port_serves_through_the_handoff() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let backend_port = free_port();
-    let listen_a = free_port();
 
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", backend_port))
-        .await
-        .unwrap();
+    // The service behind lan-b: a plain TCP echo server, doctrine form
+    // (bind `:0`, read the ACTUAL port — it feeds the manifest after the
+    // listener exists, no free-port window).
+    let (echo, backend_port) = ephemeral_tcp_listener().await.unwrap();
     let backend = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -892,8 +976,10 @@ async fn rule_rename_same_port_serves_through_the_handoff() {
 
     // v2 renames ONLY the source-side rule name — port, pairing, and the
     // serve-side offer are untouched (ingress and egress rule names are
-    // independent identities; only the stream name moves).
-    let manifest_text = |rule: &str| {
+    // independent identities; only the stream name moves). The re-drawn
+    // ports are PARAMETERS so the re-roll below can re-sign against fresh
+    // ones.
+    let manifest_text = |hub_port: u16, listen_a: u16, rule: &str| {
         format!(
             r#"
 [realm]
@@ -919,25 +1005,47 @@ target_addr = "127.0.0.1:{backend_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text("svc")).unwrap();
-    let manifest_v2 = Manifest::parse(&manifest_text("svc2")).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+    let (listen_a, manifest_v2, pack_dir_a, pack_dir_b, shutdown, hub_task) =
+        reroll_site(|| async {
+            let hub_port = free_port();
+            let listen_a = free_port();
+            let manifest_v1 = Manifest::parse(&manifest_text(hub_port, listen_a, "svc")).unwrap();
+            let manifest_v2 = Manifest::parse(&manifest_text(hub_port, listen_a, "svc2")).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+            let hub_dir = dir.path().join("packs/hub-central");
+            HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+            let pack_dir_a = dir.path().join("packs/agent-lan-a");
+            AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+            let pack_dir_b = dir.path().join("packs/agent-lan-b");
+            AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+
+            let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+            let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+            let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+            let audit = AuditSink::spawn(&hub_config.audit);
+            let hub = HubServer::new(hub_config, audit).unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+            match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+                Ok(Ok(_ready)) => Some((
+                    listen_a,
+                    manifest_v2,
+                    pack_dir_a,
+                    pack_dir_b,
+                    shutdown,
+                    hub_task,
+                )),
+                Ok(Err(_)) => None, // hub task ended before readiness: port lost
+                Err(_) => {
+                    shutdown.cancel();
+                    let _ = hub_task.await;
+                    None
+                }
+            }
+        })
+        .await;
 
     let start = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -1069,14 +1177,11 @@ target_addr = "127.0.0.1:{backend_port}"
 #[tokio::test]
 async fn policy_param_change_hot_applies_without_listener_restart() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let echo_port = free_port();
-    let listen_port = free_port();
 
-    // The service behind lan-b: a plain TCP echo server.
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", echo_port))
-        .await
-        .unwrap();
+    // The service behind lan-b: a plain TCP echo server, doctrine form
+    // (bind `:0`, read the ACTUAL port — it feeds the manifest after the
+    // listener exists, no free-port window).
+    let (echo, echo_port) = ephemeral_tcp_listener().await.unwrap();
     let backend = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -1104,8 +1209,10 @@ async fn policy_param_change_hot_applies_without_listener_restart() {
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    // Same shape for both generations — v2 differs ONLY in the knob.
-    let manifest_text = |idle: Option<u64>| {
+    // Same shape for both generations — v2 differs ONLY in the knob. The
+    // re-drawn ports are PARAMETERS so the re-roll below can re-sign
+    // against fresh ones.
+    let manifest_text = |hub_port: u16, listen_port: u16, idle: Option<u64>| {
         let idle_line = match idle {
             Some(secs) => format!("idle_timeout_secs = {secs}"),
             None => String::new(),
@@ -1136,27 +1243,50 @@ target_addr = "127.0.0.1:{echo_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text(None)).unwrap();
-    // The incident's exact shape: connection-level param only. 2s so the
-    // assertion can observe it (the tcp default is 300s).
-    let manifest_v2 = Manifest::parse(&manifest_text(Some(2))).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+    let (listen_port, manifest_v2, pack_dir_a, pack_dir_b, shutdown, hub_task) =
+        reroll_site(|| async {
+            let hub_port = free_port();
+            let listen_port = free_port();
+            let manifest_v1 = Manifest::parse(&manifest_text(hub_port, listen_port, None)).unwrap();
+            // The incident's exact shape: connection-level param only. 2s so the
+            // assertion can observe it (the tcp default is 300s).
+            let manifest_v2 =
+                Manifest::parse(&manifest_text(hub_port, listen_port, Some(2))).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+            let hub_dir = dir.path().join("packs/hub-central");
+            HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+            let pack_dir_a = dir.path().join("packs/agent-lan-a");
+            AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+            let pack_dir_b = dir.path().join("packs/agent-lan-b");
+            AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+
+            let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+            let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+            let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+            let audit = AuditSink::spawn(&hub_config.audit);
+            let hub = HubServer::new(hub_config, audit).unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+            match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+                Ok(Ok(_ready)) => Some((
+                    listen_port,
+                    manifest_v2,
+                    pack_dir_a,
+                    pack_dir_b,
+                    shutdown,
+                    hub_task,
+                )),
+                Ok(Err(_)) => None, // hub task ended before readiness: port lost
+                Err(_) => {
+                    shutdown.cancel();
+                    let _ = hub_task.await;
+                    None
+                }
+            }
+        })
+        .await;
 
     let start = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -1349,7 +1479,6 @@ fn materialize_creds(
 #[tokio::test]
 async fn policy_publish_endpoint_verifies_persists_and_rejects() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
 
     let dir = tempfile::tempdir().unwrap();
     let issuer = IssuerStore::open(dir.path().join("issuer"));
@@ -1357,7 +1486,7 @@ async fn policy_publish_endpoint_verifies_persists_and_rejects() {
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest_text = |remote_port: u16| {
+    let manifest_text = |hub_port: u16, remote_port: u16| {
         format!(
             r#"
 [realm]
@@ -1383,25 +1512,45 @@ target_addr = "127.0.0.1:{remote_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text(3000)).unwrap();
-    let manifest_v2 = Manifest::parse(&manifest_text(9443)).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+    let (hub_port, manifest_v1, manifest_v2, hub_dir, shutdown, hub_task) = reroll_site(|| async {
+        let hub_port = free_port();
+        let manifest_v1 = Manifest::parse(&manifest_text(hub_port, 3000)).unwrap();
+        let manifest_v2 = Manifest::parse(&manifest_text(hub_port, 9443)).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    // The publication face rides the pack-derived config.
-    assert!(hub_config.policy.verifier_key_hex.is_some());
-    assert_eq!(hub_config.policy.generation, 1);
-    assert_eq!(hub_config.auth.tenants.len(), 2, "main + control");
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        // The publication face rides the pack-derived config.
+        assert!(hub_config.policy.verifier_key_hex.is_some());
+        assert_eq!(hub_config.policy.generation, 1);
+        assert_eq!(hub_config.auth.tenants.len(), 2, "main + control");
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((
+                hub_port,
+                manifest_v1,
+                manifest_v2,
+                hub_dir,
+                shutdown,
+                hub_task,
+            )),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
 
     // Control credentials for the publisher.
     let creds_dir = dir.path().join("publish-creds");
@@ -1553,16 +1702,18 @@ target_addr = "127.0.0.1:{remote_port}"
 #[tokio::test]
 async fn control_principal_cannot_register_over_quic() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let remote_port = free_port();
 
     let dir = tempfile::tempdir().unwrap();
     let issuer = IssuerStore::open(dir.path().join("issuer"));
     issuer.ensure_realm().unwrap();
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
-    let manifest = Manifest::parse(&format!(
-        r#"
+
+    let (hub_port, shutdown, hub_task) = reroll_site(|| async {
+        let hub_port = free_port();
+        let remote_port = free_port();
+        let manifest = Manifest::parse(&format!(
+            r#"
 [realm]
 id = "test"
 [registrar]
@@ -1578,19 +1729,29 @@ workspace = "main"
 name = "svc"
 target_addr = "127.0.0.1:{remote_port}"
 "#
-    ))
-    .unwrap();
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+        ))
+        .unwrap();
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((hub_port, shutdown, hub_task)),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
 
     // Control credentials (the principal class the policy/CRL planes
     // accept) — over the QUIC data plane they must meet the same refusal
@@ -1657,17 +1818,14 @@ target_addr = "127.0.0.1:{remote_port}"
 #[tokio::test]
 async fn hub_published_policy_reaches_agents_over_the_control_plane() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let backend_v1 = free_port();
-    let backend_v2 = free_port();
-    let listen_v1 = free_port();
-    let listen_v2 = free_port();
 
+    // The services behind lan-b: plain TCP echo servers, doctrine form
+    // (bind `:0`, read the ACTUAL ports — they feed the manifest after the
+    // listeners exist, no free-port window).
+    let (echo_v1, backend_v1) = ephemeral_tcp_listener().await.unwrap();
+    let (echo_v2, backend_v2) = ephemeral_tcp_listener().await.unwrap();
     let mut backends = Vec::new();
-    for port in [backend_v1, backend_v2] {
-        let echo = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+    for echo in [echo_v1, echo_v2] {
         backends.push(tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = echo.accept().await else {
@@ -1696,7 +1854,9 @@ async fn hub_published_policy_reaches_agents_over_the_control_plane() {
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest_text = |listen_port: u16, remote_port: u16| {
+    // The re-drawn ports are PARAMETERS so the re-roll below can re-sign
+    // against fresh ones (the fixed backend ports stay captured).
+    let manifest_text = |hub_port: u16, listen_port: u16, remote_port: u16| {
         format!(
             r#"
 [realm]
@@ -1722,25 +1882,60 @@ target_addr = "127.0.0.1:{remote_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text(listen_v1, backend_v1)).unwrap();
-    let manifest_v2 = Manifest::parse(&manifest_text(listen_v2, backend_v2)).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+    let (
+        hub_port,
+        listen_v1,
+        listen_v2,
+        manifest_v2,
+        pack_dir_a,
+        pack_dir_b,
+        hub_dir,
+        shutdown,
+        hub_task,
+    ) = reroll_site(|| async {
+        let hub_port = free_port();
+        let listen_v1 = free_port();
+        let listen_v2 = free_port();
+        let manifest_v1 = Manifest::parse(&manifest_text(hub_port, listen_v1, backend_v1)).unwrap();
+        let manifest_v2 = Manifest::parse(&manifest_text(hub_port, listen_v2, backend_v2)).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+        let pack_dir_a = dir.path().join("packs/agent-lan-a");
+        AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+        let pack_dir_b = dir.path().join("packs/agent-lan-b");
+        AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((
+                hub_port,
+                listen_v1,
+                listen_v2,
+                manifest_v2,
+                pack_dir_a,
+                pack_dir_b,
+                hub_dir,
+                shutdown,
+                hub_task,
+            )),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
 
     let start = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -2239,17 +2434,14 @@ async fn publish_generation(
 #[tokio::test]
 async fn hub_restart_serves_persisted_lineage_and_agents_repull() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let backend_v1 = free_port();
-    let backend_v2 = free_port();
-    let listen_v1 = free_port();
-    let listen_v2 = free_port();
 
+    // The services behind lan-b: plain TCP echo servers, doctrine form
+    // (bind `:0`, read the ACTUAL ports — they feed the manifest after the
+    // listeners exist, no free-port window).
+    let (echo_v1, backend_v1) = ephemeral_tcp_listener().await.unwrap();
+    let (echo_v2, backend_v2) = ephemeral_tcp_listener().await.unwrap();
     let mut backends = Vec::new();
-    for port in [backend_v1, backend_v2] {
-        let echo = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+    for echo in [echo_v1, echo_v2] {
         backends.push(tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = echo.accept().await else {
@@ -2278,7 +2470,9 @@ async fn hub_restart_serves_persisted_lineage_and_agents_repull() {
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest_text = |listen_port: u16, remote_port: u16| {
+    // The re-drawn ports are PARAMETERS so the re-roll below can re-sign
+    // against fresh ones (the fixed backend ports stay captured).
+    let manifest_text = |hub_port: u16, listen_port: u16, remote_port: u16| {
         format!(
             r#"
 [realm]
@@ -2304,31 +2498,15 @@ target_addr = "127.0.0.1:{remote_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text(listen_v1, backend_v1)).unwrap();
-    let manifest_v2 = Manifest::parse(&manifest_text(listen_v2, backend_v2)).unwrap();
 
     let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
-    // A pristine copy taken before any node ran from it: no node-local
-    // `state/policy` — the re-provisioned node must get gen 2 from the
-    // RESTARTED hub, not from its own leftovers.
-    let pack_dir_b_pristine = dir.path().join("packs/agent-lan-b-pristine");
-    copy_dir(&pack_dir_b, &pack_dir_b_pristine);
-
-    // One AuditSink per audit path for the whole test (the sink guards
-    // against duplicate writers): both hub incarnations share it — exactly
-    // what a real restart does NOT do across processes, but the append-only
-    // jsonl is the durable artifact either way.
     let build_hub_cfg = || {
         let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
         let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
         build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap()
     };
-    let audit = AuditSink::spawn(&build_hub_cfg().audit);
+    // The mid-test hub RESTART keeps the manifest-pinned port and directory
+    // (the restart contract under test) — its boot is NOT re-rolled.
     let start_hub = |audit: &AuditSink| {
         let hub_config = build_hub_cfg();
         let hub = HubServer::new(hub_config, audit.clone()).unwrap();
@@ -2370,7 +2548,71 @@ target_addr = "127.0.0.1:{remote_port}"
         }
     }
 
-    let (hub_task, shutdown, _ready) = start_hub(&audit).await;
+    // Site assembly with port re-roll for the INITIAL hub boot (fresh
+    // ports, re-sign, re-render per attempt); the mid-test restart above
+    // keeps whatever port the successful attempt landed on.
+    let (
+        hub_port,
+        listen_v1,
+        listen_v2,
+        manifest_v2,
+        pack_dir_a,
+        pack_dir_b,
+        pack_dir_b_pristine,
+        audit,
+        shutdown,
+        hub_task,
+    ) = reroll_site(|| async {
+        let hub_port = free_port();
+        let listen_v1 = free_port();
+        let listen_v2 = free_port();
+        let manifest_v1 = Manifest::parse(&manifest_text(hub_port, listen_v1, backend_v1)).unwrap();
+        let manifest_v2 = Manifest::parse(&manifest_text(hub_port, listen_v2, backend_v2)).unwrap();
+
+        HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+        let pack_dir_a = dir.path().join("packs/agent-lan-a");
+        AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+        let pack_dir_b = dir.path().join("packs/agent-lan-b");
+        AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+        // A pristine copy taken before any node ran from it: no node-local
+        // `state/policy` — the re-provisioned node must get gen 2 from the
+        // RESTARTED hub, not from its own leftovers.
+        let pack_dir_b_pristine = dir.path().join("packs/agent-lan-b-pristine");
+        copy_dir(&pack_dir_b, &pack_dir_b_pristine);
+
+        // One AuditSink per audit path for the whole test (the sink guards
+        // against duplicate writers): both hub incarnations share it — exactly
+        // what a real restart does NOT do across processes, but the append-only
+        // jsonl is the durable artifact either way.
+        let audit = AuditSink::spawn(&build_hub_cfg().audit);
+        let hub_config = build_hub_cfg();
+        let hub = HubServer::new(hub_config, audit.clone()).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((
+                hub_port,
+                listen_v1,
+                listen_v2,
+                manifest_v2,
+                pack_dir_a,
+                pack_dir_b,
+                pack_dir_b_pristine,
+                audit,
+                shutdown,
+                hub_task,
+            )),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
+
     let agent_a = start_agent(&pack_dir_a);
     wait_connected(&agent_a).await;
     let agent_b = start_agent(&pack_dir_b);
@@ -2478,17 +2720,14 @@ target_addr = "127.0.0.1:{remote_port}"
 #[tokio::test]
 async fn transport_switch_leg_pulls_current_policy_generation() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let backend_v1 = free_port();
-    let backend_v2 = free_port();
-    let listen_v1 = free_port();
-    let listen_v2 = free_port();
 
+    // The services behind lan-b: plain TCP echo servers, doctrine form
+    // (bind `:0`, read the ACTUAL ports — they feed the manifest after the
+    // listeners exist, no free-port window).
+    let (echo_v1, backend_v1) = ephemeral_tcp_listener().await.unwrap();
+    let (echo_v2, backend_v2) = ephemeral_tcp_listener().await.unwrap();
     let mut backends = Vec::new();
-    for port in [backend_v1, backend_v2] {
-        let echo = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+    for echo in [echo_v1, echo_v2] {
         backends.push(tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = echo.accept().await else {
@@ -2518,8 +2757,9 @@ async fn transport_switch_leg_pulls_current_policy_generation() {
     issuer.ensure_policy_key().unwrap();
 
     // The hub carries BOTH faces (h2 + QUIC on the same port); the agents
-    // start on the h2 default.
-    let manifest_text = |listen_port: u16, remote_port: u16| {
+    // start on the h2 default. The re-drawn ports are PARAMETERS so the
+    // re-roll below can re-sign against fresh ones.
+    let manifest_text = |hub_port: u16, listen_port: u16, remote_port: u16| {
         format!(
             r#"
 [realm]
@@ -2546,29 +2786,64 @@ target_addr = "127.0.0.1:{remote_port}"
 "#
         )
     };
-    let manifest_v1 = Manifest::parse(&manifest_text(listen_v1, backend_v1)).unwrap();
-    let manifest_v2 = Manifest::parse(&manifest_text(listen_v2, backend_v2)).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+    let (
+        hub_port,
+        listen_v1,
+        listen_v2,
+        manifest_v2,
+        pack_dir_a,
+        pack_dir_b,
+        hub_dir,
+        shutdown,
+        hub_task,
+    ) = reroll_site(|| async {
+        let hub_port = free_port();
+        let listen_v1 = free_port();
+        let listen_v2 = free_port();
+        let manifest_v1 = Manifest::parse(&manifest_text(hub_port, listen_v1, backend_v1)).unwrap();
+        let manifest_v2 = Manifest::parse(&manifest_text(hub_port, listen_v2, backend_v2)).unwrap();
 
-    let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-    let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-    let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
-    assert!(
-        hub_config.transport.quic.enabled,
-        "the manifest's quic_listen must enable the hub's QUIC face"
-    );
-    let audit = AuditSink::spawn(&hub_config.audit);
-    let hub = HubServer::new(hub_config, audit).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest_v1, "central", 1, &hub_dir).unwrap();
+        let pack_dir_a = dir.path().join("packs/agent-lan-a");
+        AgentCredentialPack::render(&issuer, &manifest_v1, "lan-a", 1, &pack_dir_a).unwrap();
+        let pack_dir_b = dir.path().join("packs/agent-lan-b");
+        AgentCredentialPack::render(&issuer, &manifest_v1, "lan-b", 1, &pack_dir_b).unwrap();
+
+        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+        let hub_config = build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap();
+        assert!(
+            hub_config.transport.quic.enabled,
+            "the manifest's quic_listen must enable the hub's QUIC face"
+        );
+        let audit = AuditSink::spawn(&hub_config.audit);
+        let hub = HubServer::new(hub_config, audit).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((
+                hub_port,
+                listen_v1,
+                listen_v2,
+                manifest_v2,
+                pack_dir_a,
+                pack_dir_b,
+                hub_dir,
+                shutdown,
+                hub_task,
+            )),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
 
     let start_agent = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();
@@ -2688,14 +2963,11 @@ target_addr = "127.0.0.1:{remote_port}"
 #[tokio::test]
 async fn stream_pause_persists_across_restart_and_not_across_reinstall() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let hub_port = free_port();
-    let backend_port = free_port();
-    let listen_port = free_port();
 
-    // The echo backend behind lan-b's egress.
-    let echo = tokio::net::TcpListener::bind(("127.0.0.1", backend_port))
-        .await
-        .unwrap();
+    // The echo backend behind lan-b's egress, doctrine form (bind `:0`,
+    // read the ACTUAL port — it feeds the manifest after the listener
+    // exists, no free-port window).
+    let (echo, backend_port) = ephemeral_tcp_listener().await.unwrap();
     let backend = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = echo.accept().await else {
@@ -2723,8 +2995,25 @@ async fn stream_pause_persists_across_restart_and_not_across_reinstall() {
     issuer.ensure_workspace("main").unwrap();
     issuer.ensure_policy_key().unwrap();
 
-    let manifest_text = format!(
-        r#"
+    // The operator's control credential (the same materialization the
+    // publish client uses — a realm-anchored control principal).
+    let creds_dir = dir.path().join("stream-op-creds");
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    let (op_ca, op_cert, op_key) = materialize_creds(&creds_dir, &issuer, "test");
+
+    let (
+        hub_port,
+        listen_port,
+        pack_dir_a,
+        pack_dir_a_pristine,
+        pack_dir_b,
+        hub_shutdown,
+        hub_task,
+    ) = reroll_site(|| async {
+        let hub_port = free_port();
+        let listen_port = free_port();
+        let manifest_text = format!(
+            r#"
 [realm]
 id = "test"
 [registrar]
@@ -2746,38 +3035,50 @@ workspace = "main"
 name = "svc"
 target_addr = "127.0.0.1:{backend_port}"
 "#
-    );
-    let manifest = Manifest::parse(&manifest_text).unwrap();
+        );
+        let manifest = Manifest::parse(&manifest_text).unwrap();
 
-    let hub_dir = dir.path().join("packs/hub-central");
-    HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
-    let pack_dir_a = dir.path().join("packs/agent-lan-a");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
-    let pack_dir_b = dir.path().join("packs/agent-lan-b");
-    AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
-    // The pristine copy taken before any node ran from it: no `state/` —
-    // the re-provisioned node shape.
-    let pack_dir_a_pristine = dir.path().join("packs/agent-lan-a-pristine");
-    copy_dir(&pack_dir_a, &pack_dir_a_pristine);
+        let hub_dir = dir.path().join("packs/hub-central");
+        HubCredentialPack::render(&issuer, &manifest, "central", 1, &hub_dir).unwrap();
+        let pack_dir_a = dir.path().join("packs/agent-lan-a");
+        AgentCredentialPack::render(&issuer, &manifest, "lan-a", 1, &pack_dir_a).unwrap();
+        let pack_dir_b = dir.path().join("packs/agent-lan-b");
+        AgentCredentialPack::render(&issuer, &manifest, "lan-b", 1, &pack_dir_b).unwrap();
+        // The pristine copy taken before any node ran from it: no `state/` —
+        // the re-provisioned node shape.
+        let pack_dir_a_pristine = dir.path().join("packs/agent-lan-a-pristine");
+        copy_dir(&pack_dir_a, &pack_dir_a_pristine);
 
-    // The operator's control credential (the same materialization the
-    // publish client uses — a realm-anchored control principal).
-    let creds_dir = dir.path().join("stream-op-creds");
-    std::fs::create_dir_all(&creds_dir).unwrap();
-    let (op_ca, op_cert, op_key) = materialize_creds(&creds_dir, &issuer, "test");
-
-    let build_hub_cfg = || {
-        let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
-        let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
-        build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap()
-    };
-    let audit = AuditSink::spawn(&build_hub_cfg().audit);
-    let hub_config = build_hub_cfg();
-    let hub = HubServer::new(hub_config, audit.clone()).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let hub_shutdown = tokio_util::sync::CancellationToken::new();
-    let hub_task = tokio::spawn(hub.run_until_signalled(hub_shutdown.clone(), ready_tx));
-    ready_rx.await.unwrap();
+        let build_hub_cfg = || {
+            let hub_pack = CredentialPack::load_runtime(&hub_dir).unwrap();
+            let hub_active = ActiveCredentialSet::load_or_bootstrap(&hub_pack).unwrap();
+            build_hub_config(&hub_pack, &hub_active, &hub_dir).unwrap()
+        };
+        let audit = AuditSink::spawn(&build_hub_cfg().audit);
+        let hub_config = build_hub_cfg();
+        let hub = HubServer::new(hub_config, audit.clone()).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let hub_shutdown = tokio_util::sync::CancellationToken::new();
+        let hub_task = tokio::spawn(hub.run_until_signalled(hub_shutdown.clone(), ready_tx));
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(_ready)) => Some((
+                hub_port,
+                listen_port,
+                pack_dir_a,
+                pack_dir_a_pristine,
+                pack_dir_b,
+                hub_shutdown,
+                hub_task,
+            )),
+            Ok(Err(_)) => None, // hub task ended before readiness: port lost
+            Err(_) => {
+                hub_shutdown.cancel();
+                let _ = hub_task.await;
+                None
+            }
+        }
+    })
+    .await;
 
     let start_agent = |pack_dir: &Path| {
         let pack = CredentialPack::load_runtime(pack_dir).unwrap();

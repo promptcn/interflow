@@ -17,15 +17,20 @@ use interflow_identity::issuance::IssuerStore;
 use interflow_identity::issuance::StoreBinding;
 use interflow_identity::issuance::{AppliedKind, AppliedState};
 use interflow_identity::manifest::{Manifest, PublicTlsMode};
+use interflow_identity::pack::IssuedPack;
+use interflow_identity::pack::publish::{self, BackupPolicy, Ownership};
 use interflow_identity::pack::render::{
     AgentCredentialPack, HubCredentialPack, IngressCredentialPack,
 };
 use interflow_identity::policy::RuntimePolicy;
 use interflow_identity::revocation::{RevocationEntry, RevocationList, build_crl};
-use interflow_identity::{PackTreeStale, pack_digest_of, pack_generation_of, probe_pack_format};
+use interflow_identity::{
+    PackStamp, PackTreeStale, pack_digest_of, pack_generation_of, probe_pack_format,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod derived;
 pub mod narration;
 pub mod stage;
 
@@ -71,16 +76,6 @@ fn policy_digest_at(manifest: &Manifest, generation: u64) -> interflow_core::err
     ))
 }
 
-/// sha256 of one pack directory's digest manifest (the SHA256SUMS content).
-fn pack_dir_digest(dir: &Path) -> interflow_core::error::Result<String> {
-    let text = std::fs::read_to_string(dir.join("SHA256SUMS"))
-        .map_err(interflow_core::error::InterflowError::Io)?;
-    Ok(format!(
-        "sha256:{}",
-        interflow_util::sha256_hex(text.as_bytes())
-    ))
-}
-
 /// The first hub's endpoint — the control-plane dial target for the policy
 /// floor query and the publish (empty when the manifest declares no hub;
 /// every control-plane call degrades to local watermarks / manual
@@ -107,13 +102,15 @@ pub(crate) fn manifest_hub_endpoint(manifest: &Manifest) -> String {
 /// bundle for manual distribution, and publishes to the mesh hub when it
 /// is reachable (the hub cascades to online agents; offline agents catch
 /// up on reconnect). No pack is re-rendered and no identity is re-signed —
-/// the whole point of the policy-identity separation.
+/// the whole point of the policy-identity separation. The derived tree
+/// (units, nginx fragments, `install.sh`) is not identity material and is
+/// converged by the caller before this runs, on every fork alike.
 ///
 /// The recorded baseline is the live declaration's face digest (not
 /// `prev`'s digest carried forward): the gate proved the face unchanged,
 /// so the freshly computed digest describes the same face and a stale
 /// cache heals here as a matter of course.
-fn apply_policy_only(
+async fn apply_policy_only(
     issuer: &IssuerStore,
     manifest: &Manifest,
     manifest_text: &str,
@@ -136,7 +133,8 @@ fn apply_policy_only(
         &manifest.realm.id,
         pre_queried_hub,
         lines,
-    );
+    )
+    .await;
     let mut generation = floor + 1;
 
     let mut published = false;
@@ -158,7 +156,9 @@ fn apply_policy_only(
             &bytes,
             &signature,
             lines,
-        ) {
+        )
+        .await
+        {
             PublishResult::Published(accepted) => {
                 generation = accepted;
                 published = true;
@@ -257,16 +257,25 @@ impl ControlCredential {
         Ok(Self { dir, ca, cert, key })
     }
 
-    /// Runs one control-plane call on a dedicated thread with its own
-    /// runtime so both the CLI (async main) and the GUI (blocking pool)
-    /// can drive it synchronously.
-    pub(crate) fn call<T, F, Fut>(&self, endpoint: &str, f: F) -> interflow_core::error::Result<T>
+    /// Runs one control-plane call with this credential's material — a
+    /// plain await on the caller's runtime. The 2026-11-13 rebuild removed
+    /// the dedicated thread + private current-thread runtime this method
+    /// used to spin up per call: that runtime's Drop joins its blocking
+    /// threads indefinitely, so one wedged post-sleep resolver tenant
+    /// wedged the worker forever, and the caller's unbounded join consumed
+    /// one GUI thread per click
+    ///. Every
+    /// caller now sits on a long-lived multi-thread runtime (CLI async
+    /// main, GUI tauri async runtime) where the mesh layer's own dial
+    /// budgets are the wall that holds.
+    pub(crate) async fn call<T, F, Fut>(
+        &self,
+        endpoint: &str,
+        f: F,
+    ) -> interflow_core::error::Result<T>
     where
-        F: FnOnce(String, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) -> Fut
-            + Send
-            + 'static,
-        Fut: std::future::Future<Output = interflow_core::error::Result<T>> + Send + 'static,
-        T: Send + 'static,
+        F: FnOnce(String, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) -> Fut,
+        Fut: std::future::Future<Output = interflow_core::error::Result<T>>,
     {
         let moved = (
             endpoint.to_owned(),
@@ -274,21 +283,7 @@ impl ControlCredential {
             self.cert.clone(),
             self.key.clone(),
         );
-        let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| {
-                    interflow_core::error::InterflowError::config("publish runtime".to_string())
-                        .with_source(e)
-                })?;
-            rt.block_on(f(moved.0, moved.1, moved.2, moved.3))
-        });
-        handle.join().map_err(|_| {
-            interflow_core::error::InterflowError::config(
-                "policy publish thread panicked".to_string(),
-            )
-        })?
+        f(moved.0, moved.1, moved.2, moved.3).await
     }
 }
 
@@ -302,7 +297,7 @@ impl Drop for ControlCredential {
 /// (including absorbed remote-node watermarks) AND the generation it
 /// actually serves (the no-op gate's split detector). `None` = unreachable
 /// (the caller degrades to local watermarks only).
-fn hub_watermarks_with_ephemeral_credential(
+async fn hub_watermarks_with_ephemeral_credential(
     issuer: &IssuerStore,
     realm: &str,
     endpoint: &str,
@@ -311,9 +306,23 @@ fn hub_watermarks_with_ephemeral_credential(
         return None;
     }
     let cred = ControlCredential::mint(issuer, realm).ok()?;
-    match cred.call(endpoint, |ep, ca, cert, key| async move {
-        interflow_mesh::hub::policy::query_policy_floor(&ep, &ca, &cert, &key).await
-    }) {
+    // Entry/completion seam, same discipline as `with_hub_control_credential`.
+    use tracing::Instrument as _;
+    let span = tracing::debug_span!("hub_control_call", op = "floor-query", endpoint);
+    let started = std::time::Instant::now();
+    let call = cred
+        .call(endpoint, |ep, ca, cert, key| async move {
+            interflow_mesh::hub::policy::query_policy_floor(&ep, &ca, &cert, &key).await
+        })
+        .instrument(span)
+        .await;
+    tracing::debug!(
+        op = "floor-query",
+        endpoint,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "hub control call finished"
+    );
+    match call {
         Ok(watermarks) => Some(watermarks),
         Err(e) => {
             tracing::debug!("hub policy watermark query failed: {e}");
@@ -324,7 +333,7 @@ fn hub_watermarks_with_ephemeral_credential(
 
 /// Publishes with a freshly minted control credential; maps the wire
 /// outcome onto [`PublishResult`] and narrates into `lines`.
-fn publish_with_ephemeral_credential(
+async fn publish_with_ephemeral_credential(
     issuer: &IssuerStore,
     realm: &str,
     endpoint: &str,
@@ -335,7 +344,11 @@ fn publish_with_ephemeral_credential(
     if endpoint.is_empty() {
         return PublishResult::Unreachable;
     }
-    let outcome = (|| {
+    // Entry/completion seam, same discipline as `with_hub_control_credential`.
+    use tracing::Instrument as _;
+    let span = tracing::debug_span!("hub_control_call", op = "policy-publish", endpoint);
+    let started = std::time::Instant::now();
+    let outcome = async {
         let cred = ControlCredential::mint(issuer, realm)?;
         let payload = bytes.to_vec();
         let proof = signature.to_vec();
@@ -349,7 +362,16 @@ fn publish_with_ephemeral_credential(
                 .await
             }
         })
-    })();
+        .await
+    }
+    .instrument(span)
+    .await;
+    tracing::debug!(
+        op = "policy-publish",
+        endpoint,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "hub control call finished"
+    );
     match outcome {
         Ok(interflow_mesh::hub::policy::PublishOutcome::Published { generation }) => {
             pushln!(
@@ -409,7 +431,7 @@ fn issuer_crl_material(issuer_dir: &Path) -> std::collections::BTreeMap<String, 
 /// connections within seconds (no restart) and any live session holding
 /// one is evicted. Best-effort with honest narration, exactly like the
 /// policy publish.
-fn publish_crls_with_ephemeral_credential(
+async fn publish_crls_with_ephemeral_credential(
     issuer: &IssuerStore,
     realm: &str,
     endpoint: &str,
@@ -425,7 +447,11 @@ fn publish_crls_with_ephemeral_credential(
         );
         return;
     }
-    let outcome = (|| {
+    // Entry/completion seam, same discipline as `with_hub_control_credential`.
+    use tracing::Instrument as _;
+    let span = tracing::debug_span!("hub_control_call", op = "crl-publish", endpoint);
+    let started = std::time::Instant::now();
+    let outcome = async {
         let cred = ControlCredential::mint(issuer, realm)?;
         let payload = crls.clone();
         cred.call(endpoint, move |ep, ca, cert, key| {
@@ -434,7 +460,16 @@ fn publish_crls_with_ephemeral_credential(
                 interflow_mesh::hub::crl::publish_crls(&ep, &ca, &cert, &key, &crls).await
             }
         })
-    })();
+        .await
+    }
+    .instrument(span)
+    .await;
+    tracing::debug!(
+        op = "crl-publish",
+        endpoint,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "hub control call finished"
+    );
     let numbers = |map: &std::collections::BTreeMap<String, u64>| {
         map.iter()
             .map(|(stem, n)| format!("{stem}→{n}"))
@@ -552,7 +587,7 @@ fn dist_policy_floor(out_root: &Path) -> u64 {
 /// Returns `(floor, hub_watermarks)`; the hub half is `None` when the hub
 /// was unreachable (the caller narrates, minting proceeds on local
 /// watermarks — a publish 409 remains the race backstop).
-fn policy_mint_floor(
+async fn policy_mint_floor(
     issuer: &IssuerStore,
     out_root: &Path,
     endpoint: &str,
@@ -567,8 +602,10 @@ fn policy_mint_floor(
         .flatten()
         .map_or(0, |state| state.policy_generation);
     let dist_floor = dist_policy_floor(out_root);
-    let hub = pre_queried_hub
-        .or_else(|| hub_watermarks_with_ephemeral_credential(issuer, realm, endpoint));
+    let hub = match pre_queried_hub {
+        Some(pre) => Some(pre),
+        None => hub_watermarks_with_ephemeral_credential(issuer, realm, endpoint).await,
+    };
     let floor = bookkeeping
         .max(dist_floor)
         .max(hub.as_ref().map_or(0, |w| w.floor));
@@ -851,8 +888,159 @@ fn stale_trust_snapshot_in_tree(
     Ok(None)
 }
 
+/// Why the gate's pack-shape probe called a pack stale against the
+/// declaration: what the pack BAKED is something a policy bundle cannot
+/// deliver later, so a pack that baked the old shape keeps serving it
+/// whatever the policy says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackShapeStale {
+    /// The pack's `node.toml` carries — or lacks — a `[mesh]` section the
+    /// declaration's role disagrees with: the node runs the wrong engine
+    /// (`baked_mesh` is the role the pack carries).
+    Role { baked_mesh: bool },
+    /// The pack's trust bundle anchors a set of workspace issuers other
+    /// than the declaration's: a peer the signed rules authorize but the
+    /// node cannot verify (`missing`), or an anchor nothing peers with any
+    /// more (`extra`).
+    TrustScope {
+        missing: Vec<String>,
+        extra: Vec<String>,
+    },
+}
+
+impl PackShapeStale {
+    fn narrate(&self) -> String {
+        match self {
+            Self::Role { baked_mesh } => format!(
+                "node.toml bakes the {} role but the declaration gives it {}",
+                if *baked_mesh { "mesh" } else { "expose" },
+                if *baked_mesh {
+                    "no mesh rules"
+                } else {
+                    "mesh rules"
+                }
+            ),
+            Self::TrustScope { missing, extra } => {
+                let mut parts = Vec::new();
+                if !missing.is_empty() {
+                    parts.push(format!(
+                        "its trust bundle lacks the workspace issuer(s) the declared rules \
+                         peer with ({})",
+                        missing.join(", ")
+                    ));
+                }
+                if !extra.is_empty() {
+                    parts.push(format!(
+                        "and anchors issuers no declared rule peers with ({})",
+                        extra.join(", ")
+                    ));
+                }
+                parts.join(" ")
+            }
+        }
+    }
+
+    /// What the full re-render restores.
+    const fn consequence(&self) -> &'static str {
+        match self {
+            Self::Role { .. } => {
+                "the pack bakes the declared role — node.toml, its dial \
+                                  endpoint, its engine — again"
+            }
+            Self::TrustScope { .. } => {
+                "trust/ anchors exactly the workspaces the declared rules peer with"
+            }
+        }
+    }
+}
+
+/// The workspace issuers one rendered pack's trust bundle anchors: the
+/// `workspace/<name>` entries of `trust/bundle.toml`. `None` when the
+/// bundle is absent or does not parse — damage the format probe or
+/// `node install`'s strict load names, not a shape finding.
+fn baked_trust_workspaces(pack: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let text = std::fs::read_to_string(pack.join("trust").join("bundle.toml")).ok()?;
+    let metadata: interflow_identity::TrustBundleMetadata = toml::from_str(&text).ok()?;
+    Some(
+        metadata
+            .issuers
+            .keys()
+            .filter_map(|name| name.strip_prefix("workspace/").map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// The apply gate's pack-shape probe: for every pack THIS manifest renders,
+/// is what it baked — an agent's role, each pack's trusted workspaces —
+/// still what the declaration gives it? "Already applied" is a claim about
+/// the observable output tree, and a pack that baked a role or a trust
+/// scope the declaration has left behind serves the old shape whatever the
+/// bookkeeping remembers (the shape rides the identity-face digest since
+/// this probe's batch; a tree damaged before that heals here).
+///
+/// Format and trust(CRL) staleness are probed first — a pack the strict
+/// loader refuses has no shape to compare.
+fn stale_pack_shape_in_tree(
+    out_root: &Path,
+    manifest: &Manifest,
+) -> Option<(String, PackShapeStale)> {
+    use std::collections::BTreeSet;
+
+    // (directory, the role the declaration gives an AGENT pack — `None`
+    // for kinds without a role face — , the workspaces it must anchor).
+    let mut expected: Vec<(String, Option<bool>, BTreeSet<String>)> = Vec::new();
+    for (node, cfg) in &manifest.ingress {
+        expected.push((
+            format!("ingress-{node}"),
+            None,
+            cfg.workspaces.iter().cloned().collect(),
+        ));
+    }
+    let served: BTreeSet<String> = manifest.mesh_served_workspaces().into_iter().collect();
+    for node in manifest.mesh.hub.keys() {
+        expected.push((format!("hub-{node}"), None, served.clone()));
+    }
+    for node in manifest.agent.keys() {
+        if let Some(shape) = manifest.agent_pack_shape(node) {
+            expected.push((
+                format!("agent-{node}"),
+                Some(shape.mesh_role),
+                shape.trust_workspaces.into_iter().collect(),
+            ));
+        }
+    }
+    expected.sort();
+
+    expected
+        .into_iter()
+        .find_map(|(dir, declared_mesh, declared_trust)| {
+            let pack = out_root.join("packs").join(&dir);
+            if !pack.join("pack.toml").is_file() {
+                // The format probe names a missing pack; nothing here to read.
+                return None;
+            }
+            if let Some(declared_mesh) = declared_mesh
+                && let Ok(text) = std::fs::read_to_string(pack.join("node.toml"))
+                && let Ok(config) = toml::from_str::<interflow_identity::pack::NodeConfig>(&text)
+                && config.mesh.is_some() != declared_mesh
+            {
+                return Some((
+                    dir,
+                    PackShapeStale::Role {
+                        baked_mesh: config.mesh.is_some(),
+                    },
+                ));
+            }
+            let baked = baked_trust_workspaces(&pack)?;
+            let missing: Vec<String> = declared_trust.difference(&baked).cloned().collect();
+            let extra: Vec<String> = baked.difference(&declared_trust).cloned().collect();
+            (!missing.is_empty() || !extra.is_empty())
+                .then_some((dir, PackShapeStale::TrustScope { missing, extra }))
+        })
+}
+
 /// Why the rendered pack tree is not "applied" in any useful sense — the
-/// two freshness probes' findings under one name, so the fork decision
+/// freshness probes' findings under one name, so the fork decision
 /// ([`classify_fork`]) and both faces' narration consume ONE value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TreeStale {
@@ -864,6 +1052,9 @@ enum TreeStale {
         dir: String,
         reason: TrustSnapshotStale,
     },
+    /// A pack baked a role or a trust scope the declaration no longer
+    /// gives it.
+    Shape { dir: String, reason: PackShapeStale },
 }
 
 impl TreeStale {
@@ -881,6 +1072,9 @@ impl TreeStale {
                     reason.narrate()
                 )
             }
+            Self::Shape { dir, reason } => {
+                format!("packs/{dir} is stale — {}", reason.narrate())
+            }
         }
     }
 
@@ -889,15 +1083,16 @@ impl TreeStale {
         match self {
             Self::Format { .. } => "the tree returns to the current format",
             Self::Trust { .. } => "trust/crls/ picks up the issuer's current deny list",
+            Self::Shape { dir: _, reason } => reason.consequence(),
         }
     }
 }
 
 /// The gate's pack-tree freshness probe — format first (a pack the strict
-/// loader refuses has no trust face to inspect), then trust. Pure reads of
-/// the dist tree and the issuer's deny list: the read face runs it at zero
-/// cost, which is the whole point — a probe only the write face runs is a
-/// prediction the read face cannot make.
+/// loader refuses has no trust face to inspect), then trust, then the
+/// baked shape. Pure reads of the dist tree and the issuer's deny list:
+/// the read face runs it at zero cost, which is the whole point — a probe
+/// only the write face runs is a prediction the read face cannot make
 fn probe_pack_tree(
     issuer_dir: &Path,
     out_root: &Path,
@@ -906,10 +1101,11 @@ fn probe_pack_tree(
     if let Some((dir, reason)) = stale_pack_in_tree(out_root, manifest) {
         return Ok(Some(TreeStale::Format { dir, reason }));
     }
-    Ok(
-        stale_trust_snapshot_in_tree(issuer_dir, out_root, manifest)?
-            .map(|(dir, reason)| TreeStale::Trust { dir, reason }),
-    )
+    if let Some((dir, reason)) = stale_trust_snapshot_in_tree(issuer_dir, out_root, manifest)? {
+        return Ok(Some(TreeStale::Trust { dir, reason }));
+    }
+    Ok(stale_pack_shape_in_tree(out_root, manifest)
+        .map(|(dir, reason)| TreeStale::Shape { dir, reason }))
 }
 
 /// Enforces the issuer store's trust-root isolation contract at every entry
@@ -1131,7 +1327,25 @@ pub fn validate(manifest_path: &Path) -> interflow_core::error::Result<Vec<Strin
             .sum::<usize>(),
     );
     for route in &manifest.route {
-        pushln!(lines, "  route {} → {}", route.host, route.service);
+        // Behind a front proxy, the line carries the ceiling the next
+        // `plan apply` renders for this host — the declared one, else the
+        // renderer default — so what an operator reads here is what lands in
+        // the vhost. Under another public-TLS mode nothing carries a
+        // ceiling, so none is claimed.
+        if manifest.public_tls.mode == PublicTlsMode::FrontendProxy {
+            let (ceiling, origin) = match route.max_body_size {
+                Some(declared) => (declared.to_string(), ""),
+                None => (render::DEFAULT_MAX_BODY_SIZE.to_string(), ", default"),
+            };
+            pushln!(
+                lines,
+                "  route {} → {} (max_body_size {ceiling}{origin})",
+                route.host,
+                route.service
+            );
+        } else {
+            pushln!(lines, "  route {} → {}", route.host, route.service);
+        }
     }
     for (agent, cfg) in &manifest.agent {
         for rule in &cfg.mesh_ingress {
@@ -1178,6 +1392,10 @@ pub struct ApplyReport {
     /// The policy generation this apply minted — or, on a no-op, the live
     /// generation it confirmed.
     pub generation: u64,
+    /// The nginx fragments the front proxy serves changed in dist, and
+    /// nothing delivers them but the operator: a structured fact for the
+    /// GUI's publish card, never a line of narration to parse.
+    pub front_proxy_handoff: bool,
 }
 
 /// The bookkeeping-level pre-check behind the GUI's "unapplied changes"
@@ -1205,8 +1423,9 @@ pub enum ChangeState {
     /// every pack.
     IdentityEditsPending,
     /// The declaration is unchanged but the rendered pack tree is not
-    /// "applied": a pack in a retired format, or an embedded CRL snapshot
-    /// that predates the issuer's deny list. The next apply re-renders
+    /// "applied": a pack in a retired format, an embedded CRL snapshot
+    /// that predates the issuer's deny list, or a baked role / trust scope
+    /// the declaration no longer gives the node. The next apply re-renders
     /// every pack and publishes above the watermarks (a new generation) —
     /// whatever else is pending rides that render.
     PackTreeStale,
@@ -1321,7 +1540,9 @@ enum ApplyFork<'a> {
     /// watermark and publishes.
     FullRender(FullRenderReason),
     /// Policy content moved under an unchanged face: sign and publish the
-    /// next generation, re-render nothing.
+    /// next generation, re-render no pack. (The derived tree — units,
+    /// nginx fragments, `install.sh` — is not identity material and
+    /// converges on every fork, this one included.)
     PolicyOnly {
         prev: &'a AppliedState,
         cache_stale: bool,
@@ -1368,11 +1589,26 @@ struct ForkInputs<'a> {
     issuer_dir: &'a Path,
     out_root: &'a Path,
     manifest: &'a Manifest,
+    /// The derived tree the declaration renders
+    /// ([`render::derived_set`]) — what the derived-tree probe holds
+    /// dist against.
+    derived: &'a [render::DerivedFile],
     /// The applied baseline and its declaration snapshot; `None` = never
     /// applied.
     baseline: Option<(&'a AppliedState, Option<&'a str>)>,
     /// The current-rule digest of `manifest`.
     face_now: &'a str,
+}
+
+/// Everything the gate read for one declaration against one applied state
+/// — the fork plus the readings both faces narrate beside it. Returned as
+/// one value so neither face can act on evidence the other did not see.
+#[derive(Debug)]
+struct Gate<'a> {
+    fork: ApplyFork<'a>,
+    verdict: Option<BaselineVerdict>,
+    /// How the derived tree in dist stands against the current render.
+    derived: derived::DerivedDiff,
 }
 
 /// Decides the fork the next `plan apply` takes. The order IS the gate:
@@ -1389,16 +1625,27 @@ struct ForkInputs<'a> {
 ///    when this step is reached — the running hub: agreement is the no-op,
 ///    a divergence the re-publish.
 ///
+/// Beside the fork, on every path, the gate reads the derived tree
+/// ([`derived::probe`]). The reading moves no fork — the derived tree is
+/// cheap, carries no identity and converges on all of them — but both
+/// faces need it: the read face to promise the front-proxy handoff, the
+/// write face to act on it.
+///
 /// `hub_watermarks` is the one input the faces supply differently: apply
 /// dials the hub, the read face returns `None` (no dial; the hub's own
 /// watermarks are re-queried at apply time, which `plan diff` says in as
 /// many words). Everything else is the same read for both.
-fn classify_fork<'a>(
+async fn classify_fork<'a>(
     inputs: &ForkInputs<'a>,
-    hub_watermarks: impl FnOnce() -> Option<interflow_mesh::hub::policy::PolicyFloorQuery>,
-) -> interflow_core::error::Result<(ApplyFork<'a>, Option<BaselineVerdict>)> {
+    hub_watermarks: impl AsyncFnOnce() -> Option<interflow_mesh::hub::policy::PolicyFloorQuery>,
+) -> interflow_core::error::Result<Gate<'a>> {
+    let derived = derived::probe(inputs.out_root, inputs.derived);
     let Some((prev, snapshot)) = inputs.baseline else {
-        return Ok((ApplyFork::FullRender(FullRenderReason::FirstRender), None));
+        return Ok(Gate {
+            fork: ApplyFork::FullRender(FullRenderReason::FirstRender),
+            verdict: None,
+            derived,
+        });
     };
     let verdict = verify_baseline(prev, snapshot, inputs.manifest, inputs.face_now)?;
     let fork = match verdict {
@@ -1417,7 +1664,7 @@ fn classify_fork<'a>(
                 let watermarks = PolicyWatermarks {
                     bookkeeping: prev.policy_generation,
                     dist: dist_policy_floor(inputs.out_root),
-                    hub: hub_watermarks(),
+                    hub: hub_watermarks().await,
                 };
                 match policy_no_op_verdict(&watermarks) {
                     GateVerdict::NoOp => ApplyFork::NoOp {
@@ -1435,7 +1682,11 @@ fn classify_fork<'a>(
             }
         }
     };
-    Ok((fork, Some(verdict)))
+    Ok(Gate {
+        fork,
+        verdict: Some(verdict),
+        derived,
+    })
 }
 
 /// The read face's loaded inputs — one manifest, one issuer store's applied
@@ -1445,6 +1696,8 @@ struct ReadFace {
     /// The manifest file's exact bytes as read (the vintage digest's
     /// input — read once, shared by every consumer on this face).
     manifest_text: String,
+    /// The derived tree the declaration renders.
+    derived: Vec<render::DerivedFile>,
     prev: Option<AppliedState>,
     snapshot: Option<String>,
     face_now: String,
@@ -1456,6 +1709,10 @@ impl ReadFace {
     fn load(manifest_path: &Path, issuer_dir: &Path) -> interflow_core::error::Result<Self> {
         let manifest_text = std::fs::read_to_string(manifest_path)?;
         let manifest = Manifest::parse(&manifest_text).map_err(crate::runtime::pack_error)?;
+        let derived = render::derived_set(
+            &manifest,
+            &interflow_util::sha256_hex(manifest_text.as_bytes()),
+        )?;
         let issuer = IssuerStore::open(issuer_dir);
         let prev = issuer.applied_state().map_err(crate::runtime::pack_error)?;
         let snapshot = if prev.is_some() {
@@ -1469,6 +1726,7 @@ impl ReadFace {
         Ok(Self {
             manifest,
             manifest_text,
+            derived,
             prev,
             snapshot,
             face_now,
@@ -1487,6 +1745,7 @@ impl ReadFace {
             issuer_dir,
             out_root,
             manifest: &self.manifest,
+            derived: &self.derived,
             baseline: self
                 .prev
                 .as_ref()
@@ -1499,14 +1758,14 @@ impl ReadFace {
 /// Computes [`ChangeState`] for one manifest against one issuer store and
 /// one output tree — the fork [`apply`] would take, read-only (no mint, no
 /// hub dial; the dist tree and the deny list are local reads).
-pub fn change_state(
+pub async fn change_state(
     manifest_path: &Path,
     issuer_dir: &Path,
     out_root: &Path,
 ) -> interflow_core::error::Result<ChangeState> {
     let face = ReadFace::load(manifest_path, issuer_dir)?;
-    let (fork, _) = classify_fork(&face.inputs(issuer_dir, out_root), || None)?;
-    Ok(fork.change_state())
+    let gate = classify_fork(&face.inputs(issuer_dir, out_root), || async { None }).await?;
+    Ok(gate.fork.change_state())
 }
 
 /// The drift view — `plan diff`, the declaration-vs-applied review face
@@ -1519,14 +1778,19 @@ pub fn change_state(
 /// line before anything is minted. Every promise-bearing phrase comes from
 /// [`narration`]: the preview-honorability contract test parses the same
 /// constants.
-pub fn diff(
+pub async fn diff(
     manifest_path: &Path,
     issuer_dir: &Path,
     out_root: &Path,
 ) -> interflow_core::error::Result<Vec<String>> {
     let mut lines = Vec::new();
     let face = ReadFace::load(manifest_path, issuer_dir)?;
-    let (fork, verdict) = classify_fork(&face.inputs(issuer_dir, out_root), || None)?;
+    let gate = classify_fork(&face.inputs(issuer_dir, out_root), || async { None }).await?;
+    let Gate {
+        fork,
+        verdict,
+        derived,
+    } = gate;
     let policy_moved = matches!(
         verdict,
         Some(BaselineVerdict::FaceUnchanged {
@@ -1537,6 +1801,9 @@ pub fn diff(
     match &fork {
         ApplyFork::FullRender(FullRenderReason::FirstRender) => {
             pushln!(lines, "{}", narration::never_applied());
+            if derived.front_proxy_handoff() {
+                pushln!(lines, "{}", narration::front_proxy_handoff_preview());
+            }
             return Ok(lines);
         }
         ApplyFork::FullRender(FullRenderReason::IdentityEdit) => {
@@ -1589,6 +1856,11 @@ pub fn diff(
             }
         }
     }
+    // The front-proxy handoff is a step of every fork that moves the served
+    // fragment set — promised here, on the same reading apply acts on.
+    if derived.front_proxy_handoff() {
+        pushln!(lines, "{}", narration::front_proxy_handoff_preview());
+    }
     let Some(applied_text) = face.snapshot.as_deref() else {
         pushln!(
             lines,
@@ -1618,10 +1890,38 @@ pub fn diff(
     Ok(lines)
 }
 
+/// The read-only material requirement shared by every hub-dial verb that
+/// is not itself a bootstrap: the store must PRESENT a loadable realm
+/// issuer, or the verb fails naming the remedy — it never mints one (the
+/// mint belongs to `plan apply`/`rotate`; 2026-11-13
+/// gui-hub-observation-dead-trust-anchor backlog).
+pub(crate) fn require_realm_material(
+    issuer: &IssuerStore,
+    issuer_dir: &Path,
+) -> interflow_core::error::Result<()> {
+    match issuer.try_realm_issuer() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(interflow_core::error::InterflowError::config(format!(
+            "no issuer material under {} — this machine cannot mint a control credential; \
+             run `plan apply` (operator machine) or import a node pack (agent machine); \
+             nothing was minted",
+            issuer_dir.display()
+        ))),
+        // Present but unusable: the identity error's own words lead (the
+        // `pack_error` umbrella would bury the cause — see
+        // `with_hub_control_credential`'s MaterialUnusable arm).
+        Err(e) => Err(interflow_core::error::InterflowError::config(format!(
+            "issuer material under {} is present but unusable — {e}",
+            issuer_dir.display()
+        ))
+        .with_source(e)),
+    }
+}
+
 /// Lists the hub's stream-proposal queue (the operator's approve/reject
 /// face) with a minted control credential. `None` = the manifest names no
 /// hub endpoint.
-pub fn list_proposals(
+pub async fn list_proposals(
     manifest_path: &Path,
     issuer_dir: &Path,
 ) -> interflow_core::error::Result<Option<Vec<interflow_mesh::hub::proposals::ControlProposal>>> {
@@ -1631,17 +1931,19 @@ pub fn list_proposals(
         return Ok(None);
     }
     let issuer = IssuerStore::open(issuer_dir);
-    issuer.ensure_realm().map_err(crate::runtime::pack_error)?;
+    require_realm_material(&issuer, issuer_dir)?;
     let cred = ControlCredential::mint(&issuer, &manifest.realm.id)?;
-    let list = cred.call(&endpoint, |ep, ca, cert, key| async move {
-        interflow_mesh::hub::proposals::list_proposals(&ep, &ca, &cert, &key).await
-    })?;
+    let list = cred
+        .call(&endpoint, |ep, ca, cert, key| async move {
+            interflow_mesh::hub::proposals::list_proposals(&ep, &ca, &cert, &key).await
+        })
+        .await?;
     Ok(Some(list))
 }
 
 /// Records the operator's rejection at the hub (the requester's GUI shows
 /// the reason as its receipt).
-pub fn reject_proposal(
+pub async fn reject_proposal(
     manifest_path: &Path,
     issuer_dir: &Path,
     id: &str,
@@ -1655,13 +1957,14 @@ pub fn reject_proposal(
         ));
     }
     let issuer = IssuerStore::open(issuer_dir);
-    issuer.ensure_realm().map_err(crate::runtime::pack_error)?;
+    require_realm_material(&issuer, issuer_dir)?;
     let cred = ControlCredential::mint(&issuer, &manifest.realm.id)?;
     let id = id.to_owned();
     let reason = reason.to_owned();
     cred.call(&endpoint, move |ep, ca, cert, key| async move {
         interflow_mesh::hub::proposals::reject_proposal(&ep, &ca, &cert, &key, &id, &reason).await
-    })?;
+    })
+    .await?;
     Ok(())
 }
 
@@ -1681,7 +1984,7 @@ pub fn reject_proposal(
 /// 5. `apply` — the ordinary mint + publish, whose watermark-aware no-op
 ///    gate makes a double-approve harmless;
 /// 6. record the decision at the hub (carrying the minted generation).
-pub fn approve_proposal(
+pub async fn approve_proposal(
     manifest_path: &Path,
     issuer_dir: &Path,
     out_root: &Path,
@@ -1696,15 +1999,17 @@ pub fn approve_proposal(
         ));
     }
     let issuer = IssuerStore::open(issuer_dir);
-    issuer.ensure_realm().map_err(crate::runtime::pack_error)?;
+    require_realm_material(&issuer, issuer_dir)?;
 
     // 1. The proposal (and its decision state).
     let id = id.to_owned();
     let proposal = {
         let cred = ControlCredential::mint(&issuer, &manifest_before.realm.id)?;
-        let list = cred.call(&endpoint, move |ep, ca, cert, key| async move {
-            interflow_mesh::hub::proposals::list_proposals(&ep, &ca, &cert, &key).await
-        })?;
+        let list = cred
+            .call(&endpoint, move |ep, ca, cert, key| async move {
+                interflow_mesh::hub::proposals::list_proposals(&ep, &ca, &cert, &key).await
+            })
+            .await?;
         list.into_iter().find(|p| p.id == id).ok_or_else(|| {
             interflow_core::error::InterflowError::config(format!(
                 "proposal {id} does not exist (expired or already cleared)"
@@ -1801,7 +2106,8 @@ pub fn approve_proposal(
         allow_shared,
         &BackupInitOptions::default(),
         false,
-    )?;
+    )
+    .await?;
 
     // 6. Record the decision (idempotent at the hub; a failed notify
     // leaves the proposal pending — re-approving re-runs a no-op apply).
@@ -1816,7 +2122,8 @@ pub fn approve_proposal(
             report.generation,
         )
         .await
-    })?;
+    })
+    .await?;
     Ok(report)
 }
 
@@ -1824,18 +2131,22 @@ pub fn approve_proposal(
 /// presence/pull convergence) with a freshly minted control credential.
 ///
 /// The GUI Deploy face's Apply-result/convergence card and the fleet
-/// table's online column render from this. `None` = the manifest names no
-/// hub endpoint (nothing to ask).
-pub fn hub_overview(
+/// table's online column render from this. The outcome carries its cause:
+/// [`HubDialOutcome::NoEndpoint`] = the manifest names no hub endpoint
+/// (nothing to ask).
+pub async fn hub_overview(
     manifest_path: &Path,
     issuer_dir: &Path,
-) -> interflow_core::error::Result<Option<interflow_mesh::hub::policy::HubOverview>> {
-    Ok(
-        with_hub_control_credential(manifest_path, issuer_dir, |ep, ca, cert, key| async move {
+) -> interflow_core::error::Result<HubDialOutcome<interflow_mesh::hub::policy::HubOverview>> {
+    with_hub_control_credential(
+        manifest_path,
+        issuer_dir,
+        "hub-overview",
+        |ep, ca, cert, key| async move {
             interflow_mesh::hub::policy::query_hub_overview(&ep, &ca, &cert, &key).await
-        })?
-        .map(|(_, overview)| overview),
+        },
     )
+    .await
 }
 
 /// One blocking-watch cycle of the hub's floor version clock with a
@@ -1843,55 +2154,151 @@ pub fn hub_overview(
 ///
 /// The GUI's hub floor watcher drives this (its loop owns the
 /// backoff/reconnect cadence; this is one cycle: dial, hold up to
-/// `wait_secs`, answer with the current version). `None` = the manifest
-/// names no hub endpoint (nothing to watch).
-pub fn hub_floor_watch_cycle(
+/// `wait_secs`, answer with the current version). The outcome carries its
+/// cause: [`HubDialOutcome::NoEndpoint`] = the manifest names no hub
+/// endpoint (nothing to watch).
+pub async fn hub_floor_watch_cycle(
     manifest_path: &Path,
     issuer_dir: &Path,
     since: u64,
     wait_secs: u64,
-) -> interflow_core::error::Result<Option<u64>> {
-    Ok(with_hub_control_credential(
+) -> interflow_core::error::Result<HubDialOutcome<u64>> {
+    with_hub_control_credential(
         manifest_path,
         issuer_dir,
+        "floor-watch",
         move |ep, ca, cert, key| async move {
             interflow_mesh::hub::policy::watch_floor_version(
                 &ep, &ca, &cert, &key, since, wait_secs,
             )
             .await
         },
-    )?
-    .map(|(_, version)| version))
+    )
+    .await
+}
+
+/// Why an operator hub dial answered the way it did.
+///
+/// Every cause its own word, every word its own operator action (the
+/// 2026-11-13 gui-hub-observation-dead-trust-anchor backlog: one cause
+/// must not say many things, many causes must not say one thing). The
+/// failure variants carry the underlying error so each face (GUI banner,
+/// doctor narrative, watcher log) can narrate without guessing.
+#[derive(Debug)]
+pub enum HubDialOutcome<T> {
+    /// The manifest names no hub endpoint — nothing to ask, not degraded.
+    NoEndpoint,
+    /// This machine holds no issuer material (agent-only machines import
+    /// a node pack instead). NOTHING was minted or written — a read path
+    /// never bootstraps a realm.
+    NeverConfigured,
+    /// Material is present but incomplete or unloadable — a distinct
+    /// cause from both never-configured and mismatch (the remedy is
+    /// restore/re-import, not import-from-scratch).
+    MaterialUnusable(interflow_core::error::InterflowError),
+    /// Trust failed: this machine's anchor does not verify the hub, or the
+    /// hub declined this machine's credential (typed at the dial's origin
+    /// as `InterflowError::TrustMismatch`).
+    TrustMismatch(interflow_core::error::InterflowError),
+    /// The dial could not get an answer from the hub (network, hub down,
+    /// non-trust TLS failure).
+    Unreachable(interflow_core::error::InterflowError),
+    /// One answered query. The endpoint rides along so persisted
+    /// artifacts (the steady-state snapshot among them) record WHERE the
+    /// picture was captured.
+    Reached { endpoint: String, value: T },
 }
 
 /// The shared plumbing behind every CLI operator query against a running
 /// hub.
 ///
 /// Load the manifest, mint a throwaway control credential from the issuer
-/// store, run one query on the credential's dedicated runtime. Returns
-/// `(hub_endpoint, query_result)` — the endpoint rides along so persisted
-/// artifacts (the steady-state snapshot among them) record WHERE the
-/// picture was captured. `None` = the manifest names no hub endpoint.
-pub fn with_hub_control_credential<T, F, Fut>(
+/// store, run one query as a plain await on the caller's runtime. The dial
+/// never mints realm material: a store with no issuer material answers
+/// [`HubDialOutcome::NeverConfigured`] having written zero bytes — the
+/// read path must never bootstrap a realm (2026-11-13: `ensure_realm`
+/// here minted a fresh random CA that verified no existing hub, and the
+/// observation face spent nine days calling the result "unreachable"
+/// while the hub was healthy). `Err` is reserved for local failures
+/// (manifest unreadable, credential mint); the dial itself answers with a
+/// cause.
+pub async fn with_hub_control_credential<T, F, Fut>(
     manifest_path: &Path,
     issuer_dir: &Path,
+    op: &'static str,
     query: F,
-) -> interflow_core::error::Result<Option<(String, T)>>
+) -> interflow_core::error::Result<HubDialOutcome<T>>
 where
-    F: FnOnce(String, PathBuf, PathBuf, PathBuf) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = interflow_core::error::Result<T>> + Send + 'static,
-    T: Send + 'static,
+    F: FnOnce(String, PathBuf, PathBuf, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = interflow_core::error::Result<T>>,
 {
     let manifest = Manifest::load(manifest_path).map_err(crate::runtime::pack_error)?;
     let endpoint = manifest_hub_endpoint(&manifest);
     if endpoint.is_empty() {
-        return Ok(None);
+        return Ok(HubDialOutcome::NoEndpoint);
     }
     let issuer = IssuerStore::open(issuer_dir);
-    issuer.ensure_realm().map_err(crate::runtime::pack_error)?;
+    match issuer.try_realm_issuer() {
+        // Never configured: say so — minting a fresh CA here would forge a
+        // trust anchor no existing hub will ever verify.
+        Ok(None) => return Ok(HubDialOutcome::NeverConfigured),
+        // Present but broken: its own cause, distinct from never-configured
+        // and from mismatch. The identity error's own words lead the
+        // message (e.g. "incomplete realm issuer pair under …") —
+        // laundering it through `pack_error` would bury the cause under
+        // "credential pack error", exactly the lie this enum exists to
+        // end. The source chain rides along untouched.
+        Err(e) => {
+            return Ok(HubDialOutcome::MaterialUnusable(
+                interflow_core::error::InterflowError::config(format!(
+                    "issuer material under {} is present but unusable — {e}",
+                    issuer_dir.display()
+                ))
+                .with_source(e),
+            ));
+        }
+        Ok(Some(_)) => {}
+    }
     let cred = ControlCredential::mint(&issuer, &manifest.realm.id)?;
-    let out = cred.call(&endpoint, query)?;
-    Ok(Some((endpoint, out)))
+    // Stateless recurrence naming: an entry line without its completion
+    // line IS the in-flight marker — on disk, surviving the process (the
+    // 2026-11-13 rebuild's replacement for the in-flight registry idea).
+    // `Instrument` (not `.entered()`): an EnteredSpan is !Send, and these
+    // futures ride Send async-command runtimes.
+    use tracing::Instrument as _;
+    let span = tracing::debug_span!("hub_control_call", op, endpoint = %endpoint);
+    let started = std::time::Instant::now();
+    let call = cred.call(&endpoint, query).instrument(span).await;
+    // Logged on every outcome — a completion line must never be missing
+    // for a call that returned; only a genuinely wedged one stays
+    // entry-without-completion.
+    tracing::debug!(
+        op,
+        endpoint = %endpoint,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "hub control call finished"
+    );
+    let out = match call {
+        Ok(out) => out,
+        // The cause was typed at the dial's origin (`control_plane_dial`);
+        // this arm only carries it.
+        Err(e) => {
+            return Ok(
+                if matches!(
+                    e,
+                    interflow_core::error::InterflowError::TrustMismatch { .. }
+                ) {
+                    HubDialOutcome::TrustMismatch(e)
+                } else {
+                    HubDialOutcome::Unreachable(e)
+                },
+            );
+        }
+    };
+    Ok(HubDialOutcome::Reached {
+        endpoint,
+        value: out,
+    })
 }
 
 /// How `plan apply` initializes the issuer-store backup on first touch of
@@ -1997,7 +2404,7 @@ fn ensure_backup_configured(
     Ok(())
 }
 
-pub fn apply(
+pub async fn apply(
     manifest_path: &Path,
     issuer_dir: &Path,
     out_root: &Path,
@@ -2044,40 +2451,98 @@ pub fn apply(
     // The control-plane dial target — the gate's hub query and every
     // publish below share it.
     let endpoint = manifest_hub_endpoint(&manifest);
+
+    // The derived tree converges FIRST, on every path — through the gate or
+    // past it, minting or not. It carries no identity and nothing
+    // hot-reloads it, so no fork has a reason to skip it; and a derived
+    // write that fails must fail before anything is minted, never after.
+    // The vintage digest is the manifest's exact bytes — the same read the
+    // parsed struct came from.
+    let derived_files = render::derived_set(
+        &manifest,
+        &interflow_util::sha256_hex(manifest_text.as_bytes()),
+    )?;
+    let (fork, verdict, derived);
+    // The applied baseline outlives `fork`: the fork borrows it.
+    let baseline: Option<(Option<AppliedState>, Option<String>)>;
     if force_rerender {
         // The operator's explicit exit from the gate — not a fork the gate
         // decided, which is why the read face has no equivalent: diff never
-        // bypasses anything.
+        // bypasses anything. The derived tree has no gate to bypass.
         pushln!(lines, "{}", narration::force_rerender_notice());
+        fork = None;
+        verdict = None;
+        derived = derived::probe(out_root, &derived_files);
     } else {
         // Read the baseline only when the gate runs: --force-rerender must
         // succeed past a damaged baseline (it is the documented recovery).
-        let prev = issuer.applied_state().map_err(crate::runtime::pack_error)?;
-        let snapshot = issuer
-            .applied_manifest_text()
-            .map_err(crate::runtime::pack_error)?;
+        baseline = Some((
+            issuer.applied_state().map_err(crate::runtime::pack_error)?,
+            issuer
+                .applied_manifest_text()
+                .map_err(crate::runtime::pack_error)?,
+        ));
         let inputs = ForkInputs {
             issuer_dir,
             out_root,
             manifest: &manifest,
-            baseline: prev.as_ref().map(|prev| (prev, snapshot.as_deref())),
+            derived: &derived_files,
+            baseline: baseline
+                .as_ref()
+                .and_then(|(prev, snapshot)| prev.as_ref().map(|prev| (prev, snapshot.as_deref()))),
             face_now: &face_now,
         };
         // The hub dial is the gate's own, queried only when the decision
         // reaches the watermark step (the same laziness the inline gate
         // had: a policy-only or full render never dials for the gate).
-        let (fork, verdict) = classify_fork(&inputs, || {
+        let gate = classify_fork(&inputs, || {
             hub_watermarks_with_ephemeral_credential(&issuer, &manifest.realm.id, &endpoint)
-        })?;
-        let policy_moved = matches!(
-            verdict,
-            Some(BaselineVerdict::FaceUnchanged {
-                policy_moved: true,
-                ..
+        })
+        .await?;
+        fork = Some(gate.fork);
+        verdict = gate.verdict;
+        derived = gate.derived;
+    }
+    derived::converge(out_root, &derived_files, &derived)?;
+    // The reading the gate took BEFORE the convergence is the one both
+    // faces report: it says what the front proxy is missing, which is what
+    // the tree looked like before this apply healed dist.
+    let front_proxy_handoff = derived.front_proxy_handoff();
+    // Every fork leaves through one exit: the front-proxy handoff — the one
+    // step no lane delivers — is appended once, here, whatever was minted.
+    let finish =
+        |lines: Vec<String>, generation: u64| -> interflow_core::error::Result<ApplyReport> {
+            let mut lines = lines;
+            if front_proxy_handoff {
+                for line in narration::front_proxy_handoff_action(
+                    out_root,
+                    derived.nginx_first_render(),
+                    &derived.nginx_superseded(),
+                    manifest.ingress.keys().next().map(String::as_str),
+                ) {
+                    lines.push(line);
+                }
+            }
+            Ok(ApplyReport {
+                lines,
+                generation,
+                front_proxy_handoff,
             })
-        );
-        match fork {
-            ApplyFork::FullRender(reason) => match reason {
+        };
+
+    let policy_moved = matches!(
+        verdict,
+        Some(BaselineVerdict::FaceUnchanged {
+            policy_moved: true,
+            ..
+        })
+    );
+    // The forks that render no pack each land on their generation here;
+    // `None` is the full render, which runs below.
+    let landed = match fork {
+        None => None,
+        Some(ApplyFork::FullRender(reason)) => {
+            match reason {
                 // A stale tree outranks everything else the unchanged-face
                 // branch might have done (the policy-only fast path would
                 // leave it stale forever); the render below fixes the tree
@@ -2091,15 +2556,18 @@ pub fn apply(
                 // First render and identity edits narrate through the
                 // render itself below.
                 FullRenderReason::FirstRender | FullRenderReason::IdentityEdit => {}
-            },
-            ApplyFork::PolicyOnly { prev, cache_stale } => {
-                // Every path below records the digest freshly computed from
-                // the declaration: the policy-only record does so by
-                // construction.
-                if cache_stale {
-                    pushln!(lines, "{}", narration::baseline_cache_refresh_action());
-                }
-                let generation = apply_policy_only(
+            }
+            None
+        }
+        Some(ApplyFork::PolicyOnly { prev, cache_stale }) => {
+            // Every path below records the digest freshly computed from
+            // the declaration: the policy-only record does so by
+            // construction.
+            if cache_stale {
+                pushln!(lines, "{}", narration::baseline_cache_refresh_action());
+            }
+            Some(
+                apply_policy_only(
                     &issuer,
                     &manifest,
                     &manifest_text,
@@ -2107,83 +2575,80 @@ pub fn apply(
                     out_root,
                     None,
                     &mut lines,
-                )?;
-                return Ok(ApplyReport { lines, generation });
+                )
+                .await?,
+            )
+        }
+        Some(ApplyFork::NoOp {
+            prev,
+            cache_stale,
+            watermarks,
+        }) => {
+            // Watermark-aware no-op gate (2026-10-06 fix): a digest
+            // match alone no longer proves "applied" — the bookkeeping
+            // may sit below a split it cannot see (node state mirrors,
+            // a reinstalled hub, another operator's higher publish).
+            // Only when EVERY observable watermark — including, since
+            // the 2026-10-07 fix, what the hub actually SERVES —
+            // agrees with the bookkeeping is this a true no-op.
+            if cache_stale {
+                // Bookkeeping only: same generation, same policy, same
+                // packs — the digest cache refreshed from the
+                // declaration the snapshot already proved unchanged.
+                pushln!(lines, "{}", narration::baseline_cache_refresh_action());
+                issuer
+                    .record_applied(
+                        &AppliedState {
+                            stripped_manifest_digest: face_now.clone(),
+                            policy_generation: prev.policy_generation,
+                            policy_digest: prev.policy_digest.clone(),
+                            packs: prev.packs.clone(),
+                        },
+                        Some(&manifest_text),
+                        AppliedKind::BaselineRestamp,
+                    )
+                    .map_err(crate::runtime::pack_error)?;
             }
-            ApplyFork::NoOp {
-                prev,
-                cache_stale,
-                watermarks,
-            } => {
-                // Watermark-aware no-op gate (2026-10-06 fix): a digest
-                // match alone no longer proves "applied" — the bookkeeping
-                // may sit below a split it cannot see (node state mirrors,
-                // a reinstalled hub, another operator's higher publish).
-                // Only when EVERY observable watermark — including, since
-                // the 2026-10-07 fix, what the hub actually SERVES —
-                // agrees with the bookkeeping is this a true no-op.
-                if cache_stale {
-                    // Bookkeeping only: same generation, same policy, same
-                    // packs — the digest cache refreshed from the
-                    // declaration the snapshot already proved unchanged.
-                    pushln!(lines, "{}", narration::baseline_cache_refresh_action());
-                    issuer
-                        .record_applied(
-                            &AppliedState {
-                                stripped_manifest_digest: face_now.clone(),
-                                policy_generation: prev.policy_generation,
-                                policy_digest: prev.policy_digest.clone(),
-                                packs: prev.packs.clone(),
-                            },
-                            Some(&manifest_text),
-                            AppliedKind::BaselineRestamp,
-                        )
-                        .map_err(crate::runtime::pack_error)?;
-                    pushln!(
-                        lines,
-                        "{}",
-                        narration::already_applied_restamped(prev.policy_generation)
-                    );
-                } else {
-                    pushln!(
-                        lines,
-                        "{}",
-                        narration::already_applied_nothing_to_do(prev.policy_generation)
-                    );
-                }
-                if !endpoint.is_empty() && watermarks.hub.is_none() {
-                    pushln!(
-                        lines,
-                        "  hub {endpoint} unreachable — its serving generation was not \
-                         verified; re-run apply once the hub is reachable"
-                    );
-                } else if watermarks.hub.is_some_and(|hub| hub.serving.is_none()) {
-                    pushln!(
-                        lines,
-                        "  hub {endpoint} did not report its serving generation (an older hub \
-                         build) — serving was not verified; upgrade the hub to close the gap"
-                    );
-                }
-                return Ok(ApplyReport {
-                    lines,
-                    generation: prev.policy_generation,
-                });
-            }
-            ApplyFork::Republish {
-                prev,
-                cache_stale,
-                watermarks,
-                divergence,
-            } => {
-                if cache_stale {
-                    pushln!(lines, "{}", narration::baseline_cache_refresh_action());
-                }
+            pushln!(
+                lines,
+                "{}",
+                narration::already_applied(
+                    prev.policy_generation,
+                    cache_stale,
+                    front_proxy_handoff
+                )
+            );
+            if !endpoint.is_empty() && watermarks.hub.is_none() {
                 pushln!(
                     lines,
-                    "{}",
-                    narration::watermarks_diverged_action(&watermarks, &divergence)
+                    "  hub {endpoint} unreachable — its serving generation was not \
+                     verified; re-run apply once the hub is reachable"
                 );
-                let generation = apply_policy_only(
+            } else if watermarks.hub.is_some_and(|hub| hub.serving.is_none()) {
+                pushln!(
+                    lines,
+                    "  hub {endpoint} did not report its serving generation (an older hub \
+                     build) — serving was not verified; upgrade the hub to close the gap"
+                );
+            }
+            Some(prev.policy_generation)
+        }
+        Some(ApplyFork::Republish {
+            prev,
+            cache_stale,
+            watermarks,
+            divergence,
+        }) => {
+            if cache_stale {
+                pushln!(lines, "{}", narration::baseline_cache_refresh_action());
+            }
+            pushln!(
+                lines,
+                "{}",
+                narration::watermarks_diverged_action(&watermarks, &divergence)
+            );
+            Some(
+                apply_policy_only(
                     &issuer,
                     &manifest,
                     &manifest_text,
@@ -2191,10 +2656,13 @@ pub fn apply(
                     out_root,
                     watermarks.hub,
                     &mut lines,
-                )?;
-                return Ok(ApplyReport { lines, generation });
-            }
+                )
+                .await?,
+            )
         }
+    };
+    if let Some(generation) = landed {
+        return finish(lines, generation);
     }
 
     // Generation continuity (2026-10-06 fix): the identity face changed, so
@@ -2211,60 +2679,46 @@ pub fn apply(
         &manifest.realm.id,
         None,
         &mut lines,
-    );
+    )
+    .await;
     let mut render_generation = floor + 1;
     let mut published = false;
     let mut rendered_packs = Vec::new();
+    // The dist tree is a reproducible build artifact: every base pack is
+    // published atomically (a GUI leg may run straight from it), with no
+    // `.previous` left beside the bases — rollback is a re-render. The
+    // offline tier's revocation snapshot is folded in while staged.
+    let offline = manifest.identity.mode == interflow_identity::manifest::IdentityMode::Offline;
+    let embed_snapshot = |dir: &Path, horizon: u64| {
+        embed_revocation_snapshot(&issuer, issuer_dir, &manifest, dir, horizon)
+    };
+    let embed_snapshot: Option<SnapshotEmbed<'_>> = offline.then_some(&embed_snapshot);
     for attempt in 0..2 {
         rendered_packs.clear();
         for node in manifest.mesh.hub.keys() {
             let out = out_root.join("packs").join(format!("hub-{node}"));
-            let pack = HubCredentialPack::render(&issuer, &manifest, node, render_generation, &out)
-                .map_err(crate::runtime::pack_error)?;
+            let pack = publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
+                HubCredentialPack::render(&issuer, &manifest, node, render_generation, staged)
+                    .map_err(crate::runtime::pack_error)
+            })?;
             rendered_packs.push(pack);
         }
         for node in manifest.ingress.keys() {
             let out = out_root.join("packs").join(format!("ingress-{node}"));
-            let pack =
-                IngressCredentialPack::render(&issuer, &manifest, node, render_generation, &out)
-                    .map_err(crate::runtime::pack_error)?;
+            let pack = publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
+                IngressCredentialPack::render(&issuer, &manifest, node, render_generation, staged)
+                    .map_err(crate::runtime::pack_error)
+            })?;
             rendered_packs.push(pack);
         }
         for node in manifest.agent.keys() {
             let out = out_root.join("packs").join(format!("agent-{node}"));
-            let pack =
-                AgentCredentialPack::render(&issuer, &manifest, node, render_generation, &out)
-                    .map_err(crate::runtime::pack_error)?;
+            let pack = publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
+                AgentCredentialPack::render(&issuer, &manifest, node, render_generation, staged)
+                    .map_err(crate::runtime::pack_error)
+            })?;
             rendered_packs.push(pack);
         }
-        // Deployment artifacts: per-node units, the registrar unit (registrar
-        // deployments), frontend-proxy nginx fragments and the bootstrap
-        // script — all derived from the manifest (render.rs owns the layout
-        // convention). Idempotent writes: a conflict re-render rewrites them.
-        // The vintage digest is the manifest's exact bytes — the same read
-        // the parsed struct came from.
-        let manifest_sha = interflow_util::sha256_hex(manifest_text.as_bytes());
-        for pack in &rendered_packs {
-            let mesh_role = pack.metadata.kind == interflow_identity::pack::PackKind::Hub
-                || manifest.agent_has_mesh_role(&pack.metadata.node);
-            render::write_node_unit(
-                out_root,
-                pack.metadata.kind,
-                &pack.metadata.node,
-                mesh_role,
-                render::DEFAULT_INSTALL_ROOT,
-            )?;
-        }
-        if render::has_registrar(&manifest) {
-            render::write_registrar_unit(
-                out_root,
-                &manifest,
-                render::DEFAULT_INSTALL_ROOT,
-                &manifest_sha,
-            )?;
-        }
-        render::write_nginx_fragments(out_root, &manifest, &manifest_sha)?;
-        render::write_install_sh(out_root, &manifest, &manifest_sha)?;
 
         // Mirror the render-generation bundle into dist/policy: the manual
         // distribution channel must never trail what the packs embed.
@@ -2290,7 +2744,9 @@ pub fn apply(
             &policy_bytes,
             &policy_signature,
             &mut lines,
-        ) {
+        )
+        .await
+        {
             PublishResult::Published(accepted) => {
                 render_generation = accepted;
                 published = true;
@@ -2344,16 +2800,7 @@ pub fn apply(
     // embedded snapshot; a pack without it would fail loud as a render
     // defect at every consumer). Freshness horizon = the new leaves' own
     // lifetime.
-    if manifest.identity.mode == interflow_identity::manifest::IdentityMode::Offline {
-        for pack in &rendered_packs {
-            embed_revocation_snapshot(
-                &issuer,
-                issuer_dir,
-                &manifest,
-                &pack.dir,
-                pack.metadata.leaf_ttl_secs,
-            )?;
-        }
+    if offline {
         pushln!(lines, "{}", narration::embedded_revocation_snapshot());
         // Deliver the same deny list to the running hub over the control
         // plane — the offline tier has no pull lane of its own, so the
@@ -2365,7 +2812,8 @@ pub fn apply(
             &endpoint,
             &issuer_crl_material(issuer_dir),
             &mut lines,
-        );
+        )
+        .await;
     }
     if manifest.public_tls.mode == PublicTlsMode::Acme {
         for host in manifest.route.iter().map(|r| r.host.as_str()) {
@@ -2384,7 +2832,7 @@ pub fn apply(
     // from THIS generation — the counter never resets).
     let mut packs = BTreeMap::new();
     for pack in &rendered_packs {
-        if let Ok(digest) = pack_dir_digest(&pack.dir) {
+        if let Some(digest) = PackStamp::digest_of(&pack.dir) {
             packs.insert(pack.metadata.node.clone(), digest);
         }
     }
@@ -2467,20 +2915,12 @@ pub fn apply(
             );
         }
     }
-    if manifest.public_tls.mode == PublicTlsMode::FrontendProxy {
-        pushln!(
-            lines,
-            "nginx (frontend proxy): hook the fragments in nginx/ into your nginx —"
-        );
-        pushln!(lines, "  http:   include /etc/nginx/interflow/http/*.conf;");
-        pushln!(
-            lines,
-            "  stream: stream {{ include /etc/nginx/interflow/stream/*.conf; }}   # nginx.conf top level"
-        );
-        pushln!(
-            lines,
-            "  then reload nginx and verify: interflow-cli doctor ingress --pack <pack>"
-        );
+    // The version-skew verdict: the remote half of this migration is the
+    // "deploy, per server" block above (bin/ ships with the pack); the
+    // LOCAL half — GUI legs running packs straight from this dist tree —
+    // had no narration at all until the 2026-11-16 incident.
+    if let Some(verdict) = local_engine_skew_verdict() {
+        pushln!(lines, "{verdict}");
     }
     if render::has_registrar(&manifest) {
         pushln!(
@@ -2493,10 +2933,9 @@ pub fn apply(
             "  then run the certificate command recorded in systemd/interflow-registrar.service"
         );
     }
-    Ok(ApplyReport {
-        lines,
-        generation: render_generation,
-    })
+    // (The front-proxy handoff is not printed here: every fork leaves
+    // through `finish`, which appends it once.)
+    finish(lines, render_generation)
 }
 
 pub fn rotate(
@@ -2553,33 +2992,55 @@ pub fn rotate(
         },
         ToOwned::to_owned,
     );
-    let pack = match kind {
-        "ingress" => {
-            IngressCredentialPack::render(&issuer, &manifest, name, next_generation, &out_dir)
-                .map_err(crate::runtime::pack_error)?
-        }
-        "hub" => HubCredentialPack::render(&issuer, &manifest, name, next_generation, &out_dir)
-            .map_err(crate::runtime::pack_error)?,
-        "agent" => AgentCredentialPack::render(&issuer, &manifest, name, next_generation, &out_dir)
-            .map_err(crate::runtime::pack_error)?,
-        other => {
-            return Err(interflow_core::error::InterflowError::config(format!(
-                "unknown node kind {other:?} (expected ingress, agent or hub)"
-            )));
-        }
-    };
+    // An explicit `--out` onto a pack that already exists replaces it in
+    // place — the shape that rewrites a RUNNING node's directory. The
+    // publish primitive makes that atomic and keeps the previous install
+    // as `<out>.previous`; the narration below then names the step that
+    // makes the new generation take effect (a restart) instead of the
+    // generic "distribute" step. A directory that exists but is not a pack
+    // is never replaced wholesale.
+    let in_place = out.is_some() && out_dir.join("pack.toml").is_file();
+    if out.is_some() && out_dir.exists() && !in_place {
+        return Err(interflow_core::error::InterflowError::config(format!(
+            "{} already exists and is not a pack directory — refusing to replace it",
+            out_dir.display()
+        )));
+    }
     // Offline tier: fold the issuer store's current deny list into the new
     // pack as a CRL snapshot (trust/crls/) — revocation travels with the
     // pack, no distribution service needed. Freshness horizon = the new
-    // leaf's own lifetime.
-    if manifest.identity.mode == interflow_identity::manifest::IdentityMode::Offline {
-        embed_revocation_snapshot(
-            &issuer,
-            issuer_dir,
-            &manifest,
-            &out_dir,
-            pack.metadata.leaf_ttl_secs,
-        )?;
+    // leaf's own lifetime. It is folded in while staged, so the pack that
+    // goes live is complete.
+    let offline = manifest.identity.mode == interflow_identity::manifest::IdentityMode::Offline;
+    let embed_snapshot = |dir: &Path, horizon: u64| {
+        embed_revocation_snapshot(&issuer, issuer_dir, &manifest, dir, horizon)
+    };
+    let embed_snapshot: Option<SnapshotEmbed<'_>> = offline.then_some(&embed_snapshot);
+    let pack = publish_pack(
+        &out_dir,
+        if in_place {
+            BackupPolicy::Keep
+        } else {
+            BackupPolicy::Discard
+        },
+        embed_snapshot,
+        |staged| match kind {
+            "ingress" => {
+                IngressCredentialPack::render(&issuer, &manifest, name, next_generation, staged)
+                    .map_err(crate::runtime::pack_error)
+            }
+            "hub" => HubCredentialPack::render(&issuer, &manifest, name, next_generation, staged)
+                .map_err(crate::runtime::pack_error),
+            "agent" => {
+                AgentCredentialPack::render(&issuer, &manifest, name, next_generation, staged)
+                    .map_err(crate::runtime::pack_error)
+            }
+            other => Err(interflow_core::error::InterflowError::config(format!(
+                "unknown node kind {other:?} (expected ingress, agent or hub)"
+            ))),
+        },
+    )?;
+    if offline {
         pushln!(
             lines,
             "  embedded revocation snapshot in trust/crls/ (covers every issuer)"
@@ -2611,7 +3072,17 @@ pub fn rotate(
         next_generation,
         out_dir.display()
     );
-    if let Some(old) = current_pack {
+    let replaced_self = current_pack.is_some_and(|old| same_directory(old, &out_dir));
+    if in_place {
+        pushln!(
+            lines,
+            "  in place: the previous install is kept at {}",
+            publish::previous_path(&out_dir).display()
+        );
+    }
+    // The old pack is a different directory only when the render did not
+    // replace it; the "stays valid" line would be false in place.
+    if let Some(old) = current_pack.filter(|_| !replaced_self) {
         pushln!(
             lines,
             "  rollback: the old pack at {} stays valid until its own expiry",
@@ -2623,10 +3094,18 @@ pub fn rotate(
     if let Some(base) = out_dir.parent() {
         sweep_superseded_staging(&mut lines, base, kind, name, next_generation);
     }
-    pushln!(
-        lines,
-        "  next: distribute the new pack, restart the node, then:"
-    );
+    if in_place {
+        pushln!(
+            lines,
+            "  next: restart the node running this directory onto generation \
+             {next_generation}, then:"
+        );
+    } else {
+        pushln!(
+            lines,
+            "  next: distribute the new pack, restart the node, then:"
+        );
+    }
     pushln!(
         lines,
         "    interflow-cli identity inspect --pack {}",
@@ -2638,8 +3117,73 @@ pub fn rotate(
         kind,
         out_dir.display()
     );
+    // Same verdict as apply's: rotate rewrites a consumed pack too, and
+    // the local-GUI ordering hazard is identical.
+    if let Some(verdict) = local_engine_skew_verdict() {
+        pushln!(lines, "{verdict}");
+    }
     let _ = pack;
     Ok(lines)
+}
+
+/// The version-skew verdict for any render that rewrote consumed packs:
+/// when this machine's installed GUI engine predates this CLI's build,
+/// its legs (running packs straight from the dist tree) will meet a
+/// node.toml their older engine refuses on Start — the migration's
+/// ordering hazard, narrated at the moment it is created instead of one
+/// failed Start at a time. Evidence is deterministic (the installed
+/// bundle's embedded tag, exactly-one or silent); remote legs need no
+/// verdict — the per-server deploy steps ship the engine with the pack.
+fn local_engine_skew_verdict() -> Option<String> {
+    let gui_tag = crate::deployment::installed_gui_build_tag()?;
+    interflow_buildinfo::tag_lags(&gui_tag, interflow_buildinfo::BUILD_TAG)
+        .filter(|lags| *lags)
+        .map(|_| narration::local_gui_engine_skew(&gui_tag))
+}
+
+/// Folds the offline tier's revocation snapshot into a staged pack (see
+/// `embed_revocation_snapshot`): the post-render step [`publish_pack`] runs
+/// before the tree goes live.
+type SnapshotEmbed<'a> =
+    &'a (dyn Fn(&Path, u64) -> interflow_core::error::Result<()> + Send + Sync);
+
+/// One pack's trip through the publish primitive — the only way this
+/// module puts a pack on disk. Everything happens in staging: the render,
+/// then (offline tier) the revocation snapshot folded into `SHA256SUMS`,
+/// so the tree that goes live is complete and loadable at every instant.
+/// Before this, both `plan apply` and `rotate --out` rendered straight into
+/// the target file by file: for the whole write window the directory failed
+/// every loader's digest check (a running node's lifecycle tick landing
+/// there failed closed), a render that died midway left a live pack mixed
+/// old and new, and files a re-render no longer issued survived — a removed
+/// workspace's ingress credential stayed on disk, blessed into the new
+/// manifest. A staged tree is built from scratch, so a stale file cannot
+/// survive, and an invalid render never reaches the target at all.
+fn publish_pack(
+    target: &Path,
+    backup: BackupPolicy,
+    embed_snapshot: Option<SnapshotEmbed<'_>>,
+    render: impl FnOnce(&Path) -> interflow_core::error::Result<IssuedPack>,
+) -> interflow_core::error::Result<IssuedPack> {
+    let staging = publish::stage(target).map_err(crate::runtime::pack_error)?;
+    let mut issued = render(staging.path())?;
+    if let Some(embed) = embed_snapshot {
+        embed(staging.path(), issued.metadata.leaf_ttl_secs)?;
+    }
+    // The operator machine renders as itself and the dist tree serves
+    // whoever reads it — the caller keeps the tree. Ownership becomes the
+    // service user's only at `node install` time on the server.
+    publish::publish(staging, target, backup, Ownership::Caller)
+        .map_err(crate::runtime::pack_error)?;
+    target.clone_into(&mut issued.dir);
+    Ok(issued)
+}
+
+/// Whether two paths name the same directory (symlinks and relative
+/// spellings resolved; an unresolvable path compares by its own bytes).
+fn same_directory(a: &Path, b: &Path) -> bool {
+    let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    resolve(a) == resolve(b)
 }
 
 /// The staging-window janitor shared by rotate and the full-render apply:
@@ -2748,7 +3292,7 @@ fn embed_revocation_snapshot(
     Ok(())
 }
 
-pub fn revoke(
+pub async fn revoke(
     issuer_dir: &Path,
     pack_dir: &Path,
     reason: &str,
@@ -2882,7 +3426,8 @@ pub fn revoke(
                         &endpoint,
                         &issuer_crl_material(issuer_dir),
                         &mut lines,
-                    );
+                    )
+                    .await;
                 }
                 Err(e) => {
                     pushln!(
@@ -3368,9 +3913,9 @@ target_cidr = "127.0.0.0/8"
 /// policy-pending → apply lands gen 2 → an identity edit reads
 /// identity-pending. The hub endpoint points at a closed loopback port
 /// (fast, deterministic refusal → the manual-drop distribution path).
-#[test]
+#[tokio::test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-fn change_state_and_apply_report_track_the_bookkeeping() {
+async fn change_state_and_apply_report_track_the_bookkeeping() {
     fn mesh_text(remote_port: u16, realm: &str) -> String {
         format!(
             r#"
@@ -3405,7 +3950,7 @@ target_cidr = "127.0.0.0/8"
 
     std::fs::write(&manifest, mesh_text(11434, "cs-test")).unwrap();
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::NeverApplied
     ));
 
@@ -3417,6 +3962,7 @@ target_cidr = "127.0.0.0/8"
         &BackupInitOptions::default(),
         false,
     )
+    .await
     .unwrap();
     assert_eq!(report.generation, 1, "first apply mints generation 1");
     assert!(
@@ -3424,12 +3970,12 @@ target_cidr = "127.0.0.0/8"
         "{:?}",
         report.lines
     );
-    match change_state(&manifest, &issuer, &out).unwrap() {
+    match change_state(&manifest, &issuer, &out).await.unwrap() {
         ChangeState::Applied { generation } => assert_eq!(generation, 1),
         other => panic!("expected Applied(1), got {other:?}"),
     }
     // The drift view agrees with the bookkeeping: applied, no drift.
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         drift
             .iter()
@@ -3444,11 +3990,11 @@ target_cidr = "127.0.0.0/8"
     // A stream-face edit (the remote port moved): policy-pending.
     std::fs::write(&manifest, mesh_text(11435, "cs-test")).unwrap();
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::PolicyEditsPending
     ));
     // The drift view headlines the classification and shows the line move.
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         drift
             .iter()
@@ -3480,17 +4026,18 @@ target_cidr = "127.0.0.0/8"
         &BackupInitOptions::default(),
         false,
     )
+    .await
     .unwrap();
     assert_eq!(report.generation, 2, "policy-only apply mints gen 2");
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::Applied { generation: 2 }
     ));
 
     // An identity-face edit (the realm id moved): identity-pending.
     std::fs::write(&manifest, mesh_text(11435, "cs-test-2")).unwrap();
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::IdentityEditsPending
     ));
 }
@@ -3503,7 +4050,7 @@ target_cidr = "127.0.0.0/8"
 /// a tree would honestly classify as [`ChangeState::PackTreeStale`].
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-fn render_tree_then_forget_the_bookkeeping(manifest: &Path, issuer: &Path, out: &Path) {
+async fn render_tree_then_forget_the_bookkeeping(manifest: &Path, issuer: &Path, out: &Path) {
     apply(
         manifest,
         issuer,
@@ -3512,6 +4059,7 @@ fn render_tree_then_forget_the_bookkeeping(manifest: &Path, issuer: &Path, out: 
         &BackupInitOptions::default(),
         false,
     )
+    .await
     .unwrap();
     for file in ["store.db", "store.db-wal", "store.db-shm"] {
         let path = issuer.join(file);
@@ -3672,9 +4220,9 @@ fn verify_baseline_settles_digest_disagreements_against_the_snapshot() {
 /// states a real store presents: a stale cache the snapshot proves
 /// unchanged (applied, with the refresh announced), the policy and
 /// identity edits on it, and a fresh cache (nothing to refresh).
-#[test]
+#[tokio::test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-fn change_state_and_diff_narrate_the_baseline_cache_states() {
+async fn change_state_and_diff_narrate_the_baseline_cache_states() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("interflow.toml");
     let issuer = dir.path().join("issuer");
@@ -3683,7 +4231,7 @@ fn change_state_and_diff_narrate_the_baseline_cache_states() {
     let base_text = vintage_fixture("narrate", 11434, 8080);
     std::fs::write(&manifest, &base_text).unwrap();
     // A real tree under every baseline below (the field's shape).
-    render_tree_then_forget_the_bookkeeping(&manifest, &issuer, &out);
+    render_tree_then_forget_the_bookkeeping(&manifest, &issuer, &out).await;
     let base = Manifest::parse(&base_text).unwrap();
     let recorded = |digest: &str| AppliedState {
         stripped_manifest_digest: digest.to_owned(),
@@ -3703,10 +4251,10 @@ fn change_state_and_diff_narrate_the_baseline_cache_states() {
         )
         .unwrap();
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::Applied { generation: 3 }
     ));
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "matches the applied state (policy generation 3)")
             && has(&drift, "stale cache of the unchanged declaration")
@@ -3718,10 +4266,10 @@ fn change_state_and_diff_narrate_the_baseline_cache_states() {
     // refresh rides the fast path's own record (no lane ceremony).
     std::fs::write(&manifest, vintage_fixture("narrate", 11434, 8081)).unwrap();
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::PolicyEditsPending
     );
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "policy-face edits pending")
             && has(&drift, "-address = \"127.0.0.1:8080\"")
@@ -3732,7 +4280,7 @@ fn change_state_and_diff_narrate_the_baseline_cache_states() {
     // An identity edit on the stale cache: the snapshot settles it as one.
     std::fs::write(&manifest, vintage_fixture("narrate-2", 11434, 8080)).unwrap();
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::IdentityEditsPending
     );
 
@@ -3746,10 +4294,10 @@ fn change_state_and_diff_narrate_the_baseline_cache_states() {
         )
         .unwrap();
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::Applied { generation: 3 }
     ));
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "matches the applied state") && has(&drift, "no textual drift"),
         "{drift:?}"
@@ -3765,21 +4313,21 @@ fn change_state_and_diff_narrate_the_baseline_cache_states() {
 /// drift, policy edits), watermark divergence, and the converged no-op's
 /// hub caveat. The same-source assertion extracts the probe's fact from
 /// diff's line and requires apply's ✔ line to embed it verbatim.
-#[test]
+#[tokio::test]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines
 )]
-fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
+async fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("interflow.toml");
     let issuer = dir.path().join("issuer");
     let out = dir.path().join("dist");
     let has = |lines: &[String], needle: &str| lines.iter().any(|l| l.contains(needle));
     let write = |text: &str| std::fs::write(&manifest, text).unwrap();
-    let run_apply = || {
+    let run_apply = || async {
         apply(
             &manifest,
             &issuer,
@@ -3788,6 +4336,7 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
             &BackupInitOptions::default(),
             false,
         )
+        .await
         .unwrap()
     };
     // The fact diff printed, extracted from its stale-tree line — apply's
@@ -3806,18 +4355,20 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
     };
 
     write(&vintage_fixture("stale-forks", 11434, 8080));
-    assert_eq!(run_apply().generation, 1);
+    assert_eq!(run_apply().await.generation, 1);
 
     // Trust staleness, zero drift: a revoke moved the deny list past the
     // tree's embedded snapshots. (The probe walks the pack dirs in order —
     // agent-home-win is the first to report.)
     let pack = out.join("packs/agent-home-win");
-    revoke(&issuer, &pack, "superseded", None, false).unwrap();
+    revoke(&issuer, &pack, "superseded", None, false)
+        .await
+        .unwrap();
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::PackTreeStale
     );
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "carries a stale trust snapshot") && has(&drift, "workspace/main"),
         "{drift:?}"
@@ -3833,7 +4384,7 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
         !has(&drift, "with no render and no publish"),
         "a stale tree prediction cannot promise a no-op: {drift:?}"
     );
-    let applied = run_apply();
+    let applied = run_apply().await;
     let fact = stale_fact(&drift);
     assert!(
         has(&applied.lines, &fact),
@@ -3853,24 +4404,26 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
         "the re-render mints above the watermark"
     );
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::Applied { generation: 2 }
     ));
 
     // Trust staleness, policy edits pending: the full render carries them;
     // the fast path is not taken and diff says so.
-    revoke(&issuer, &pack, "superseded", None, false).unwrap();
+    revoke(&issuer, &pack, "superseded", None, false)
+        .await
+        .unwrap();
     write(&vintage_fixture("stale-forks", 11435, 8080));
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::PackTreeStale
     );
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "the policy-only fast path does not apply"),
         "the superseded fast path is named: {drift:?}"
     );
-    let applied = run_apply();
+    let applied = run_apply().await;
     assert!(
         has(&applied.lines, &stale_fact(&drift)),
         "{:?}",
@@ -3886,21 +4439,25 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
         applied.lines
     );
 
-    // Format staleness: a retired pack.toml vintage, zero drift.
+    // Format staleness: a retired pack.toml vintage, zero drift. Dropping a
+    // REQUIRED constant field (`identity_mode`) reproduces the
+    // unparseable shape — the optional scalars no longer produce it by
+    // design (absence is legal since the pack-config evolution contract
+    // of 2026-11-16).
     let pack_toml = out.join("packs/agent-leo-mesh/pack.toml");
     let text = std::fs::read_to_string(&pack_toml).unwrap();
     let legacy = text
         .lines()
-        .filter(|line| !line.starts_with("workspace"))
+        .filter(|line| !line.starts_with("identity_mode"))
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(&pack_toml, format!("{legacy}\n")).unwrap();
     assert!(interflow_identity::CredentialPack::load(&out.join("packs/agent-leo-mesh")).is_err());
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::PackTreeStale
     );
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(
             &drift,
@@ -3908,7 +4465,7 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
         ),
         "{drift:?}"
     );
-    let applied = run_apply();
+    let applied = run_apply().await;
     assert!(
         has(&applied.lines, &stale_fact(&drift)),
         "{:?}",
@@ -3930,10 +4487,10 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
     )
     .unwrap();
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::WatermarksDiverged
     );
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "the watermarks diverge from the issuer bookkeeping")
             && has(&drift, "sit above the issuer bookkeeping")
@@ -3944,7 +4501,7 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
         !has(&drift, "nothing to apply"),
         "a diverged watermark is not a no-op: {drift:?}"
     );
-    let applied = run_apply();
+    let applied = run_apply().await;
     assert!(
         has(
             &applied.lines,
@@ -3966,7 +4523,7 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
 
     // Converged: the no-op again, with its hub caveat stated where it
     // applies (the hub's own watermarks are live state, read at apply).
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "matches the applied state") && has(&drift, "re-queried at apply time"),
         "{drift:?}"
@@ -3978,14 +4535,14 @@ fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
 /// renders, nothing publishes — and the next apply is a plain no-op. An
 /// identity edit on a stale cache still reads as one (the snapshot settles
 /// it) and re-renders with the generation continued.
-#[test]
+#[tokio::test]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines
 )]
-fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
+async fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("interflow.toml");
     let issuer = dir.path().join("issuer");
@@ -3993,7 +4550,7 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
     let base_text = vintage_fixture("refresh", 11434, 8080);
     std::fs::write(&manifest, &base_text).unwrap();
     let has = |lines: &[String], needle: &str| lines.iter().any(|l| l.contains(needle));
-    let run_apply = || {
+    let run_apply = || async {
         apply(
             &manifest,
             &issuer,
@@ -4002,6 +4559,7 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
             &BackupInitOptions::default(),
             false,
         )
+        .await
         .unwrap()
     };
     // Rewrites the recorded digest into a stale cache while the record
@@ -4018,7 +4576,7 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
         packs
     };
 
-    let first = run_apply();
+    let first = run_apply().await;
     assert_eq!(first.generation, 1);
     assert!(has(&first.lines, "✔ applied"), "{:?}", first.lines);
     let base = Manifest::parse(&base_text).unwrap();
@@ -4027,24 +4585,21 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
 
     // Zero drift on the stale cache: applied, refresh pending.
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::Applied { generation: 1 }
     ));
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "stale cache of the unchanged declaration")
             && has(&drift, "refreshes the baseline digest in the bookkeeping"),
         "{drift:?}"
     );
 
-    let refresh = run_apply();
+    let refresh = run_apply().await;
     assert_eq!(refresh.generation, 1, "nothing minted");
     assert!(
         has(&refresh.lines, "stale cache of the unchanged declaration")
-            && has(
-                &refresh.lines,
-                "baseline digest cache refreshed (no render, no publish)"
-            ),
+            && has(&refresh.lines, narration::action::RESTAMPED),
         "{:?}",
         refresh.lines
     );
@@ -4065,7 +4620,7 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
         store.applied_manifest_text().unwrap().as_deref(),
         Some(base_text.as_str())
     );
-    let drift = diff(&manifest, &issuer, &out).unwrap();
+    let drift = diff(&manifest, &issuer, &out).await.unwrap();
     assert!(
         has(&drift, "matches the applied state (policy generation 1)")
             && has(&drift, "no textual drift")
@@ -4073,7 +4628,7 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
         "{drift:?}"
     );
     // The cache is fresh again: a second apply is a plain no-op.
-    let again = run_apply();
+    let again = run_apply().await;
     assert!(
         has(&again.lines, "nothing to do") && !has(&again.lines, "refreshed"),
         "{:?}",
@@ -4091,10 +4646,10 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
     );
     std::fs::write(&manifest, &edited).unwrap();
     assert_eq!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::IdentityEditsPending
     );
-    let rerender = run_apply();
+    let rerender = run_apply().await;
     assert_eq!(
         rerender.generation, 2,
         "the full render continues the generation"
@@ -4107,7 +4662,7 @@ fn apply_refreshes_a_stale_baseline_cache_without_rendering() {
         identity_face_digest(&Manifest::parse(&edited).unwrap()).unwrap()
     );
     assert!(matches!(
-        change_state(&manifest, &issuer, &out).unwrap(),
+        change_state(&manifest, &issuer, &out).await.unwrap(),
         ChangeState::Applied { generation: 2 }
     ));
 }

@@ -29,6 +29,9 @@ interface Props {
   /// meet the rebound guard.
   onOpenStreams: () => void;
   onOpenServices: () => void;
+  /// Opens the node-pack import dialog — the never-configured verdict's
+  /// prescription (cause and cure, one click apart; 2026-11-14).
+  onImportNodePack?: () => void;
 }
 
 /// 总览: the deployment's whole truth in one screen — the members table
@@ -42,6 +45,7 @@ export default function OverviewView({
   onOpenAdvanced,
   onOpenStreams,
   onOpenServices,
+  onImportNodePack,
 }: Props) {
   const { t } = useT();
   const {
@@ -88,8 +92,11 @@ export default function OverviewView({
   });
 
   // The convergence picture from the hub's face: every agent at the
-  // serving generation, or the count that still trails.
-  const hub = fleet.hub;
+  // serving generation, or the count that still trails. Only a reached
+  // dial contributes a picture; the verdict itself (with its cause)
+  // drives the hub hint below.
+  const hub = fleet.hub.kind === "reached" ? fleet.hub.overview : null;
+  const hubVerdict = fleet.hub;
   const serving = hub?.serving ?? null;
   const catchingUp =
     hub === null
@@ -212,12 +219,28 @@ export default function OverviewView({
             })}
           </div>
         )}
-        {hub === null && hubLocal && (
+        {hub === null &&
+          hubLocal &&
+          hubVerdict.kind !== "not_requested" &&
+          hubVerdict.kind !== "not_declared" && (
           <p className="m-0 mt-2 text-small text-warn">
-            {t("dep.overview.hubUnreachable")}{" "}
+            {t(
+              hubVerdict.kind === "never_configured"
+                ? "dep.overview.hubNeverConfigured"
+                : hubVerdict.kind === "material_unusable"
+                  ? "dep.overview.hubMaterialUnusable"
+                  : hubVerdict.kind === "trust_mismatch"
+                    ? "dep.overview.hubTrustMismatch"
+                    : "dep.overview.hubUnreachable",
+            )}{" "}
             <Button size="sm" variant="link" onClick={() => onOpenNode(hubLocal.local!.id)}>
               {t("dep.overview.hubOpen")}
             </Button>
+            {hubVerdict.kind === "never_configured" && onImportNodePack !== undefined && (
+              <Button size="sm" variant="link" onClick={onImportNodePack}>
+                {t("fleet.importPackAction")}
+              </Button>
+            )}
           </p>
         )}
       </SectionPanel>
@@ -235,6 +258,14 @@ export default function OverviewView({
                   })
                 : t("dep.publish.noOp")}
           </p>
+          {/* An operator step no lane delivers: the nodes are hot, the front
+              proxy is not — stated as its own line, never folded into the
+              "hot" summary. */}
+          {lastPublish.apply.front_proxy_handoff && (
+            <p className="m-0 mt-2 text-small text-warn">
+              {t("dep.publish.frontProxyHandoff")}
+            </p>
+          )}
           <div className="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-small text-fg-2">
             {lastPublish.updated_nodes.length > 0 && (
               <span className="text-success">

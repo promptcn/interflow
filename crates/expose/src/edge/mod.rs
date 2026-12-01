@@ -234,12 +234,14 @@ pub struct EdgeConfig {
     /// Independent of `listener.proxy_protocol` (public leg uses XFF by
     /// design).
     ///
-    /// Known and accepted: with pp active the hub's
-    /// `AuthConfig.rate_limit_per_minute` and ConnTracker key on the real
-    /// client IP, so the edge's internal self-dials share one
-    /// 127.0.0.1 bucket — equivalent to the pp-off status quo (they also
-    /// keyed 127.0.0.1); workspace counts are small and reconnects are
-    /// backoff-supervised.
+    /// Layering note (2026-11-29): the CONNECTION-level gates
+    /// (`rate_limit_per_minute`, ConnTracker) key on the effective IP —
+    /// handshake-flood duty — so with pp active the edge's headerless
+    /// loopback self-dials share one 127.0.0.1 CONNECTION bucket (small
+    /// counts, backoff-supervised reconnects). The REQUEST-level gate is
+    /// identity-keyed (`identity_rate_limit_per_minute`): each
+    /// workspace principal dials with its own bucket, which is what the
+    /// shared 30/min request bucket used to starve
     pub control_proxy_protocol: ProxyProtocolConfig,
     /// One trust anchor per authorized workspace (its issuer CA).
     pub workspace_trust: Vec<WorkspaceTrust>,
@@ -1180,9 +1182,14 @@ fn build_hub_config(config: &EdgeConfig) -> HubConfig {
             proxy_protocol: config.control_proxy_protocol.clone(),
         },
         // The trust table is injected via `with_tls_plane` (in-memory roots);
-        // this config section carries only the rate limit.
+        // this config section carries only the rate limits. The
+        // connection-level gate stays IP-keyed at 30 (handshake duty);
+        // the REQUEST-level gate keys by mTLS identity at the code
+        // default (600/min) — the edge's loopback self-dials are
+        // distinct principals, no longer one shared 127.0.0.1 bucket
         auth: AuthConfig {
             rate_limit_per_minute: 30,
+            identity_rate_limit_per_minute: Default::default(),
             max_tracked_clients: interflow_core::security::MAX_TRACKED_CLIENTS,
             tenants: Vec::new(),
         },

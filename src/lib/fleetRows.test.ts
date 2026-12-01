@@ -42,6 +42,7 @@ function node(over: Partial<NodeInfo> & Pick<NodeInfo, "id" | "name" | "principa
     mesh_egress_rules: [],
     listen: null,
     generation: 3,
+    pack: null,
     credential: null,
     policy: null,
     peers: null,
@@ -72,6 +73,7 @@ function summary(over: Partial<ManifestSummaryDto> = {}): ManifestSummaryDto {
     ],
     ingress: [],
     routes: [],
+    default_max_body_size: "100m",
     hubs: [{ name: "hub", listen: "0.0.0.0:6666", quic_listen: null, endpoint: "https://hub" }],
     issues: [],
     ...over,
@@ -83,13 +85,16 @@ function fleet(over: Partial<FleetDto> = {}): FleetDto {
     summary: summary(),
     change_state: { kind: "applied", generation: 15 },
     hub: {
-      hub: "hub",
-      floor: 15,
-      serving: 15,
-      agents: [
-        { agent: "main/leo", online: true, seen: 15 },
-        { agent: "main/home-win", online: false, seen: 14 },
-      ],
+      kind: "reached",
+      overview: {
+        hub: "hub",
+        floor: 15,
+        serving: 15,
+        agents: [
+          { agent: "main/leo", online: true, seen: 15 },
+          { agent: "main/home-win", online: false, seen: 14 },
+        ],
+      },
     },
     nodes: [
       {
@@ -198,7 +203,7 @@ describe("buildDeploymentRows — the hub's report is authoritative", () => {
     principal: "mesh/main/agent/leo",
     credential: { not_after: "2030-01-01T00:00:00Z", remaining_secs: 500_000, phase: "healthy" },
     peers: plane([{ agent: "main/home-win", online: false, leaf_phase: "warn", leaf_remaining_secs: 250_000, leaf_not_after_unix: 1_250_000 }]),
-    policy: { generation: 15, source: "pack", hub_generation: 15, pull: null },
+    policy: { generation: 15, source: "pack", hub_generation: 15, rejected: false, pull: null },
   });
   const localHub = node({ id: "n-hub", name: "hub", kind: "hub", principal: "mesh/-/hub/hub" });
 
@@ -225,7 +230,7 @@ describe("buildDeploymentRows — the hub's report is authoritative", () => {
 
   it("a declared agent with no hub row is honestly offline, never unknown", () => {
     const f = fleet({
-      hub: { hub: "hub", floor: 15, serving: 15, agents: [] },
+      hub: { kind: "reached", overview: { hub: "hub", floor: 15, serving: 15, agents: [] } },
       nodes: fleet().nodes.map((n) => (n.kind === "mesh_agent" ? { ...n, remote: null } : n)),
     });
     const { rows } = buildDeploymentRows(f, [localHub], NOW);
@@ -264,7 +269,7 @@ describe("buildDeploymentRows — the hub's report is authoritative", () => {
   });
 
   it("hub unreachable: no floor strip, agent presence unknown (the degraded form owns the page)", () => {
-    const { rows, floorServing } = buildDeploymentRows(fleet({ hub: null }), [localHub], NOW);
+    const { rows, floorServing } = buildDeploymentRows(fleet({ hub: { kind: "unreachable" } }), [localHub], NOW);
     expect(floorServing).toBeNull();
     expect(rows.find((r) => r.key === "main/leo")?.online).toBeNull();
     // No hub answer to prove presence — the local face is the only witness.
@@ -290,7 +295,7 @@ describe("buildDeploymentRows — attribution keys on the answer's self-reported
           { name: "hub-b", listen: "0.0.0.0:6667", quic_listen: null, endpoint: "https://b" },
         ],
       }),
-      hub: { hub: responder, floor: 21, serving: 21, agents: [] },
+      hub: { kind: "reached", overview: { hub: responder, floor: 21, serving: 21, agents: [] } },
       nodes: [hubRowDto("hub-a", true), hubRowDto("hub-b", false)],
     });
 
@@ -318,7 +323,7 @@ describe("buildDeploymentRows — attribution keys on the answer's self-reported
       summary: summary({
         hubs: [{ name: "hub-new", listen: "0.0.0.0:6666", quic_listen: null, endpoint: "https://hub" }],
       }),
-      hub: { hub: "hub-old", floor: 9, serving: 9, agents: [] },
+      hub: { kind: "reached", overview: { hub: "hub-old", floor: 9, serving: 9, agents: [] } },
       nodes: [hubRowDto("hub-new", false)],
     });
     const { rows, floorServing } = buildDeploymentRows(f, [], NOW);
@@ -338,7 +343,9 @@ describe("buildDeploymentRows — attribution keys on the answer's self-reported
   });
 
   it("an unnamed answer (older hub / no-policy-face fallback) still attributes the sole declared hub", () => {
-    const f = fleet({ hub: { hub: null, floor: 15, serving: 15, agents: [] } });
+    const f = fleet({
+      hub: { kind: "reached", overview: { hub: null, floor: 15, serving: 15, agents: [] } },
+    });
     const { rows } = buildDeploymentRows(f, [], NOW);
     expect(rows.find((r) => r.key === "hub:hub")).toMatchObject({ online: true, gen: 15 });
   });
@@ -356,7 +363,7 @@ describe("buildRealmRows — the 🔒 realm page from local observation", () => 
     name: "home-win",
     principal: "mesh/main/agent/home-win",
     credential: { not_after: "2030-01-01T00:00:00Z", remaining_secs: 500_000, phase: "healthy" },
-    policy: { generation: 15, source: "pack", hub_generation: 15, pull: null },
+    policy: { generation: 15, source: "pack", hub_generation: 15, rejected: false, pull: null },
     peers: plane([
       { agent: "main/leo-mesh", online: true, leaf_phase: null, leaf_remaining_secs: 900_000, leaf_not_after_unix: 1_900_000 },
       { agent: "main/pzy", online: false, leaf_phase: "critical", leaf_remaining_secs: 250_000, leaf_not_after_unix: 1_250_000 },
@@ -771,15 +778,18 @@ describe("policyFaceReading — the level face's recency classification", () => 
   it("rides the composed rows: a declared mesh agent's remote face carries the reading", () => {
     const f = fleet({
       hub: {
-        hub: "hub",
-        floor: 15,
-        serving: 15,
-        captured_at_unix: NOW,
-        policy_silent_after_secs: 30,
-        agents: [
-          { agent: "main/leo", online: true, seen: 15, policy_last_pull_unix: NOW - 8 },
-          { agent: "main/gone", online: false, seen: 14, policy_last_pull_unix: NOW - 400 },
-        ],
+        kind: "reached",
+        overview: {
+          hub: "hub",
+          floor: 15,
+          serving: 15,
+          captured_at_unix: NOW,
+          policy_silent_after_secs: 30,
+          agents: [
+            { agent: "main/leo", online: true, seen: 15, policy_last_pull_unix: NOW - 8 },
+            { agent: "main/gone", online: false, seen: 14, policy_last_pull_unix: NOW - 400 },
+          ],
+        },
       },
       nodes: [
         {

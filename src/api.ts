@@ -12,6 +12,7 @@ import type {
   AddNodeParams,
   DeployContextDto,
   EditActionDto,
+  ForgetErrorDto,
   GuiPrefsDto,
   IssueNodeParams,
   ListenerStatusDto,
@@ -26,6 +27,7 @@ import type {
   PeersPlaneDto,
   PolicyPlaneDto,
   ProposalReceiptDto,
+  PackWatchPlaneDto,
   StreamProposalRequestDto,
   Transport,
 } from "./bindings";
@@ -40,6 +42,10 @@ export type {
   CreateNodeDto,
   CredentialHealthDto,
   DeploymentDto,
+  DeploymentForgetDto,
+  DeploymentRoleDto,
+  ForgetErrorDto,
+  ForgetErrorKindDto,
   DeployContextDto,
   DeployPackDto,
   EditActionDto,
@@ -83,6 +89,8 @@ export type {
   NodePrefs,
   NodeStateDto,
   PackInspection,
+  PackRelationDto,
+  PackWatchPlaneDto,
   ProposalReceiptDto,
   ProposalStatusDto,
   ProposalSubmitOutcomeDto,
@@ -93,6 +101,7 @@ export type {
   PublicTlsModeDto,
   RealmDto,
   RouteDto,
+  RouteEditDto,
   SealedPackDto,
   StartupNoticeDto,
   Transport,
@@ -106,6 +115,31 @@ async function unwrap<T>(
 ): Promise<T> {
   const res = await result;
   if (res.status === "error") throw new Error(res.error);
+  return res.data;
+}
+
+/// The forget's typed error face (the wire shape is `ForgetErrorDto`):
+/// `message` is fully authored server-side (cause + prescription, already
+/// localized); `retryable` is the Retry button's contract — the UI never
+/// guesses from message text.
+export class DeploymentForgetError extends Error {
+  constructor(
+    public readonly kind: ForgetErrorDto["kind"],
+    message: string,
+    public readonly retryable: boolean,
+  ) {
+    super(message);
+  }
+}
+
+/// unwrap for a command whose error face is a typed DTO rather than a
+/// plain string: the envelope's error rides out as the lifted error.
+async function unwrapTyped<T, E>(
+  result: Promise<{ status: "ok"; data: T } | { status: "error"; error: E }>,
+  lift: (error: E) => Error,
+): Promise<T> {
+  const res = await result;
+  if (res.status === "error") throw lift(res.error);
   return res.data;
 }
 
@@ -181,6 +215,9 @@ export const api = {
   deployListPacks: (outRoot: string) => unwrap(commands.deployListPacks(outRoot)),
   deployUpdateNode: (nodeId: string, sourceDir: string) =>
     unwrap(commands.deployUpdateNode(nodeId, sourceDir)),
+  // Makes a running node adopt the pack now at its directory — the action
+  // behind the card's "pack changed on disk" face. Validated first.
+  reconcileNode: (nodeId: string) => unwrap(commands.reconcileNode(nodeId)),
   deploySealPack: (packDir: string, outFile: string, passphrase: string) =>
     unwrap(commands.deploySealPack(packDir, outFile, passphrase)),
   deployInstallSealed: (sealed: string, passphrase: string) =>
@@ -209,6 +246,16 @@ export const api = {
   deploymentList: () => unwrap(commands.deploymentList()),
   deploymentCurrent: () => unwrap(commands.deploymentCurrent()),
   deploymentSetCurrent: (root: string) => unwrap(commands.deploymentSetCurrent(root)),
+  // The local inverse of open/import: archive this machine's copy (the
+  // same shared core `interflow-cli deployment forget` drives); closing
+  // the open scope rides the same action when the copy is it. Failures
+  // throw DeploymentForgetError — typed cause + retryable, so the dialog
+  // shows Retry exactly where retrying is the prescription.
+  deploymentForget: (root: string, allowOperator: boolean) =>
+    unwrapTyped(
+      commands.deploymentForget(root, allowOperator),
+      (e) => new DeploymentForgetError(e.kind, e.message, e.retryable),
+    ),
   fleetOverview: (manifest: string, issuer: string, out: string, includeHub: boolean) =>
     unwrap(commands.fleetOverview(manifest, issuer, out, includeHub)),
   deploymentPublish: (
@@ -268,6 +315,19 @@ export function onMeshCrl(
 /// The egress-breaker open set moved on a running mesh agent (table
 /// publish → manager forwarder). The node detail's "Egress breakers"
 /// panel patches its node's `breakers` from these.
+/// A running node's pack-watch level moved (lifecycle loop → manager
+/// forwarder → here): the directory against the pack the node started on.
+/// The node card's "pack changed on disk" face patches its node's `pack`
+/// field from these pushes — `listNodes` stays the baseline read of the
+/// same values (same push-not-poll contract as `onMeshCrl`).
+export function onPackWatch(
+  handler: (id: string, plane: PackWatchPlaneDto) => void,
+): Promise<() => void> {
+  return events.packWatch.listen((e: Event<{ id: string; plane: PackWatchPlaneDto }>) =>
+    handler(e.payload.id, e.payload.plane)
+  );
+}
+
 export function onMeshBreakers(
   handler: (id: string, breakers: BreakerOpenRowDto[]) => void
 ): Promise<() => void> {

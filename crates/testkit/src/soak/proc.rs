@@ -80,6 +80,7 @@ pub fn hub_config(
         },
         auth: AuthConfig {
             rate_limit_per_minute: HUB_RATE_LIMIT_PER_MINUTE,
+            identity_rate_limit_per_minute: 0,
             max_tracked_clients: HUB_MAX_TRACKED_CLIENTS,
             tenants: vec![TenantConfig {
                 name: TEST_TENANT.to_string(),

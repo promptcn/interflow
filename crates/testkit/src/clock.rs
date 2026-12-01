@@ -13,7 +13,6 @@
 //! ten stacked 60s sleeps fires all ten).
 //!
 //! Two fault axes ride on top of the lockstep model
-//!:
 //!
 //! - **Skew** — [`FakeClock::at_real_now_skewed`] starts the wall reading
 //!   a fixed offset away from real time. Credentials are issued against

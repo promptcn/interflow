@@ -1,0 +1,17 @@
+# Pin the toolchain for every cargo invocation in this tree — locally and
+# in CI alike. The number is the ONE source: the workflows read this file
+# and install exactly this channel (ci.yml / release.yml, "pin the
+# toolchain" step; scripts/check_ci_stages.py holds the lockstep), so the
+# compiler that tested a tree is the compiler that builds its release.
+#
+# A floating "stable" let CI and a development machine drift the moment a
+# new stable shipped: the v0.11.0 cut ran CI on 1.99.1 against a local
+# 1.98.1 (seventeen new-lint sites on the first red tree), and the v0.13.0
+# staging run ran CI on 1.100.1 against a local 1.99.1 (four more). A bump
+# is now a deliberate edit here, with the new lints fixed in the same
+# change — never a surprise on release day.
+#
+# The fuzz crate builds with an explicit `cargo +nightly`, which overrides
+# this file.
+[toolchain]
+channel = "1.99.1"

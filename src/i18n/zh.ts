@@ -19,6 +19,8 @@ export const ZH: Record<TKey, string> = {
     "本机存储的偏好来自旧版本构建，已随本次升级退役——删除 prefs.db 重新开始，然后导入节点 pack 或打开现有部署。",
   "notice.deploymentGone":
     "记住的部署已无法作为部署打开——已随升级退役或被移动。请打开现有部署或导入节点 pack。",
+  "notice.deploymentRetired":
+    "本机已退场一份 deployment 拷贝：{name} 现存于 ~/interflow-deployments 下的 .retired-* 归档。反悔 = 把文件夹移回原名，条目即复现。",
 
   // ---- shared words ---------------------------------------------------
   "common.cancel": "取消",
@@ -33,6 +35,7 @@ export const ZH: Record<TKey, string> = {
   "common.generate": "生成",
   "common.generatePassphraseTitle": "生成 144 位口令",
   "common.reset": "重置",
+  "common.retry": "重试",
   "common.copy": "复制",
   "common.copied": "已复制",
   "common.done": "完成",
@@ -65,6 +68,8 @@ export const ZH: Record<TKey, string> = {
   "overview.failedCount": "{n} 个失败",
   "overview.policyStaleCount": "{n} 个 policy 倒挂",
   "overview.pendingCount": "{n} 个待批",
+  "overview.packChangedCount": "{n} 个节点的凭据已变更",
+  "overview.packChangedTitle": "这些节点仍在运行启动时的凭据，而目录里已是别的内容",
   "overview.none": "还没有节点",
   "overview.addNode": "+ 添加节点",
   "overview.allStoppedNotice": "全部节点已停止——要启动吗？",
@@ -83,6 +88,18 @@ export const ZH: Record<TKey, string> = {
   "nodeCard.listens": "监听 {addr}",
   "nodeCard.autoStart": "自动启动",
   "nodeCard.credentialsExpireTitle": "凭据将于 {time} 过期",
+  "nodeCard.packAdvanced": "盘上是 gen {to}",
+  "nodeCard.packAdvancedTitle":
+    "节点目录里的凭据已是第 {to} 代；本节点仍在运行第 {from} 代。点「应用」重启即可采用",
+  "nodeCard.packRewritten": "凭据已重渲染",
+  "nodeCard.packRewrittenTitle":
+    "节点目录里的凭据在第 {gen} 代被重新渲染；本节点仍在运行之前的内容。点「应用」重启即可采用",
+  "nodeCard.packRolledBack": "盘上是更旧的凭据",
+  "nodeCard.packRolledBackTitle":
+    "节点目录里是比运行中更旧的一代（{to}，运行中为 {from}）。节点保持运行现有凭据；如需回滚，走 CLI 的 --allow-downgrade",
+  "nodeCard.applyTitle": "重启到盘上的凭据（先校验；状态与启动意图保留）",
+  "nodeDetail.packOnDisk": "盘上凭据",
+  "nodeDetail.applyFailed": "无法重启到盘上的凭据:{error}",
 
   // ---- agent runtime preferences (add dialog + detail page share them) --
   "prefs.transport": "Transport",
@@ -130,6 +147,9 @@ export const ZH: Record<TKey, string> = {
   "nodeDetail.policyGeneration": "Policy",
   "nodeDetail.policySourcePack": "pack",
   "nodeDetail.policySourceState": "state/policy",
+  "nodeDetail.policyRejected": "state/policy 的 bundle 被拒收",
+  "nodeDetail.policyRejectedTitle":
+    "state/policy 里的 bundle 被拒收（比内嵌快照更旧，或无法验证）——节点继续使用 pack 内嵌的快照。原因见节点日志",
   "nodeDetail.policyHubGen": " · hub gen {gen}",
   "nodeDetail.policyStaleTitle":
     "hub 提供的 policy 代数低于本节点水位——重新 apply 在更高代数上铸发即可解冻",
@@ -429,6 +449,8 @@ export const ZH: Record<TKey, string> = {
   "form.routesHint": "公共主机名 → 服务身份(workspace/agent/service)",
   "form.addRoute": "+ 路由",
   "form.noRoutes": "暂无路由(一旦存在 ingress 即必需)",
+  "form.routeMaxBody": "请求体上限 {size}",
+  "form.routeMaxBodyDefault": "请求体上限 {size}(默认)",
 
   // ---- manifest edit dialogs ---------------------------------------------------
   "dialogs.serviceTitle": "服务 {id} — {agent}",
@@ -449,6 +471,8 @@ export const ZH: Record<TKey, string> = {
   "dialogs.newRouteTitle": "新建路由",
   "dialogs.routeHint":
     "服务引用是身份而非地址;控制端点的主机名不能同时充当路由主机。",
+  "dialogs.maxBodySizeLabel": "请求体上限",
+  "dialogs.phBlankMaxBodySize": "留空 = 默认({size})",
   "dialogs.hubTitle": "Hub {name}",
   "dialogs.newHubTitle": "新建 mesh hub",
   "dialogs.nameLabel": "名称",
@@ -524,6 +548,14 @@ export const ZH: Record<TKey, string> = {
   "fleet.observed": "本机观察",
   "fleet.observedAt": "本机观察 · {ago} 前更新",
   "fleet.degraded": "hub 不可达——以下为本机 agent 的观察",
+  "fleet.hubNeverConfigured":
+    "本机无观测凭证——纯 agent 机请导入节点 pack（节点模式本机观测可用）；以下为本机 agent 的观察",
+  "fleet.hubMaterialUnusable":
+    "本机 issuer 材料不完整或不可读——从备份恢复或重导 pack；以下为本机 agent 的观察",
+  "fleet.hubTrustMismatch":
+    "本机信任锚与 hub 不匹配——重导当前 pack 或改节点模式；以下为本机 agent 的观察",
+  "fleet.hubTrustMismatchAction": "移除这份拷贝，转节点模式",
+  "fleet.importPackAction": "导入节点 pack…",
   "fleet.none":
     "启动 site link（mesh agent）节点后，它观察到的编队会显示在这里。",
   "fleet.unavailable": "编队概况不可用——部署读取失败（详情见上方错误横幅）。",
@@ -597,6 +629,28 @@ export const ZH: Record<TKey, string> = {
   "dep.switcher.open": "打开部署…",
   "dep.switcher.hint": "一个文件夹 = 一个部署（~/interflow-deployments）",
   "dep.switcher.title": "部署",
+  "dep.role.operator":
+    "issuer 库且已配置备份——很可能是 realm 的源正本；退场它是升格动作",
+  "dep.role.participant": "有 pack 无 issuer——参与机持有的一份拷贝",
+  "dep.role.stranded":
+    "没有自己的 issuer，或本机拨号报 trust-mismatch——一份不能替这台机器发言的拷贝；退场入口就在手边",
+  "dep.forget.action": "在本机退场 {name}…",
+  "dep.forget.title": "退场这份拷贝",
+  "dep.forget.body":
+    "{name}（{root}）将被归档移出本机的部署列表——移走，不是删除。",
+  "dep.forget.unaffected":
+    "本机的密封导入、托管 pack 与在跑节点均不受影响。",
+  "dep.forget.current": "这是当前打开的 scope——关闭与归档同一步完成。",
+  "dep.forget.regret":
+    "反悔 = 把 .retired-* 文件夹移回原名，条目即复现。",
+  "dep.forget.confirm": "退场这份拷贝",
+  "dep.forget.operatorTitle": "这看起来是源正本",
+  "dep.forget.operatorBody":
+    "{name}（{root}）携带已配置备份的 issuer 库——操作树的特征。退场它即移除本机持有的 realm 签名能力；请先确认其备份可在别处恢复。",
+  "dep.forget.operatorConfirm": "退场源正本",
+  "dep.forget.errorTitle": "退场失败",
+  "dep.forget.done":
+    "{name} 已退场——归档于 {dest}。反悔 = 移回原名。",
   "dep.sidebar.collapse": "收起侧栏",
   "dep.sidebar.expand": "展开侧栏",
   "dep.onboarding.title": "打开一个部署开始",
@@ -623,6 +677,8 @@ export const ZH: Record<TKey, string> = {
   "dep.publish.noOp": "已是最新",
   "dep.publish.updated": "{n} 个节点已更新并重启",
   "dep.publish.failed": "{n} 个节点更新失败——去节点页重试",
+  "dep.publish.frontProxyHandoff":
+    "nginx 片段已更新——需把部署树 dist 的 nginx/ 拷入前置代理并 reload nginx（命令见发布输出）",
   "dep.overview.fleet": "成员",
   "dep.overview.col.node": "节点",
   "dep.overview.col.here": "本机",
@@ -637,6 +693,12 @@ export const ZH: Record<TKey, string> = {
   "dep.overview.proposals": "流申请",
   "dep.overview.hubUnreachable":
     "枢纽不可达——在线状态与收敛未知。检查枢纽节点或路径。",
+  "dep.overview.hubNeverConfigured":
+    "本机无观测凭证——在线状态与收敛未知。纯 agent 机请导入节点 pack（节点模式本机观测可用）。",
+  "dep.overview.hubMaterialUnusable":
+    "本机 issuer 材料不完整或不可读——在线状态与收敛未知。从备份恢复或重导 pack。",
+  "dep.overview.hubTrustMismatch":
+    "本机信任锚与 hub 不匹配——在线状态与收敛未知。重导当前 pack 或改节点模式。",
   "dep.overview.hubOpen": "打开枢纽节点",
   "dep.overview.converged": "fleet 已收敛 ✓",
   "dep.overview.catchingUp": "{n} 个节点追赶中",
@@ -683,6 +745,8 @@ export const ZH: Record<TKey, string> = {
   "dep.services.routes": "公网路由",
   "dep.services.col.host": "域名",
   "dep.services.col.service": "服务",
+  "dep.services.col.maxBodySize": "请求体上限",
+  "dep.services.maxBodyDefault": "(默认)",
   "dep.services.routeAdd": "+ 加路由",
   "dep.services.node": "节点服务",
   "dep.services.col.node": "节点",

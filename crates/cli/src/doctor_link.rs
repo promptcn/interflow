@@ -73,14 +73,26 @@ pub struct LinkArgs {
     /// machine-readable attachment).
     #[arg(long, requires = "upgrade_check")]
     pub snapshot_out: Option<PathBuf>,
+    /// The probe-triple cadence: three comma-separated second offsets,
+    /// non-decreasing, each ≤ 180 (e.g. `0,60,180`). Defaults to the
+    /// production cadence 0/+60/+180 (§10.8's bar: three shots across
+    /// the 30-40s death window) — narrowing it is a deliberate,
+    /// named choice (a compressed acceptance window, a test).
+    #[arg(
+        long,
+        requires = "upgrade_check",
+        value_delimiter = ',',
+        value_parser = clap::value_parser!(u64)
+    )]
+    pub probe_offsets: Option<Vec<u64>>,
 }
 
 impl LinkArgs {
-    pub fn run(self) -> interflow_core::error::Result<()> {
+    pub async fn run(self) -> interflow_core::error::Result<()> {
         match (self.to.as_deref(), self.hub, self.upgrade_check) {
-            (Some(target), false, false) => run_to(target, &self),
-            (None, true, false) => run_hub_side(&self),
-            (None, false, true) => run_upgrade_check(&self),
+            (Some(target), false, false) => run_to(target, &self).await,
+            (None, true, false) => run_hub_side(&self).await,
+            (None, false, true) => run_upgrade_check(&self).await,
             _ => Err(interflow_core::error::InterflowError::config(
                 "doctor link needs exactly one of --to <host:port> / --hub / --upgrade-check",
             )),
@@ -1090,23 +1102,41 @@ fn http_get(url: &str) -> HttpVerdict {
 // The three command faces
 // ---------------------------------------------------------------------------
 
-fn fetch_snapshot(
+async fn fetch_snapshot(
     manifest: &Path,
     issuer: &Path,
 ) -> interflow_core::error::Result<Option<(String, FleetSnapshotDoc)>> {
-    interflow_cli::plan::with_hub_control_credential(
+    match interflow_cli::plan::with_hub_control_credential(
         manifest,
         issuer,
+        "doctor-snapshot",
         |ep, ca, cert, key| async move {
             interflow_mesh::hub::snapshot::query_fleet_snapshot(&ep, &ca, &cert, &key).await
         },
     )
+    .await?
+    {
+        interflow_cli::plan::HubDialOutcome::Reached { endpoint, value } => {
+            Ok(Some((endpoint, value)))
+        }
+        interflow_cli::plan::HubDialOutcome::NoEndpoint => Ok(None),
+        interflow_cli::plan::HubDialOutcome::NeverConfigured => {
+            Err(interflow_core::error::InterflowError::config(format!(
+                "no issuer material under {} — nothing was minted; run `plan apply` \
+                 (operator machine) or import a node pack (agent machine)",
+                issuer.display()
+            )))
+        }
+        interflow_cli::plan::HubDialOutcome::MaterialUnusable(e)
+        | interflow_cli::plan::HubDialOutcome::TrustMismatch(e)
+        | interflow_cli::plan::HubDialOutcome::Unreachable(e) => Err(e),
+    }
 }
 
-fn run_to(target: &str, args: &LinkArgs) -> interflow_core::error::Result<()> {
+async fn run_to(target: &str, args: &LinkArgs) -> interflow_core::error::Result<()> {
     outln!("Interflow doctor link — agent-side three-layer probe to {target}");
     outln!();
-    let hub_snapshot = match fetch_snapshot(&args.manifest, &args.issuer) {
+    let hub_snapshot = match fetch_snapshot(&args.manifest, &args.issuer).await {
         Ok(Some((_, doc))) => Some(doc),
         Ok(None) => None,
         Err(e) => {
@@ -1171,10 +1201,10 @@ fn print_report(report: &LinkReport) {
     }
 }
 
-fn run_hub_side(args: &LinkArgs) -> interflow_core::error::Result<()> {
+async fn run_hub_side(args: &LinkArgs) -> interflow_core::error::Result<()> {
     outln!("Interflow doctor link — hub-side fleet reading");
     outln!();
-    let Some((endpoint, doc)) = fetch_snapshot(&args.manifest, &args.issuer)? else {
+    let Some((endpoint, doc)) = fetch_snapshot(&args.manifest, &args.issuer).await? else {
         return Err(interflow_core::error::InterflowError::config(format!(
             "manifest {} names no hub endpoint — nothing to read",
             args.manifest.display()
@@ -2264,14 +2294,40 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The probe-triple offsets (§10.8's bar: three shots across the 30-40s
-/// death window — 0s, +60s, +180s). A library parameter so tests compress
-/// it; the CLI always runs the production cadence.
+/// death window — 0s, +60s, +180s). The production cadence; the
+/// `--probe-offsets` flag names a deliberate narrowing (a compressed
+/// acceptance window, a test).
 pub const UPGRADE_PROBE_OFFSETS_SECS: [u64; 3] = [0, 60, 180];
 
-fn run_upgrade_check(args: &LinkArgs) -> interflow_core::error::Result<()> {
+/// Resolves the effective cadence from the flag, rejecting anything that
+/// is not a triple of non-decreasing offsets within the production bound.
+fn resolve_probe_offsets(flag: Option<&Vec<u64>>) -> interflow_core::error::Result<[u64; 3]> {
+    let Some(offsets) = flag else {
+        return Ok(UPGRADE_PROBE_OFFSETS_SECS);
+    };
+    let invalid = |why: &str| {
+        interflow_core::error::InterflowError::config(format!(
+            "--probe-offsets {why} — three non-decreasing second offsets, each ≤ 180 \
+             (production cadence: 0,60,180)"
+        ))
+    };
+    let [a, b, c] = offsets.as_slice() else {
+        return Err(invalid("needs exactly three offsets"));
+    };
+    if a > b || b > c {
+        return Err(invalid("must be non-decreasing"));
+    }
+    if *c > 180 {
+        return Err(invalid("exceeds the production bound"));
+    }
+    Ok([*a, *b, *c])
+}
+
+async fn run_upgrade_check(args: &LinkArgs) -> interflow_core::error::Result<()> {
+    let offsets = resolve_probe_offsets(args.probe_offsets.as_ref())?;
     outln!("Interflow doctor link — upgrade acceptance");
     outln!();
-    let Some((endpoint, before)) = fetch_snapshot(&args.manifest, &args.issuer)? else {
+    let Some((endpoint, before)) = fetch_snapshot(&args.manifest, &args.issuer).await? else {
         return Err(interflow_core::error::InterflowError::config(format!(
             "manifest {} names no hub endpoint — nothing to check against",
             args.manifest.display()
@@ -2298,21 +2354,23 @@ fn run_upgrade_check(args: &LinkArgs) -> interflow_core::error::Result<()> {
             // probing a listener that is down by intent measures the
             // intent, not the mesh — skip the three-minute triple and let
             // the verdict read it as planned (⚠).
-            if let Some(note) = probe_target_planned(&args.manifest, &args.issuer, url)? {
+            if let Some(note) = probe_target_planned(&args.manifest, &args.issuer, url).await? {
                 outln!("⚠ probe target under planned unavailability — {note}");
                 outln!("  data-plane triple deliberately not counted");
                 Some(ProbeTriple::TargetPlanned { note })
             } else {
-                Some(probe_triple(url))
+                Some(probe_triple(url, &offsets).await)
             }
         }
     };
 
-    let (_, after) = fetch_snapshot(&args.manifest, &args.issuer)?.ok_or_else(|| {
-        interflow_core::error::InterflowError::config(
-            "the hub stopped answering between the two snapshots — that is the finding",
-        )
-    })?;
+    let (_, after) = fetch_snapshot(&args.manifest, &args.issuer)
+        .await?
+        .ok_or_else(|| {
+            interflow_core::error::InterflowError::config(
+                "the hub stopped answering between the two snapshots — that is the finding",
+            )
+        })?;
     outln!(
         "snapshot B: {} online leg(s)",
         after.agents.iter().filter(|a| a.online).count()
@@ -2376,12 +2434,25 @@ fn run_upgrade_check(args: &LinkArgs) -> interflow_core::error::Result<()> {
     outln!();
     if any_fail {
         outln!("Verdict: ✘ — at least one acceptance check failed; see the lines above.");
+        suggest_journal_scan();
         return Err(interflow_core::error::InterflowError::config(
             "upgrade acceptance failed",
         ));
     }
     outln!("Verdict: ✔ — same string, steady window, generation continuity.");
+    suggest_journal_scan();
     Ok(())
+}
+
+/// The steady-window companion this acceptance cannot be: the hub-side
+/// checks read the fleet snapshot, the host's own journal is a different
+/// face — one that caught what the verdict missed twice on 2026-11-29
+/// (a dead audit sink, a 35,918-line 429 spray, both AFTER green
+/// verdicts). The hand-run grep becomes a named next step.
+fn suggest_journal_scan() {
+    outln!(
+        "next on the hub host: interflow-cli doctor journal --since -30m — the steady-window journal face (new vs stock per message template)"
+    );
 }
 
 fn read_baseline(path: &Path) -> interflow_core::error::Result<FleetSnapshotDoc> {
@@ -2421,12 +2492,13 @@ pub enum ProbeTriple {
 /// Runs the data-plane triple against `url` (0s/+60s/+180s), printing
 /// per-offset results. `None` is impossible here — the caller decides
 /// skip-vs-run.
-fn probe_triple(url: &str) -> ProbeTriple {
+async fn probe_triple(url: &str, offsets: &[u64; 3]) -> ProbeTriple {
+    let label = format!("+{}s/+{}s/+{}s", offsets[0], offsets[1], offsets[2]);
     let mut failures = Vec::new();
     let mut elapsed = 0u64;
-    for offset in UPGRADE_PROBE_OFFSETS_SECS {
+    for &offset in offsets {
         if offset > elapsed {
-            std::thread::sleep(Duration::from_secs(offset - elapsed));
+            tokio::time::sleep(Duration::from_secs(offset - elapsed)).await;
             elapsed = offset;
         }
         match http_get(url) {
@@ -2440,7 +2512,7 @@ fn probe_triple(url: &str) -> ProbeTriple {
         }
     }
     if failures.is_empty() {
-        outln!("✔ data-plane triple 0s/+60s/+180s — crossed the 30-40s death window");
+        outln!("✔ data-plane triple {label} — crossed the death window");
         ProbeTriple::Answered
     } else {
         outln!(
@@ -2457,7 +2529,7 @@ fn probe_triple(url: &str) -> ProbeTriple {
 /// human note naming it. Joins the probe URL's authority against the
 /// manifest's ingress listens, then the hub's reported faces (paused
 /// streams, maintenance declarations). `None` = not planned (probe on).
-fn probe_target_planned(
+async fn probe_target_planned(
     manifest: &std::path::Path,
     issuer: &std::path::Path,
     url: &str,
@@ -2484,17 +2556,33 @@ fn probe_target_planned(
     if owners.is_empty() {
         return Ok(None);
     }
-    let Some((endpoint, overview)) = interflow_cli::plan::with_hub_control_credential(
+    let overview = match interflow_cli::plan::with_hub_control_credential(
         manifest,
         issuer,
+        "doctor-overview",
         |ep, ca, cert, key| async move {
             interflow_mesh::hub::policy::query_hub_overview(&ep, &ca, &cert, &key).await
         },
-    )?
-    else {
-        return Ok(None);
+    )
+    .await?
+    {
+        interflow_cli::plan::HubDialOutcome::Reached { value, .. } => value,
+        interflow_cli::plan::HubDialOutcome::NoEndpoint => return Ok(None),
+        // Pure agent machines hold no issuer material by design — the
+        // hub-side join is exactly the path they should not take. Say so
+        // (nothing was minted) and let the probe go on.
+        interflow_cli::plan::HubDialOutcome::NeverConfigured => {
+            outln!(
+                "  note: no issuer material on this machine — the planned-unavailability \
+                 join against the hub was skipped (agent machines import a node pack; \
+                 nothing was minted)"
+            );
+            return Ok(None);
+        }
+        interflow_cli::plan::HubDialOutcome::MaterialUnusable(e)
+        | interflow_cli::plan::HubDialOutcome::TrustMismatch(e)
+        | interflow_cli::plan::HubDialOutcome::Unreachable(e) => return Err(e),
     };
-    let _ = endpoint;
     for (agent, rule) in owners {
         let row = overview
             .agents
@@ -2559,8 +2647,23 @@ pub fn upgrade_verdicts(
         };
         out.push(("✘", reason));
     }
-    // 2. Steady window: evictions flat.
-    if diff.hub.evicted_delta() == 0 {
+    // 2. Steady window: evictions flat — WITH the restart carve-out: the
+    // counter is monotonic for the hub process's lifetime, so a restart
+    // between the captures resets it and the baseline's count cannot be
+    // this window's starting point. The verdict then judges what the
+    // post-restart process actually evicted and says why the baseline is
+    // not comparable, instead of printing a bogus "steady window" over a
+    // reset (the 2026-11-29 shape: `evictions 1 → 0` read as "decrease").
+    if diff.hub.counter_reset {
+        out.push((
+            "✔",
+            format!(
+                "steady window: evicted_total {} → {} (counter reset by hub restart — the \
+                 window starts over with the younger process, no eviction landed since)",
+                diff.hub.evicted_from, diff.hub.evicted_to
+            ),
+        ));
+    } else if diff.hub.evicted_delta() == 0 {
         out.push((
             "✔",
             format!(
@@ -2687,6 +2790,35 @@ pub fn upgrade_verdicts(
                 .to_owned(),
         )),
     }
+    // 6. The audit face — the 2026-11-29 lesson: a green verdict beside a
+    // hub whose audit chain died at startup (a root-owned ledger after
+    // `sudo node install`) was a false acceptance. `None` on older hubs
+    // reads as unknown, never as healthy.
+    match (diff.hub.audit_from, diff.hub.audit_to) {
+        (_, Some(false)) => out.push((
+            "✘",
+            "hub audit DISABLED — the ledger claim failed at startup and the chain is \
+             dead until a restart fixes it; journalctl's [audit] line names the cause \
+             (ownership, or a second writer)"
+                .to_owned(),
+        )),
+        (Some(false), Some(true)) => out.push((
+            "✔",
+            "hub audit was disabled and came back writing — the upgrade healed the \
+             ledger claim"
+                .to_owned(),
+        )),
+        (_, Some(true)) => out.push((
+            "✔",
+            "hub audit writing — the ledger claim held through the upgrade".to_owned(),
+        )),
+        (_, None) => out.push((
+            "·",
+            "hub audit state not reported (older hub) — the audit face reads as \
+             unknown, never as healthy"
+                .to_owned(),
+        )),
+    }
     out
 }
 
@@ -2810,6 +2942,9 @@ mod tests {
                 floor_generation: serving.unwrap_or(0),
                 evicted_total: 0,
                 crl_numbers: std::collections::BTreeMap::new(),
+                handshake_failures: vec![],
+                audit_enabled: Some(true),
+                process_started_unix: None,
                 captured_at_unix,
             },
             agents: rows,
@@ -3486,6 +3621,9 @@ mod tests {
                 floor_generation: 15,
                 evicted_total: evicted,
                 crl_numbers: std::collections::BTreeMap::new(),
+                handshake_failures: vec![],
+                audit_enabled: Some(true),
+                process_started_unix: None,
                 captured_at_unix: 0,
             },
             agents: vec![FleetSnapshotAgent {
@@ -3528,6 +3666,82 @@ mod tests {
         assert!(verdicts.iter().all(|(g, _)| g != &"✘"), "{verdicts:?}");
         assert!(verdicts.iter().any(|(_, l)| l.contains("zero dirty")));
         assert!(verdicts.iter().any(|(_, l)| l.contains("death window")));
+        assert!(
+            verdicts
+                .iter()
+                .any(|(g, l)| g == &"✔" && l.contains("audit writing")),
+            "{verdicts:?}"
+        );
+    }
+
+    /// The audit face's three readings: a disabled sink fails the verdict
+    /// (the 2026-11-29 false acceptance), a hub that does not report the
+    /// face reads as unknown (never as healthy), and a sink that was dead
+    /// and came back is a heal, not a failure.
+    #[test]
+    fn upgrade_verdicts_see_the_audit_face() {
+        // Disabled in snapshot B: the verdict fails and names where to look.
+        let (a, b) = snapshot_pair("x", "x", 0, 0);
+        let mut b = b;
+        b.hub.audit_enabled = Some(false);
+        let verdicts = upgrade_verdicts(&status::compare(&a, &b), Some(ProbeTriple::Answered));
+        assert!(
+            verdicts
+                .iter()
+                .any(|(g, l)| g == &"✘" && l.contains("hub audit DISABLED")),
+            "{verdicts:?}"
+        );
+
+        // Older hub (no face reported): vacuous, spelled out as unknown.
+        let (a, b) = snapshot_pair("x", "x", 0, 0);
+        let mut b = b;
+        b.hub.audit_enabled = None;
+        let verdicts = upgrade_verdicts(&status::compare(&a, &b), Some(ProbeTriple::Answered));
+        assert!(
+            verdicts
+                .iter()
+                .any(|(g, l)| g == &"·" && l.contains("never as healthy")),
+            "{verdicts:?}"
+        );
+
+        // Was dead, came back: a heal.
+        let (a, b) = snapshot_pair("x", "x", 0, 0);
+        let mut a = a;
+        a.hub.audit_enabled = Some(false);
+        let verdicts = upgrade_verdicts(&status::compare(&a, &b), Some(ProbeTriple::Answered));
+        assert!(
+            verdicts
+                .iter()
+                .any(|(g, l)| g == &"✔" && l.contains("healed")),
+            "{verdicts:?}"
+        );
+    }
+
+    /// The steady-window verdict over a hub restart: `evicted_total` is
+    /// lifetime-scoped, so `1 → 0` across an upgrade's own restart is the
+    /// counter resetting, not a decrease to misread — the verdict names
+    /// the reset and stays green over what the younger process actually
+    /// evicted (nothing). (2026-11-29: the baseline carried a
+    /// timed-out-leg eviction; the post-restart final read 0.)
+    #[test]
+    fn upgrade_verdicts_name_a_counter_reset_by_hub_restart() {
+        let (a, b) = snapshot_pair("x", "x", 1, 0);
+        let mut b = b;
+        b.hub.process_started_unix = Some(60);
+        let verdicts = upgrade_verdicts(&status::compare(&a, &b), Some(ProbeTriple::Answered));
+        let steady = verdicts
+            .iter()
+            .find(|(_, l)| l.contains("steady window"))
+            .expect("a steady-window line exists");
+        assert_eq!(steady.0, "✔");
+        assert!(
+            steady.1.contains("counter reset by hub restart"),
+            "the reset is named, not printed as a plain steady window: {verdicts:?}"
+        );
+        assert!(
+            !verdicts.iter().any(|(g, _)| g == &"✘"),
+            "a reset with no post-restart eviction is not a failure: {verdicts:?}"
+        );
     }
 
     /// The membership scanner against a REAL signed CRL: hits name the

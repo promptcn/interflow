@@ -41,31 +41,26 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
-    # basic-toml: upstream archived 2025-03, no fix will ever exist
-    # (unmaintained-class; the advisory lists only alternatives). Sole path:
-    # interflow-identity → age → i18n-embed-fl → i18n-embed-impl
-    # (fluent-system) → i18n-config 0.4.8 — whose latest release still
-    # requires basic-toml. It only parses i18n.toml at compile time during
-    # age's macro expansion and is never linked into a runtime binary.
-    # (The age 0.12 refresh of this chain already retired the
-    # proc-macro-error2 exemption below the same age dependency.) Remove
-    # when i18n-config migrates to the `toml` crate or age drops its fluent
-    # localization.
-    "RUSTSEC-2026-0374",
-    # crypto-bigint 0.5.5 (timing side channels in "constant-time" ops):
-    # the fix (0.7.6) sits on the semver-incompatible 0.7 line — reachable
-    # only through elliptic-curve 0.13 / p256 0.14+, and age 0.12.1 pins
-    # p256 ^0.13 unconditionally (no feature drops it; verified against its
-    # manifest). Sole path: interflow-identity → age → p256 (tag/tagpq
-    # recipients) → elliptic-curve → crypto-bigint. The affected code is
-    # UNREACHABLE in every shipped binary: this product's sealing only ever
-    # constructs x25519 and scrypt recipients — the p256-backed
-    # `age1tag1…`/`age1tagpq1…` recipient types are never parsed, and age's
-    # SSH layer rejects ecdsa keys outright. Ecosystem-wide bridged for the
-    # same reason (the 0.13 elliptic-curve family strands every consumer
-    # until upstreams republish). Remove when age requires p256 ≥ 0.14 —
-    # the lock then resolves crypto-bigint ≥ 0.7.6 on its own.
-    "RUSTSEC-2026-0387",
+    # humantime: upstream unmaintained — filed under chrono's status
+    # (RUSTSEC-2026-0543, "no safe upgrade"); unmaintained-class, not a
+    # vulnerability. A DIRECT runtime dependency: interflow-identity parses
+    # the manifest's `identity.leaf_ttl` with it and interflow-registrar its
+    # `--leaf-ttl`, so it reaches every shipped binary. The grammar
+    # `parse_duration` accepts is a contract with every manifest already in
+    # the field — swapping the parser is a compatibility-sensitive migration
+    # (it needs a grammar-equivalence test over the accepted forms), not a
+    # version bump. Remove when those two call sites move to a maintained
+    # parser under such a test.
+    "RUSTSEC-2026-0542",
+    # chrono: upstream unmaintained ("no safe upgrade"; the advisory names
+    # jiff / time as replacements) — unmaintained-class, not a vulnerability.
+    # Two paths. A transitive RUNTIME one: interflow-expose → rustls-acme
+    # 0.15 (the ACME client's own dependency — nothing here can swap it). And
+    # a direct dev-only one: interflow-testkit's soak runner stamps its
+    # artifacts with `chrono::Local::now()`. Remove when rustls-acme migrates
+    # and those two call sites move to jiff (the `time` crate already in the
+    # graph cannot read the local offset soundly in a multi-threaded process).
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

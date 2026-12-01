@@ -12,6 +12,7 @@ import {
   type NodeInfo,
 } from "../api";
 import { CRL_SILENT_AFTER_SECS } from "../lib/fleetRows";
+import { packMovedOn, packWatchAction, packWatchFace } from "../lib/packStatus";
 import { localeOf, useT } from "../i18n";
 import { cn } from "../lib/utils";
 import { Button, Hint, InfoRow, SectionPanel } from "./ui";
@@ -54,6 +55,8 @@ export default function NodeStatusView({
   const reconnecting =
     typeof node.state === "object" && node.state !== null && "Reconnecting" in node.state;
   const stale = policyInverted(node.policy);
+  // The pack-watch face: only when the directory moved on.
+  const moved = node.pack && packMovedOn(node.pack) ? packWatchFace(node.pack, t) : null;
   // The CRL-poll level's silent classification, judged against the render
   // clock (the local face has no capture anchor — the renewal loop's own
   // atomics ARE the truth here, and the panel degrades honestly when the
@@ -80,6 +83,18 @@ export default function NodeStatusView({
       await onChanged();
     } catch (e) {
       onError(t("nodeDetail.stopFailed", { error: String(e) }));
+    }
+  };
+
+  // Restart onto the pack at the node's directory — the action behind the
+  // pack-watch face. The directory is validated first; a failure leaves the
+  // running node untouched and names the reason.
+  const apply = async () => {
+    try {
+      await api.reconcileNode(node.id);
+      await onChanged();
+    } catch (e) {
+      onError(t("nodeDetail.applyFailed", { error: String(e) }));
     }
   };
 
@@ -110,6 +125,11 @@ export default function NodeStatusView({
                 {t("common.remove")}
               </Button>
             </Hint>
+            {moved && packWatchAction(node.pack) === "apply" && (
+              <Hint text={t("nodeCard.applyTitle")}>
+                <Button onClick={apply}>{t("common.apply")}</Button>
+              </Hint>
+            )}
             {node.kind === "mesh_agent" && running && (
               <Button onClick={onRequestStream}>
                 <Plus className="size-4" />
@@ -141,11 +161,34 @@ export default function NodeStatusView({
         )}
       </SectionPanel>
 
-      {(node.policy || node.credential) && (
+      {(node.policy || node.credential || moved) && (
         <SectionPanel title={t("nodeDetail.health")}>
+          {/* The directory against the pack this node started on
+              (2026-11-28): what is on disk, and whether a restart adopts
+              it. */}
+          {moved && (
+            <InfoRow label={t("nodeDetail.packOnDisk")}>
+              <Hint text={moved.title}>
+                <span
+                  className={cn(
+                    "text-small",
+                    moved.tone === "critical" ? "text-critical" : "text-warn",
+                  )}
+                >
+                  {node.pack?.on_disk_generation
+                    ? t("nodeCard.packAdvanced", { to: node.pack.on_disk_generation })
+                    : moved.badge}
+                </span>
+              </Hint>
+            </InfoRow>
+          )}
           {node.policy && (
             <InfoRow label={t("nodeDetail.policyGeneration")}>
               {(() => {
+                // A rejected `state/policy` bundle is a standing condition
+                // of the node (the embedded snapshot serves): shown here for
+                // as long as it stands, logged once by the lifecycle loop.
+                const rejected = node.policy.rejected;
                 const text = `gen ${node.policy.generation} · ${
                   node.policy.source === "state_policy"
                     ? t("nodeDetail.policySourceState")
@@ -154,10 +197,23 @@ export default function NodeStatusView({
                   node.policy.hub_generation != null
                     ? t("nodeDetail.policyHubGen", { gen: String(node.policy.hub_generation) })
                     : ""
-                }`;
+                }${rejected ? ` · ${t("nodeDetail.policyRejected")}` : ""}`;
                 return (
-                  <Hint text={stale ? t("nodeDetail.policyStaleTitle") : t("nodeDetail.policyTitle")}>
-                    <span className={cn("text-small", stale ? "text-warn" : "text-fg-3")}>
+                  <Hint
+                    text={
+                      stale
+                        ? t("nodeDetail.policyStaleTitle")
+                        : rejected
+                          ? t("nodeDetail.policyRejectedTitle")
+                          : t("nodeDetail.policyTitle")
+                    }
+                  >
+                    <span
+                      className={cn(
+                        "text-small",
+                        stale || rejected ? "text-warn" : "text-fg-3",
+                      )}
+                    >
                       {text}
                     </span>
                   </Hint>

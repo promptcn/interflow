@@ -21,6 +21,7 @@ use interflow_testkit::control::{
     hub_config_with_control, hub_quic_config_with_control, pause_stream, resume_stream,
     wait_stream_pause_state,
 };
+use interflow_testkit::net::free_port;
 use interflow_testkit::{
     agent_config, agent_quic_config, echo_round_trip, echo_server, spawn_agent_registered,
     spawn_hub, tcp_ingress_rule, wait::eventually, wait_agent_connected,
@@ -38,14 +39,6 @@ fn certs() -> &'static interflow_testkit::certs::TestCerts {
 fn control_certs() -> &'static interflow_testkit::certs::TestCerts {
     static C: std::sync::OnceLock<interflow_testkit::certs::TestCerts> = std::sync::OnceLock::new();
     C.get_or_init(|| interflow_testkit::certs::TestCerts::generate("pause-ctl", "operator"))
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A fixed-port stream's pause releases the port: an outside process (the

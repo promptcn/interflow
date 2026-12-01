@@ -2,6 +2,7 @@
 
 mod common;
 use common::bin;
+use interflow_identity::pack::CredentialPack;
 
 #[tokio::test]
 async fn agent_pack_renews_without_operator_intervention() {
@@ -77,12 +78,21 @@ service = "main/desktop/web"
         .await
         .unwrap();
     assert_eq!(ingress_report.renewed.len(), 2);
-    interflow_renewal::renewal_scheduler(
-        &pack_dir,
+    let boot = std::sync::Arc::new(CredentialPack::load_runtime(&pack_dir).unwrap());
+    let reason = interflow_renewal::renewal_scheduler(
+        std::sync::Arc::clone(&boot),
+        std::sync::Arc::new(interflow_renewal::PackWatchFace::new(
+            boot.metadata.generation,
+        )),
         std::sync::Arc::new(interflow_renewal::CrlPollFace::new()),
     )
     .await
     .unwrap();
+    assert_eq!(
+        reason,
+        interflow_renewal::RestartReason::CrlUpdated,
+        "the first-write exit is a CRL update, not a renewal"
+    );
     assert!(
         dir.path()
             .join("dist/packs/agent-desktop/state/crls/workspace-main.crl.pem")

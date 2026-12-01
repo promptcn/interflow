@@ -16,7 +16,8 @@ use interflow_identity::credentials::ActiveCredentialSet;
 use interflow_identity::pack::CredentialPack;
 use interflow_registrar::fault::{self, FaultAction, FaultPoint};
 use interflow_renewal::{
-    CrlPollFace, renewal_scheduler_with_clock, renewal_scheduler_with_crl_reload,
+    CrlPollFace, PackWatchFace, RestartReason, renewal_scheduler_with_clock,
+    renewal_scheduler_with_crl_reload,
 };
 use interflow_testkit::clock::FakeClock;
 use interflow_testkit::registrar::{RegistrarFixture, RegistrarFixtureOptions};
@@ -217,6 +218,7 @@ service = "main/desktop/web"
         },
         false,
     )
+    .await
     .expect("plan apply");
     let pack_dir = dir.path().join("dist/packs/agent-desktop");
     AgentFixture {
@@ -227,7 +229,7 @@ service = "main/desktop/web"
 }
 
 /// An offline-tier agent pack (180d leaves): nothing dials anything.
-pub fn offline_pack_dir() -> (tempfile::TempDir, PathBuf) {
+pub async fn offline_pack_dir() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let manifest_path = dir.path().join("interflow.toml");
     std::fs::write(
@@ -275,6 +277,7 @@ service = "main/desktop/web"
         },
         false,
     )
+    .await
     .expect("offline plan apply");
     let pack_dir = dir.path().join("dist/packs/agent-desktop");
     (dir, pack_dir)
@@ -297,9 +300,29 @@ pub fn earliest_expiry(pack_dir: &Path) -> OffsetDateTime {
 /// restart — which is exactly the priming the timed cases need: afterwards
 /// every pull is `Ok(false)` and the loop gets to the threshold math.
 pub async fn prime_crls(pack_dir: &Path) {
-    renewal_scheduler_with_crl_reload(pack_dir, None, None, Arc::new(CrlPollFace::new()))
-        .await
-        .expect("CRL first-write exit is Ok");
+    // Idempotent: an install whose CRL directory is already populated (a
+    // re-render carries it over) has no first-write exit to absorb, and a
+    // real-clock run would wait for the renewal threshold.
+    if let Ok(entries) = std::fs::read_dir(pack_dir.join("state/crls"))
+        && entries.flatten().next().is_some()
+    {
+        return;
+    }
+    let (boot, pack_face) = boot_and_face(pack_dir);
+    let reason = renewal_scheduler_with_crl_reload(
+        boot,
+        None,
+        None,
+        pack_face,
+        Arc::new(CrlPollFace::new()),
+    )
+    .await
+    .expect("CRL first-write exit is Ok");
+    assert_eq!(
+        reason,
+        RestartReason::CrlUpdated,
+        "the first-write exit is a CRL update, not a renewal — the typed exit says which"
+    );
     assert!(
         pack_dir
             .join("state/crls")
@@ -315,15 +338,36 @@ pub async fn prime_crls(pack_dir: &Path) {
 // Fake-time driver
 // ---------------------------------------------------------------------------
 
-pub type Scheduler = JoinHandle<Result<()>>;
+pub type Scheduler = JoinHandle<Result<RestartReason>>;
 
+/// The boot pack the scheduler serves and the pack-watch face it publishes
+/// to — what every assembler hands the loop.
+fn boot_and_face(pack_dir: &Path) -> (Arc<CredentialPack>, Arc<PackWatchFace>) {
+    let boot = Arc::new(CredentialPack::load_runtime(pack_dir).expect("pack"));
+    let pack_face = Arc::new(PackWatchFace::new(boot.metadata.generation));
+    (boot, pack_face)
+}
+
+/// Spawns the loop on the fake clock. Pack-watch cases take
+/// [`spawn_observed`] instead, which also hands back the face.
 pub fn spawn_scheduler(pack_dir: &Path, clock: &FakeClock, face: &Arc<CrlPollFace>) -> Scheduler {
-    let pack_dir = pack_dir.to_path_buf();
+    spawn_observed(pack_dir, clock, face).0
+}
+
+/// [`spawn_scheduler`], plus the pack-watch face the loop publishes to.
+pub fn spawn_observed(
+    pack_dir: &Path,
+    clock: &FakeClock,
+    face: &Arc<CrlPollFace>,
+) -> (Scheduler, Arc<PackWatchFace>) {
+    let (boot, pack_face) = boot_and_face(pack_dir);
     let clock: Arc<dyn interflow_renewal::Clock> = Arc::new(clock.clone());
     let face = Arc::clone(face);
-    tokio::spawn(async move {
-        renewal_scheduler_with_clock(&pack_dir, None, None, clock, face, None).await
-    })
+    let loop_face = Arc::clone(&pack_face);
+    let task = tokio::spawn(async move {
+        renewal_scheduler_with_clock(boot, None, None, clock, loop_face, face, None).await
+    });
+    (task, pack_face)
 }
 
 /// Advances fake time in `step` chunks (with real settle time for the
@@ -333,7 +377,7 @@ pub async fn drive_to_completion(
     scheduler: Scheduler,
     step: Duration,
     max_chunks: usize,
-) -> Result<()> {
+) -> Result<RestartReason> {
     for _ in 0..max_chunks {
         if scheduler.is_finished() {
             return scheduler.await.expect("scheduler join");

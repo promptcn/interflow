@@ -21,6 +21,7 @@ const node = (over: Partial<NodeInfo>): NodeInfo =>
     mesh_egress_rules: [],
     listen: null,
     generation: 1,
+    pack: null,
     credential: null,
     policy: null,
     ...over,

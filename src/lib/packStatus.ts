@@ -1,4 +1,5 @@
-import { type DeployPackDto } from "../api";
+import type { DeployPackDto, PackWatchPlaneDto } from "../api";
+import type { TFn } from "../i18n";
 
 /// How a pack relates to the pack the local node actually runs — the
 /// single rule behind every update button. Generations move forward
@@ -93,4 +94,63 @@ export function packUpdateSource(identity: PackIdentity): DeployPackDto {
 /// material.
 export function packDistributeSource(identity: PackIdentity): DeployPackDto {
   return identity.window ?? identity.current;
+}
+
+/// The pack-watch face of a RUNNING node — the pack it started on against
+/// what its directory holds now, published by the node's lifecycle loop.
+/// A directory moves on under a running node when a rotate or a full
+/// render rewrites it in place: the engine's TLS consumption is
+/// startup-only, so the node keeps the pack it booted on until a restart,
+/// and before this face nothing said so
+
+/// Whether the node is behind its own disk (any move but "same"). Stopped
+/// nodes carry no face — a node that is not running cannot be behind.
+export function packMovedOn(pack: PackWatchPlaneDto | null | undefined): boolean {
+  return pack != null && pack.relation !== "same";
+}
+
+export type PackWatchAction =
+  /// A restart adopts the directory's content: a newer generation, or the
+  /// same generation re-rendered.
+  | "apply"
+  /// Nothing to adopt — or a rollback: no button ever restarts a node onto
+  /// older material (the typed CLI flag is the rollback path).
+  | "none";
+
+export function packWatchAction(pack: PackWatchPlaneDto | null | undefined): PackWatchAction {
+  if (!pack || pack.relation === "same" || pack.relation === "rolled_back") return "none";
+  return "apply";
+}
+
+/// The face's wording: the card's badge, the tooltip both views share, and
+/// the tone (a rollback is the critical reading — it is not adoptable).
+export function packWatchFace(
+  pack: PackWatchPlaneDto,
+  t: TFn,
+): { badge: string; title: string; tone: "warn" | "critical" } {
+  const from = pack.boot_generation;
+  const to = pack.on_disk_generation;
+  switch (pack.relation) {
+    case "same":
+      // Callers gate on `packMovedOn`: the steady state has no face to word.
+      throw new Error("packWatchFace: the directory holds the pack this node started on");
+    case "advanced":
+      return {
+        badge: t("nodeCard.packAdvanced", { to }),
+        title: t("nodeCard.packAdvancedTitle", { from, to }),
+        tone: "warn",
+      };
+    case "rewritten":
+      return {
+        badge: t("nodeCard.packRewritten"),
+        title: t("nodeCard.packRewrittenTitle", { gen: to }),
+        tone: "warn",
+      };
+    case "rolled_back":
+      return {
+        badge: t("nodeCard.packRolledBack"),
+        title: t("nodeCard.packRolledBackTitle", { from, to }),
+        tone: "critical",
+      };
+  }
 }

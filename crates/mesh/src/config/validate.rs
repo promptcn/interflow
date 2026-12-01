@@ -677,6 +677,7 @@ mod tests {
             },
             auth: AuthConfig {
                 rate_limit_per_minute: 30,
+                identity_rate_limit_per_minute: 0,
                 max_tracked_clients: interflow_core::security::MAX_TRACKED_CLIENTS,
                 tenants: vec![TenantConfig {
                     name: "acme".to_string(),

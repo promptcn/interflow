@@ -102,6 +102,39 @@ pub enum InterflowError {
         #[source]
         source: Option<BoxError>,
     },
+
+    /// mTLS trust failure: this machine's anchor/credential and the peer's
+    /// certificates did not establish trust (either direction — the local
+    /// anchor rejected the peer, or the peer rejected the local credential).
+    /// Waiting cannot heal it: only a material change (re-importing the
+    /// pack, rotating, re-publishing) can. Faces classify on this variant
+    /// to say "trust mismatch" instead of the lying "unreachable"
+    /// (2026-11-13 hub-observation dead-trust-anchor backlog).
+    #[error("trust mismatch: {message}")]
+    TrustMismatch {
+        /// Human-readable description.
+        message: String,
+        /// Root cause, if any.
+        #[source]
+        source: Option<BoxError>,
+    },
+
+    /// A resource the operation must move or rename is held open by
+    /// another process (Windows: `ERROR_ACCESS_DENIED` / sharing
+    /// violation; unix: `EBUSY`) and a bounded retry did not clear it —
+    /// commonly an antivirus/sync scan or an in-flight observation cycle
+    /// with files open inside the tree. Waiting CAN heal it, so faces
+    /// classify on this variant to offer retry (and name the manual
+    /// escape hatch) instead of the lying bare "IO error"
+    /// (2026-11-14 deployment-forget Windows rename race).
+    #[error("held by another process: {message}")]
+    Held {
+        /// Human-readable description (carries its prescription).
+        message: String,
+        /// The refusal itself, if any.
+        #[source]
+        source: Option<BoxError>,
+    },
 }
 
 impl InterflowError {
@@ -145,6 +178,24 @@ impl InterflowError {
         }
     }
 
+    /// Builds a trust-mismatch error (mTLS trust failure; see
+    /// [`InterflowError::TrustMismatch`]).
+    pub fn trust_mismatch(message: impl Into<String>) -> Self {
+        Self::TrustMismatch {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// Builds a held-by-another-process error (see
+    /// [`InterflowError::Held`]).
+    pub fn held(message: impl Into<String>) -> Self {
+        Self::Held {
+            message: message.into(),
+            source: None,
+        }
+    }
+
     /// Attaches a root cause: preserves the `source()` chain so logs can expand the full causality.
     ///
     /// Only semantic variants accept a root cause; typed-source variants
@@ -158,6 +209,8 @@ impl InterflowError {
             Self::Protocol { message, .. } => Self::Protocol { message, source },
             Self::Stream { message, .. } => Self::Stream { message, source },
             Self::Registration { message, .. } => Self::Registration { message, source },
+            Self::TrustMismatch { message, .. } => Self::TrustMismatch { message, source },
+            Self::Held { message, .. } => Self::Held { message, source },
             other => other,
         }
     }

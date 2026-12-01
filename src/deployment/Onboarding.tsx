@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
+import { Archive } from "lucide-react";
 import { api, type DeploymentDto } from "../api";
 import { useT } from "../i18n";
 import AddNodeDialog from "../components/AddNodeDialog";
 import CreateDeploymentDialog from "../components/CreateDeploymentDialog";
 import { Button, EmptyState, SectionPanel } from "../components/ui";
 import { useDeployment } from "./DeploymentContext";
+import ForgetDeploymentDialog from "./ForgetDeploymentDialog";
+import { RoleBadge } from "./RoleBadge";
 
 /// The true-new-operator state: the shell's whole content area ONLY where
 /// zero deployments AND zero nodes exist — node-carrying machines never
@@ -20,12 +23,13 @@ import { useDeployment } from "./DeploymentContext";
 /// wrong-direction button, and it used to sit on the first screen.
 export default function Onboarding({ onNodesChanged }: { onNodesChanged?: () => Promise<void> }) {
   const { t } = useT();
-  const { openDeployment, openPickedManifest } = useDeployment();
+  const { openDeployment, openPickedManifest, deployment } = useDeployment();
   const [discovered, setDiscovered] = useState<DeploymentDto[]>([]);
   const [root, setRoot] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [forgetTarget, setForgetTarget] = useState<DeploymentDto | null>(null);
 
   useEffect(() => {
     void api.deploymentList().then(setDiscovered).catch(() => {});
@@ -88,14 +92,37 @@ export default function Onboarding({ onNodesChanged }: { onNodesChanged?: () => 
           <SectionPanel title={t("dep.onboarding.discovered")}>
             <div className="flex flex-col gap-1">
               {discovered.map((d) => (
-                <button
-                  key={d.root}
-                  onClick={() => void open(d.root)}
-                  className="flex cursor-pointer items-baseline justify-between rounded-lg px-2.5 py-1.5 text-left text-base transition-colors duration-150 outline-none hover:bg-bg-hover focus-visible:ring-[3px] focus-visible:ring-accent-tint"
-                >
-                  <span className="font-medium">{d.name}</span>
-                  <span className="font-mono text-micro text-fg-3">{d.root}</span>
-                </button>
+                // The discovered copy carries its machine role and its exit
+                // verb here too (the switcher's twin entry — a copy that
+                // should not be on this machine is most visible exactly
+                // where the machine has nothing else to show).
+                <div key={d.root} className="group flex items-center gap-1 rounded-lg">
+                  <button
+                    onClick={() => void open(d.root)}
+                    className="flex min-w-0 flex-1 cursor-pointer items-baseline justify-between rounded-lg px-2.5 py-1.5 text-left text-base transition-colors duration-150 outline-none hover:bg-bg-hover focus-visible:ring-[3px] focus-visible:ring-accent-tint"
+                  >
+                    <span className="flex items-center gap-1.5 font-medium">
+                      {d.name}
+                      <RoleBadge role={d.role} />
+                    </span>
+                    <span className="font-mono text-micro text-fg-3">{d.root}</span>
+                  </button>
+                  <button
+                    disabled={busy}
+                    title={t("dep.forget.action", { name: d.name })}
+                    onClick={() => setForgetTarget(d)}
+                    className={`shrink-0 cursor-pointer rounded-lg p-1.5 outline-none transition-colors duration-150 hover:bg-bg-hover focus-visible:ring-[3px] focus-visible:ring-accent-tint ${
+                      d.role === "stranded"
+                        ? "text-warn"
+                        : "text-fg-3 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                    }`}
+                  >
+                    <Archive
+                      className="size-4"
+                      aria-label={t("dep.forget.action", { name: d.name })}
+                    />
+                  </button>
+                </div>
               ))}
             </div>
           </SectionPanel>
@@ -135,6 +162,17 @@ export default function Onboarding({ onNodesChanged }: { onNodesChanged?: () => 
               setCreateOpen(false);
               void openPickedManifest(path);
             }}
+          />
+        )}
+        {forgetTarget !== null && (
+          <ForgetDeploymentDialog
+            target={forgetTarget}
+            isCurrent={deployment?.root === forgetTarget.root}
+            onDone={() => {
+              setForgetTarget(null);
+              void api.deploymentList().then(setDiscovered).catch(() => {});
+            }}
+            onClose={() => setForgetTarget(null)}
           />
         )}
       </div>
