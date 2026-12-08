@@ -59,7 +59,7 @@ pub use handle::{HubHandle, HubLifecycle};
 pub use http::{AgentListEntry, LeafExpiry};
 pub use server::HubServer;
 pub use snapshot::{
-    FLEET_SNAPSHOT_FORMAT_VERSION, FleetSnapshotAgent, FleetSnapshotDoc, FleetSnapshotHub,
+    FLEET_SNAPSHOT_SCHEMA_VERSION, FleetSnapshotAgent, FleetSnapshotDoc, FleetSnapshotHub,
     ServingSource, SnapshotTransport,
 };
 pub use state::{

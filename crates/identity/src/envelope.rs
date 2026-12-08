@@ -61,7 +61,7 @@ type EnvelopeResult<T> = std::result::Result<T, EnvelopeError>;
 /// The container magic; the trailing digit is the format version. A future
 /// layout change mints `IFSEAL2` with its own parser — old readers refuse
 /// new containers at the magic, new readers refuse old ones the same way.
-pub(crate) const MAGIC: &[u8; 7] = b"IFSEAL1";
+pub const MAGIC: &[u8; 7] = b"IFSEAL1";
 
 /// The age container's header line — how legacy artifacts are recognized
 /// (`is_legacy_age`) so they can be refused with a precise message instead
@@ -98,14 +98,14 @@ const RECIPIENT_PREFIX: &str = "ifseal1-pk-";
 
 /// An X25519 secret key: the operator's offline recovery half for backups,
 /// or a sealing identity for packs. The bytes zeroize on drop.
-pub(crate) struct SecretKey(Zeroizing<[u8; X25519_KEY_LEN]>);
+pub struct SecretKey(Zeroizing<[u8; X25519_KEY_LEN]>);
 
 /// An X25519 public key: what backups and packs encrypt to — public data,
 /// persisted in `backup.json` and pack trust documents.
-pub(crate) struct RecipientKey([u8; X25519_KEY_LEN]);
+pub struct RecipientKey([u8; X25519_KEY_LEN]);
 
 /// Generates a fresh X25519 keypair (OS entropy via HPKE's keygen).
-pub(crate) fn generate_keypair() -> EnvelopeResult<(SecretKey, RecipientKey)> {
+pub fn generate_keypair() -> EnvelopeResult<(SecretKey, RecipientKey)> {
     let (sk, pk) = X25519HkdfSha256::gen_keypair();
     let sk = sk
         .to_bytes()
@@ -123,7 +123,7 @@ pub(crate) fn generate_keypair() -> EnvelopeResult<(SecretKey, RecipientKey)> {
 /// Derives the public half of a secret key (`backup init --recovery-secret`
 /// prints it so the operator can re-arm backups with the identity they
 /// already stored).
-pub(crate) fn recipient_of(secret: &SecretKey) -> RecipientKey {
+pub fn recipient_of(secret: &SecretKey) -> RecipientKey {
     let pk = X25519HkdfSha256::sk_to_pk(
         &<<X25519HkdfSha256 as Kem>::PrivateKey as Deserializable>::from_bytes(secret.0.as_slice())
             .expect("32 bytes are a valid X25519 secret"),
@@ -189,7 +189,7 @@ impl SecretKey {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum EnvelopeError {
+pub enum EnvelopeError {
     /// The bytes carry the pre-envelope age format; callers turn this into
     /// a migration message.
     #[error("legacy age container (pre-IFSEAL format)")]
@@ -218,7 +218,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), EnvelopeError> {
 
 /// Builds one container from the optional recipient stanza(s) and the
 /// optional passphrase stanza; at least one credential must be given.
-pub(crate) fn seal(
+pub fn seal(
     recipient: Option<&RecipientKey>,
     passphrase: Option<&str>,
     plaintext: &[u8],
@@ -353,14 +353,14 @@ fn derive_scrypt_key(
 
 /// True when the bytes are a pre-envelope age container. Callers check this
 /// first so the migration message is precise.
-pub(crate) fn is_legacy_age(bytes: &[u8]) -> bool {
+pub fn is_legacy_age(bytes: &[u8]) -> bool {
     bytes.starts_with(AGE_MAGIC)
 }
 
 /// Parses the header just enough to answer: does any stanza carry the
 /// passphrase kind? `install()` uses it to point passphrase-less containers
 /// at the identity path with the same message as before.
-pub(crate) fn has_passphrase_stanza(bytes: &[u8]) -> EnvelopeResult<bool> {
+pub fn has_passphrase_stanza(bytes: &[u8]) -> EnvelopeResult<bool> {
     Ok(parse_header(bytes)?
         .0
         .iter()
@@ -441,7 +441,7 @@ fn parse_header(bytes: &[u8]) -> EnvelopeResult<(Vec<Stanza<'_>>, usize)> {
 /// Opens the container with an X25519 secret: every recipient stanza is
 /// tried, the first that unwraps wins; if none do, the payload is never
 /// touched (wrong key fails before any body work).
-pub(crate) fn open_with_secret(bytes: &[u8], secret: &SecretKey) -> EnvelopeResult<Vec<u8>> {
+pub fn open_with_secret(bytes: &[u8], secret: &SecretKey) -> EnvelopeResult<Vec<u8>> {
     let (stanzas, header_len) = parse_header(bytes)?;
     let sk = secret.to_hpke_sk()?;
     for stanza in &stanzas {
@@ -465,7 +465,7 @@ pub(crate) fn open_with_secret(bytes: &[u8], secret: &SecretKey) -> EnvelopeResu
 }
 
 /// Opens the container with the passphrase (the scrypt stanza).
-pub(crate) fn open_with_passphrase(bytes: &[u8], passphrase: &str) -> EnvelopeResult<Vec<u8>> {
+pub fn open_with_passphrase(bytes: &[u8], passphrase: &str) -> EnvelopeResult<Vec<u8>> {
     let (stanzas, header_len) = parse_header(bytes)?;
     for stanza in &stanzas {
         let StanzaBody::Passphrase {
@@ -662,7 +662,7 @@ mod tests {
         b[last] ^= 0xff;
         assert!(open_with_secret(&b, &sk).is_err());
         // Magic tamper: version confusion must parse-fail, not crypto-fail.
-        let mut c = container.clone();
+        let mut c = container;
         c[6] = b'2';
         assert!(matches!(
             open_with_secret(&c, &sk).unwrap_err(),

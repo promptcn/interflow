@@ -216,7 +216,7 @@ struct Site {
 async fn attempt_site(site: Site) -> bool {
     let root = site.root.display().to_string();
     let pack = site.pack.display().to_string();
-    let target = site.root.join("packs/hub-promptcn");
+    let target = site.root.join("realms/promptcn-mesh/packs/hub-promptcn");
 
     // First install, then process lifetime A: two records.
     run_ok(&["node", "install", "--pack", &pack, "--root", &root]);

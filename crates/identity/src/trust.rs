@@ -1,6 +1,7 @@
 //! Trust Bundles: versioned, exportable collections of *public* verification
 //! material — issuer certificates, the policy verifying key, and (future)
-//! CRL references. No private material ever enters a Trust Bundle.
+//! CRL references.
+//!
 
 use crate::{Error, Result};
 use interflow_contract::Generation;

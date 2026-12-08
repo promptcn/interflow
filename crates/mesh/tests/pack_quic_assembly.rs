@@ -413,8 +413,20 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
     );
 
     // Publish generation 2 at the hub — the ONLY action; no file touches.
-    let policy_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
-    let (bytes_v2, sig_v2) = policy_v2.signed(&issuer.policy_signer().unwrap()).unwrap();
+    // Each workspace's slice rides its own channel; the realm-wide document
+    // rides the control plane for the hub's admission table.
+    let policy_v2_alpha =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "alpha", 2);
+    let (bytes_v2_alpha, sig_v2_alpha) = policy_v2_alpha
+        .signed(&issuer.policy_signer().unwrap())
+        .unwrap();
+    let policy_v2_beta =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "beta", 2);
+    let (bytes_v2_beta, sig_v2_beta) = policy_v2_beta
+        .signed(&issuer.policy_signer().unwrap())
+        .unwrap();
+    let realm_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+    let (realm_bytes_v2, realm_sig_v2) = realm_v2.signed(&issuer.policy_signer().unwrap()).unwrap();
     let creds_dir = dir.path().join("publish-creds");
     std::fs::create_dir_all(&creds_dir).unwrap();
     let ttl = interflow_identity::issuance::LeafTtl::new(time::Duration::hours(1));
@@ -429,13 +441,34 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
     std::fs::write(&ca, issuer.realm_issuer().unwrap().cert_pem()).unwrap();
     std::fs::write(&cert, &material.chain_pem).unwrap();
     std::fs::write(&key, &material.key_pem).unwrap();
+    for (workspace, bytes, signature) in [
+        ("alpha", &bytes_v2_alpha, &sig_v2_alpha),
+        ("beta", &bytes_v2_beta, &sig_v2_beta),
+    ] {
+        let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
+            &format!("127.0.0.1:{hub_port}"),
+            &ca,
+            &cert,
+            &key,
+            bytes,
+            signature,
+            workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            interflow_mesh::hub::policy::PublishOutcome::Published { generation: 2 },
+            "workspace {workspace} slice"
+        );
+    }
     let outcome = interflow_mesh::hub::policy::publish_policy(
         &format!("127.0.0.1:{hub_port}"),
         &ca,
         &cert,
         &key,
-        &bytes_v2,
-        &sig_v2,
+        &realm_bytes_v2,
+        &realm_sig_v2,
     )
     .await
     .unwrap();
@@ -532,7 +565,8 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
     // the hub is still at 2). The node must KEEP its watermark (the
     // anti-rollback contract holds over QUIC) while the telemetry exposes
     // the deadlock: seen=5, hub_generation=2.
-    let policy_v5 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 5);
+    let policy_v5 =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "alpha", 5);
     let (bytes_v5, sig_v5) = policy_v5.signed(&issuer.policy_signer().unwrap()).unwrap();
     std::fs::write(pack_dir_a.join("state/policy/policy.toml"), &bytes_v5).unwrap();
     std::fs::write(pack_dir_a.join("state/policy/policy.sig"), &sig_v5).unwrap();
@@ -613,8 +647,15 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
         )
         .await
         .unwrap();
-        if watermarks.floor == 5 {
-            break watermarks.serving;
+        if watermarks
+            .workspaces
+            .get("alpha")
+            .is_some_and(|workspace| workspace.floor == 5)
+        {
+            break watermarks
+                .workspaces
+                .get("alpha")
+                .and_then(|workspace| workspace.serving);
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -627,15 +668,17 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
         Some(2),
         "the absorbed floor must not mask what the hub actually serves"
     );
-    let policy_v3 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 3);
+    let policy_v3 =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "alpha", 3);
     let (bytes_v3, sig_v3) = policy_v3.signed(&issuer.policy_signer().unwrap()).unwrap();
-    let outcome = interflow_mesh::hub::policy::publish_policy(
+    let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
         &format!("127.0.0.1:{hub_port}"),
         &ca,
         &cert,
         &key,
         &bytes_v3,
         &sig_v3,
+        "alpha",
     )
     .await
     .unwrap();
@@ -646,15 +689,17 @@ async fn hub_published_policy_reaches_quic_agents_over_the_control_plane() {
         },
         "a publish below the absorbed watermark must be arbitrated away"
     );
-    let policy_v6 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 6);
+    let policy_v6 =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "alpha", 6);
     let (bytes_v6, sig_v6) = policy_v6.signed(&issuer.policy_signer().unwrap()).unwrap();
-    let outcome = interflow_mesh::hub::policy::publish_policy(
+    let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
         &format!("127.0.0.1:{hub_port}"),
         &ca,
         &cert,
         &key,
         &bytes_v6,
         &sig_v6,
+        "alpha",
     )
     .await
     .unwrap();

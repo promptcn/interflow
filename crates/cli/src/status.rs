@@ -21,7 +21,7 @@
 use clap::Subcommand;
 use interflow_cli::outln;
 use interflow_mesh::hub::snapshot::{
-    FLEET_SNAPSHOT_FORMAT_VERSION, FleetSnapshotDoc, ServingSource, SnapshotTransport,
+    FLEET_SNAPSHOT_SCHEMA_VERSION, FleetSnapshotDoc, ServingSource, SnapshotTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -196,7 +196,8 @@ async fn run_snapshot(
             std::fs::write(path, format!("{json}\n"))?;
             outln!("✔ snapshot written: {}", path.display());
             outln!(
-                "  format epoch {} · {} leg(s)",
+                "  snapshot schema {} · hub format epoch {} · {} leg(s)",
+                file.snapshot.snapshot_schema,
                 file.snapshot.format_version,
                 file.snapshot.agents.len()
             );
@@ -222,7 +223,16 @@ fn run_diff(old: &Path, new: &Path, json: bool) -> interflow_core::error::Result
     Ok(())
 }
 
-fn load_snapshot_file(path: &Path) -> interflow_core::error::Result<SnapshotFile> {
+/// Loads a persisted capture — the one reader `status diff` and
+/// `doctor link --upgrade-check --baseline` share.
+///
+/// The file is an observation record on the operator's machine, so its
+/// compatibility is the snapshot's own schema counter, not the pack format
+/// epoch: a capture taken before an epoch upgrade still reads (older
+/// schemas normalize through serde defaults). A file written by a newer
+/// snapshot schema than this CLI understands is refused by name rather than
+/// misread.
+pub fn load_snapshot_file(path: &Path) -> interflow_core::error::Result<SnapshotFile> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         interflow_core::error::InterflowError::config(format!(
             "read snapshot {}: {}",
@@ -237,13 +247,13 @@ fn load_snapshot_file(path: &Path) -> interflow_core::error::Result<SnapshotFile
             path.display()
         ))
     })?;
-    if file.snapshot.format_version != FLEET_SNAPSHOT_FORMAT_VERSION {
+    if !file.snapshot.schema_is_readable() {
         return Err(interflow_core::error::InterflowError::config(format!(
-            "snapshot {} carries format epoch {} — this CLI reads {}; the file and the CLI \
-             come from different format epochs",
+            "snapshot {} carries snapshot schema {} — newer than this CLI's {}; \
+             upgrade the CLI or capture it with a matching binary",
             path.display(),
-            file.snapshot.format_version,
-            FLEET_SNAPSHOT_FORMAT_VERSION
+            file.snapshot.snapshot_schema,
+            FLEET_SNAPSHOT_SCHEMA_VERSION
         )));
     }
     Ok(file)
@@ -948,6 +958,7 @@ mod tests {
     ) -> FleetSnapshotDoc {
         FleetSnapshotDoc {
             format_version: 1,
+            snapshot_schema: FLEET_SNAPSHOT_SCHEMA_VERSION,
             hub: interflow_mesh::hub::snapshot::FleetSnapshotHub {
                 crl_last_success_unix: None,
                 crl_failures_total: None,
@@ -1209,5 +1220,55 @@ mod tests {
                 candidates: vec!["main/lan-a".to_owned(), "other/lan-a".to_owned()]
             }
         );
+    }
+
+    /// A capture written before the snapshot schema counter existed (and
+    /// under an older pack epoch) still loads and diffs: the observation
+    /// record's compatibility is its own schema, not the pack epoch.
+    #[test]
+    fn legacy_snapshot_file_loads_across_epochs() {
+        let d = doc(
+            15,
+            vec![leg("main/lan-a", true, Some("2026-12-01_abc1234"), "aa")],
+        );
+        let mut value = serde_json::to_value(SnapshotFile {
+            snapshot: d,
+            cli_build: "0.13.0 (2026-12-01_971381d)".to_owned(),
+            hub_endpoint: "https://hub.test:7443".to_owned(),
+        })
+        .unwrap();
+        let snapshot = value["snapshot"].as_object_mut().unwrap();
+        snapshot.remove("snapshot_schema");
+        snapshot["format_version"] = serde_json::json!(3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baseline.json");
+        std::fs::write(&path, value.to_string()).unwrap();
+
+        let file = load_snapshot_file(&path).unwrap();
+        assert_eq!(file.snapshot.snapshot_schema, 0);
+        let diff = compare(&file.snapshot, &file.snapshot);
+        assert_eq!(diff.agents.len(), 1, "the diff core consumes it normally");
+    }
+
+    /// A file written by a newer snapshot schema is refused by name — never
+    /// guessed at.
+    #[test]
+    fn newer_snapshot_schema_is_refused_by_name() {
+        let mut value = serde_json::to_value(SnapshotFile {
+            snapshot: doc(15, vec![]),
+            cli_build: "x".to_owned(),
+            hub_endpoint: "y".to_owned(),
+        })
+        .unwrap();
+        value["snapshot"]["snapshot_schema"] = serde_json::json!(FLEET_SNAPSHOT_SCHEMA_VERSION + 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.json");
+        std::fs::write(&path, value.to_string()).unwrap();
+
+        let err = load_snapshot_file(&path).unwrap_err().to_string();
+        assert!(err.contains("snapshot schema"), "{err}");
+        assert!(err.contains("newer than this CLI"), "{err}");
     }
 }

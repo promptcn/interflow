@@ -283,7 +283,7 @@ guard_gate_tag() {
             fi
             rc=0
             _guard_grep_tag "$mnt/$inner" "$expected" "$file" installer || rc=$?
-            hdiutil detach "$mnt" >/dev/null 2>&1 || true
+            hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
             rm -rf "$tmp"
             return "$rc"
             ;;
@@ -292,6 +292,104 @@ guard_gate_tag() {
             return 1
             ;;
     esac
+}
+
+# macOS DMG bundle integrity gate (signature + executable roster): proves that
+# the `.app` inside the DMG is properly whole-bundle signed (binding Info.plist
+# and CodeResources, never bare linker-signed) and carries ONLY the expected
+# main executable under Contents/MacOS/ (no stray dev helpers such as
+# export-bindings). Works identically for ad-hoc ("-") and Developer ID
+# signatures, and runs both in local `scripts/build-dmg.sh` and in CI
+# `.github/workflows/release.yml` (staging rehearsals and release tags).
+guard_gate_macos_dmg() {
+    local file="$1" expected_id="$2" expected_bin="$3"
+    if [ -z "$file" ] || [ -z "$expected_id" ] || [ -z "$expected_bin" ]; then
+        echo "build-guard: guard_gate_macos_dmg requires <dmg> <expected-bundle-id> <expected-bin>." >&2
+        return 1
+    fi
+    if [ ! -f "$file" ]; then
+        echo "build-guard: macos-dmg gate: image not found: $file" >&2
+        return 1
+    fi
+    if ! command -v hdiutil >/dev/null 2>&1 || ! command -v codesign >/dev/null 2>&1; then
+        echo "build-guard: macos-dmg gate requires macOS hdiutil and codesign." >&2
+        return 1
+    fi
+
+    local tmp mnt rc=0 app="" app_count=0 entry
+    tmp="$(mktemp -d)"
+    mnt="$tmp/mnt"
+    mkdir -p "$mnt"
+    if ! hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$file" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        echo "build-guard: macos-dmg gate cannot attach: $file" >&2
+        return 1
+    fi
+
+    for entry in "$mnt"/*.app; do
+        [ -d "$entry" ] || continue
+        app_count=$((app_count + 1))
+        app="$entry"
+    done
+    if [ "$app_count" -ne 1 ]; then
+        echo "build-guard: macos-dmg gate: expected exactly 1 .app at DMG root, found $app_count: $file" >&2
+        rc=1
+    fi
+
+    if [ "$rc" -eq 0 ]; then
+        local macos_dir="$app/Contents/MacOS" actual_bins=""
+        if [ ! -d "$macos_dir" ]; then
+            echo "build-guard: macos-dmg gate: missing Contents/MacOS directory in $(basename "$app")" >&2
+            rc=1
+        else
+            actual_bins="$(find "$macos_dir" -maxdepth 1 -mindepth 1 -exec basename {} \; | sort | tr '\n' ' ' | sed 's/ $//')"
+            if [ "$actual_bins" != "$expected_bin" ]; then
+                echo "build-guard: macos-dmg gate: Contents/MacOS must contain only '$expected_bin', found [$actual_bins]: $file" >&2
+                rc=1
+            fi
+        fi
+    fi
+
+    local verify_out="" detail_out="" actual_id="" flags_line=""
+    if [ "$rc" -eq 0 ]; then
+        if ! verify_out="$(codesign --verify --deep --strict --verbose=2 "$app" 2>&1)"; then
+            echo "build-guard: macos-dmg gate: codesign --verify failed on $(basename "$app"): $verify_out" >&2
+            rc=1
+        fi
+    fi
+
+    if [ "$rc" -eq 0 ]; then
+        if ! detail_out="$(codesign -dvvv "$app" 2>&1)"; then
+            echo "build-guard: macos-dmg gate: codesign -dvvv failed on $(basename "$app"): $detail_out" >&2
+            rc=1
+        else
+            flags_line="$(printf '%s\n' "$detail_out" | grep -m1 '^CodeDirectory ' || true)"
+            actual_id="$(printf '%s\n' "$detail_out" | sed -n 's/^Identifier=//p' | head -1)"
+            if [ -z "$flags_line" ] || printf '%s\n' "$flags_line" | grep -q 'linker-signed'; then
+                echo "build-guard: macos-dmg gate: bundle retains linker-signed CodeDirectory ($flags_line): $file" >&2
+                rc=1
+            fi
+            if [ "$actual_id" != "$expected_id" ]; then
+                echo "build-guard: macos-dmg gate: bundle Identifier mismatch (expected '$expected_id', found '${actual_id:-none}'): $file" >&2
+                rc=1
+            fi
+            if ! printf '%s\n' "$detail_out" | grep -qE '^Info\.plist entries=[0-9]+'; then
+                echo "build-guard: macos-dmg gate: Info.plist is not bound in bundle signature: $file" >&2
+                rc=1
+            fi
+            if ! printf '%s\n' "$detail_out" | grep -qE '^Sealed Resources version='; then
+                echo "build-guard: macos-dmg gate: bundle has no Sealed Resources: $file" >&2
+                rc=1
+            fi
+        fi
+    fi
+
+    hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+    rm -rf "$tmp"
+    if [ "$rc" -eq 0 ]; then
+        echo "build-guard: macos-dmg gate passed: $(basename "$file") ($(basename "$app"), id=$actual_id, bin=$expected_bin)" >&2
+    fi
+    return "$rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -595,6 +693,95 @@ _guard_selftest() {
         echo "  SKIPPED: no hdiutil on PATH (exercised by every real build-dmg.sh run on macOS)"
     fi
 
+    echo "self-test: macos-dmg signature & executable roster gate (pass / unsealed / tampered / extra-bin / wrong-id)"
+    if command -v hdiutil >/dev/null 2>&1 && command -v codesign >/dev/null 2>&1; then
+        (
+            sig_tmp="$(mktemp -d)"
+            trap 'rm -rf "$sig_tmp"' EXIT
+
+            _mk_app() {
+                local stage="$1" bundle_id="$2"
+                local app="$stage/Interflow.app"
+                mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+                cp /usr/bin/true "$app/Contents/MacOS/interflow-gui"
+                chmod 755 "$app/Contents/MacOS/interflow-gui"
+                printf 'fake-icns-payload\n' > "$app/Contents/Resources/icon.icns"
+                cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>interflow-gui</string>
+	<key>CFBundleIdentifier</key>
+	<string>${bundle_id}</string>
+	<key>CFBundleName</key>
+	<string>Interflow</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.13.0</string>
+</dict>
+</plist>
+PLIST
+            }
+
+            _pack_dmg() {
+                hdiutil create -volname Interflow -srcfolder "$1" -ov -format UDZO "$2" >/dev/null 2>&1
+            }
+
+            # 1. Pass: whole-bundle ad-hoc signed, single binary, expected identifier
+            _mk_app "$sig_tmp/stage-ok" com.interflow.app
+            codesign --force -s - "$sig_tmp/stage-ok/Interflow.app/Contents/MacOS/interflow-gui" >/dev/null 2>&1
+            codesign --force -s - "$sig_tmp/stage-ok/Interflow.app" >/dev/null 2>&1
+            _pack_dmg "$sig_tmp/stage-ok" "$sig_tmp/ok.dmg"
+
+            # 2. Fail: binary signed standalone OUTSIDE the bundle, then copied in
+            # without whole-bundle signing (mirrors cargo linker-signed + skipped
+            # tauri-bundler signing: Info.plist=not bound, Sealed Resources=none)
+            _mk_app "$sig_tmp/stage-unsealed" com.interflow.app
+            cp /usr/bin/true "$sig_tmp/standalone-bin"
+            chmod 755 "$sig_tmp/standalone-bin"
+            codesign --force -s - "$sig_tmp/standalone-bin" >/dev/null 2>&1
+            cp "$sig_tmp/standalone-bin" "$sig_tmp/stage-unsealed/Interflow.app/Contents/MacOS/interflow-gui"
+            _pack_dmg "$sig_tmp/stage-unsealed" "$sig_tmp/unsealed.dmg"
+
+            # 3. Fail: sealed resource modified after signing
+            _mk_app "$sig_tmp/stage-tampered" com.interflow.app
+            codesign --force -s - "$sig_tmp/stage-tampered/Interflow.app/Contents/MacOS/interflow-gui" >/dev/null 2>&1
+            codesign --force -s - "$sig_tmp/stage-tampered/Interflow.app" >/dev/null 2>&1
+            printf 'tamper\n' >> "$sig_tmp/stage-tampered/Interflow.app/Contents/Resources/icon.icns"
+            _pack_dmg "$sig_tmp/stage-tampered" "$sig_tmp/tampered.dmg"
+
+            # 4. Fail: stray helper binary under Contents/MacOS/ (export-bindings regression)
+            _mk_app "$sig_tmp/stage-extra" com.interflow.app
+            cp /usr/bin/true "$sig_tmp/stage-extra/Interflow.app/Contents/MacOS/export-bindings"
+            chmod 755 "$sig_tmp/stage-extra/Interflow.app/Contents/MacOS/export-bindings"
+            codesign --force -s - "$sig_tmp/stage-extra/Interflow.app/Contents/MacOS/interflow-gui" >/dev/null 2>&1
+            codesign --force -s - "$sig_tmp/stage-extra/Interflow.app/Contents/MacOS/export-bindings" >/dev/null 2>&1
+            codesign --force -s - "$sig_tmp/stage-extra/Interflow.app" >/dev/null 2>&1
+            _pack_dmg "$sig_tmp/stage-extra" "$sig_tmp/extra.dmg"
+
+            # 5. Fail: wrong CFBundleIdentifier
+            _mk_app "$sig_tmp/stage-wrongid" com.wrong.app
+            codesign --force -s - "$sig_tmp/stage-wrongid/Interflow.app/Contents/MacOS/interflow-gui" >/dev/null 2>&1
+            codesign --force -s - "$sig_tmp/stage-wrongid/Interflow.app" >/dev/null 2>&1
+            _pack_dmg "$sig_tmp/stage-wrongid" "$sig_tmp/wrongid.dmg"
+
+            guard_gate_macos_dmg "$sig_tmp/ok.dmg" com.interflow.app interflow-gui \
+                && ! guard_gate_macos_dmg "$sig_tmp/unsealed.dmg" com.interflow.app interflow-gui 2>"$sig_tmp/unsealed.err" \
+                && grep -q "codesign --verify failed" "$sig_tmp/unsealed.err" \
+                && ! guard_gate_macos_dmg "$sig_tmp/tampered.dmg" com.interflow.app interflow-gui 2>"$sig_tmp/tampered.err" \
+                && grep -q "codesign --verify failed" "$sig_tmp/tampered.err" \
+                && ! guard_gate_macos_dmg "$sig_tmp/extra.dmg" com.interflow.app interflow-gui 2>"$sig_tmp/extra.err" \
+                && grep -q "Contents/MacOS must contain only" "$sig_tmp/extra.err" \
+                && ! guard_gate_macos_dmg "$sig_tmp/wrongid.dmg" com.interflow.app interflow-gui 2>"$sig_tmp/wrongid.err" \
+                && grep -q "Identifier mismatch" "$sig_tmp/wrongid.err"
+        ) || failures=$((failures + 1))
+    else
+        echo "  SKIPPED: hdiutil/codesign not on PATH (exercised on macOS locally and in release.yml)"
+    fi
+
     echo "self-test: ship refuses missing source, gates + records the real one"
     (
         cd "$tmp" || exit 1
@@ -658,7 +845,14 @@ PY
     return 0
 }
 
-if [ "${1:-}" = "--self-test" ]; then
-    _guard_selftest
-    exit $?
-fi
+case "${1:-}" in
+    --self-test)
+        _guard_selftest
+        exit $?
+        ;;
+    --verify-macos-dmg)
+        shift
+        guard_gate_macos_dmg "$@"
+        exit $?
+        ;;
+esac

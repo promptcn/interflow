@@ -164,10 +164,11 @@ async fn boot_site_after_two_applies() -> (
 }
 
 /// Bookkeeping gen 2 + a hub reinstalled from the gen-1 pack (floor 1) +
-/// an UNCHANGED manifest → the watermark-aware gate re-publishes
-/// generation 3 instead of "nothing to do" (which would leave every
-/// gen-2 node frozen above the hub's lineage, the inverted-watermark WARN
-/// with no CLI able to act on it).
+/// an UNCHANGED manifest → the watermark-aware gate re-publishes the same
+/// generation 2 instead of "nothing to do" (which would leave every gen-2
+/// node frozen above the hub's lineage, the inverted-watermark WARN with no
+/// CLI able to act on it). Re-publishing the recorded generation is enough:
+/// the artifacts already carry it, and agents that hold it see no churn.
 ///
 /// Multi-thread runtime: the test blocks on the CLI subprocess while the
 /// in-process hub must keep serving the CLI's control-plane dials — a
@@ -178,8 +179,9 @@ async fn hub_reinstall_below_bookkeeping_republishes_unchanged_manifest() {
     let (hub_port, env, v2, shutdown, hub_task) = boot_site_after_two_applies().await;
 
     // The UNCHANGED manifest: digest match, but the hub floor (1) has
-    // fallen behind the bookkeeping (2) → re-publish at 3 repairs the
-    // hub's lineage.
+    // fallen behind the bookkeeping (2) → re-publishing the same
+    // generation 2 repairs the hub's lineage without re-signing anything
+    // (the artifacts already carry it).
     let third = env.apply(&v2);
     shutdown.cancel();
     let _ = hub_task.await;
@@ -199,25 +201,25 @@ async fn hub_reinstall_below_bookkeeping_republishes_unchanged_manifest() {
     );
     assert!(
         third.stdout.contains(&format!(
-            "published to hub 127.0.0.1:{hub_port} → generation 3"
+            "published to hub 127.0.0.1:{hub_port} → generation 2"
         )),
-        "the reconcile must publish generation 3 to the reinstalled hub: {}",
+        "the reconcile must re-publish generation 2 to the reinstalled hub: {}",
         third.stdout
     );
     assert!(
         std::fs::read_to_string(env.dir.join("dist/policy/policy.toml"))
             .unwrap()
-            .contains("generation = 3"),
-        "the reconcile bundle must be generation 3"
+            .contains("generation = 2"),
+        "the reconcile re-publishes the recorded generation"
     );
 }
 
 /// The 2026-10-07 blind-spot shape, end to end: the reinstalled hub's floor
-/// gets ABSORBED up to the issuer bookkeeping (an agent holding gen 2 pulls
-/// with `x-policy-seen=2` → the hub's `fetch_max` floor lands at 2) while
-/// the hub still SERVES its embedded generation 1. The pre-fix gate compared
-/// three numbers (bookkeeping = dist = floor = 2) and called it a no-op; the
-/// serving dimension must open the gate and re-publish generation 3.
+/// gets ABSORBED by an agent holding gen 2 (its `x-policy-seen=2` pull) while
+/// the hub still SERVES its embedded generation 1. Since format epoch 4 the
+/// absorption lands in the agent's workspace scope, so the REALM floor stays
+/// behind the bookkeeping — the gate must still open and re-publish the
+/// recorded generation 2 instead of calling it a no-op.
 #[tokio::test(flavor = "multi_thread")]
 async fn hub_floor_absorbed_but_serving_behind_still_republishes() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -267,7 +269,7 @@ async fn hub_floor_absorbed_but_serving_behind_still_republishes() {
 
     // The UNCHANGED manifest: floor now AGREES with the bookkeeping (2 ==
     // 2, absorbed) — only the serving dimension (hub serves 1 < 2) exposes
-    // the split. The gate must open and re-publish 3.
+    // the split. The gate must open and re-publish the same generation 2.
     let third = env.apply(&v2);
     shutdown.cancel();
     let _ = hub_task.await;
@@ -278,22 +280,28 @@ async fn hub_floor_absorbed_but_serving_behind_still_republishes() {
         third.stdout,
         third.stderr
     );
+    // Since format epoch 4 the agent's absorbed watermark lands in its
+    // WORKSPACE scope, leaving the realm document's floor behind — still a
+    // divergence the gate must open on (the serving-behind branch itself is
+    // locked by `no_op_gate_verdict_covers_every_watermark_shape`).
     assert!(
-        third.stdout.contains("SERVING generation 1"),
-        "the gate must name the serving divergence: {}",
+        third
+            .stdout
+            .contains("hub floor 1 is behind the issuer bookkeeping 2"),
+        "the gate must name the realm-floor divergence: {}",
         third.stdout
     );
     assert!(
         third.stdout.contains(&format!(
-            "published to hub 127.0.0.1:{hub_port} → generation 3"
+            "published to hub 127.0.0.1:{hub_port} → generation 2"
         )),
-        "the reconcile must publish generation 3 to the reinstalled hub: {}",
+        "the reconcile must re-publish generation 2 to the reinstalled hub: {}",
         third.stdout
     );
     assert!(
         std::fs::read_to_string(env.dir.join("dist/policy/policy.toml"))
             .unwrap()
-            .contains("generation = 3"),
-        "the reconcile bundle must be generation 3"
+            .contains("generation = 2"),
+        "the reconcile re-publishes the recorded generation"
     );
 }

@@ -8,7 +8,7 @@ use super::{
     IssuedPack, NodeConfig, NodeEdgeConfig, NodeMeshConfig, NodeService, PackKind, PackMetadata,
 };
 use crate::issuance::{IdentityMaterial, IssuerStore};
-use crate::policy::RuntimePolicy;
+use crate::policy::{PolicyBundle, PolicyGenerations};
 use crate::timestamp::{rfc3339, rfc3339_now};
 use crate::trust::TrustBundle;
 use crate::{Error, PrincipalKind, Result};
@@ -26,11 +26,28 @@ use std::path::Path;
 pub struct IngressCredentialPack;
 
 impl IngressCredentialPack {
+    /// Renders one ingress pack with a uniform policy generation.
     pub fn render(
         store: &IssuerStore,
         manifest: &crate::manifest::Manifest,
         node: &str,
         generation: Generation,
+        out: &Path,
+    ) -> Result<IssuedPack> {
+        let policies = PolicyBundle::signed(
+            manifest,
+            &PolicyGenerations::uniform(generation),
+            &store.policy_signer()?,
+        )?;
+        Self::render_with_policies(store, manifest, node, generation, &policies, out)
+    }
+
+    pub fn render_with_policies(
+        store: &IssuerStore,
+        manifest: &crate::manifest::Manifest,
+        node: &str,
+        generation: Generation,
+        policies: &PolicyBundle,
         out: &Path,
     ) -> Result<IssuedPack> {
         let ingress_cfg = manifest.ingress.get(node).ok_or_else(|| {
@@ -127,7 +144,7 @@ impl IngressCredentialPack {
                 created: rfc3339_now()?,
                 expires: rfc3339(expires)?,
                 control_endpoint: manifest.realm.control_endpoint.clone(),
-                leaf_ttl_secs: ttl.duration().whole_seconds().max(0) as u64,
+                leaf_ttl_secs: ttl.whole_seconds(),
                 identity_mode: manifest.identity.mode,
                 registrar_endpoint: if manifest.registrar.endpoint.is_empty() {
                     None
@@ -136,11 +153,14 @@ impl IngressCredentialPack {
                 },
                 rendered_by: interflow_buildinfo::VERSION_WITH_TAG.to_owned(),
             },
-            principals,
+            &principals,
             store,
-            manifest,
-            node_config,
+            &node_config,
             &trust_workspaces,
+            policies,
+            PolicyEmbed::Realm {
+                slices: &trust_workspaces,
+            },
         )
     }
 }
@@ -152,11 +172,28 @@ impl IngressCredentialPack {
 pub struct AgentCredentialPack;
 
 impl AgentCredentialPack {
+    /// Renders one agent pack with a uniform policy generation.
     pub fn render(
         store: &IssuerStore,
         manifest: &crate::manifest::Manifest,
         node: &str,
         generation: Generation,
+        out: &Path,
+    ) -> Result<IssuedPack> {
+        let policies = PolicyBundle::signed(
+            manifest,
+            &PolicyGenerations::uniform(generation),
+            &store.policy_signer()?,
+        )?;
+        Self::render_with_policies(store, manifest, node, generation, &policies, out)
+    }
+
+    pub fn render_with_policies(
+        store: &IssuerStore,
+        manifest: &crate::manifest::Manifest,
+        node: &str,
+        generation: Generation,
+        policies: &PolicyBundle,
         out: &Path,
     ) -> Result<IssuedPack> {
         let undeclared = || {
@@ -215,15 +252,13 @@ impl AgentCredentialPack {
             // hub).
             transport: agent_cfg
                 .transport
-                .map(|t| t.as_str().to_owned())
-                .unwrap_or_else(|| "h2".to_owned()),
-            mesh: match mesh_role {
-                // node.toml carries node-local dial info only; the rules
-                // ride the signed policy (RuntimePolicy mesh faces).
-                true => Some(NodeMeshConfig {
+                .map_or_else(|| "h2".to_owned(), |t| t.as_str().to_owned()),
+            mesh: if mesh_role {
+                Some(NodeMeshConfig {
                     hub_endpoint: hub_endpoint()?,
-                }),
-                false => None,
+                })
+            } else {
+                None
             },
             edge: None,
         };
@@ -248,7 +283,7 @@ impl AgentCredentialPack {
                 created: rfc3339_now()?,
                 expires: rfc3339(expires)?,
                 control_endpoint: dial_endpoint,
-                leaf_ttl_secs: ttl.duration().whole_seconds().max(0) as u64,
+                leaf_ttl_secs: ttl.whole_seconds(),
                 identity_mode: manifest.identity.mode,
                 registrar_endpoint: if manifest.registrar.endpoint.is_empty() {
                     None
@@ -257,27 +292,46 @@ impl AgentCredentialPack {
                 },
                 rendered_by: interflow_buildinfo::VERSION_WITH_TAG.to_owned(),
             },
-            principals,
+            &principals,
             store,
-            manifest,
-            node_config,
+            &node_config,
             &trust_workspaces,
+            policies,
+            PolicyEmbed::Slice(&agent_cfg.workspace),
         )
     }
 }
 
 /// Renders the site-to-site hub pack: the control-endpoint server identity
 /// (SAN = the hub's dial address) plus the realm-scoped hub client principal
-/// that authorizes the hub's registrar renewal traffic. The trust bundle
+/// that authorizes the hub's registrar renewal traffic.
+///
 /// carries every workspace the hub admits (its tenant trust table).
 pub struct HubCredentialPack;
 
 impl HubCredentialPack {
+    /// Renders one hub pack with a uniform policy generation.
     pub fn render(
         store: &IssuerStore,
         manifest: &crate::manifest::Manifest,
         node: &str,
         generation: Generation,
+        out: &Path,
+    ) -> Result<IssuedPack> {
+        let policies = PolicyBundle::signed(
+            manifest,
+            &PolicyGenerations::uniform(generation),
+            &store.policy_signer()?,
+        )?;
+        Self::render_with_policies(store, manifest, node, generation, &policies, out)
+    }
+
+    pub fn render_with_policies(
+        store: &IssuerStore,
+        manifest: &crate::manifest::Manifest,
+        node: &str,
+        generation: Generation,
+        policies: &PolicyBundle,
         out: &Path,
     ) -> Result<IssuedPack> {
         let hub_cfg = manifest.mesh.hub.get(node).ok_or_else(|| {
@@ -338,7 +392,7 @@ impl HubCredentialPack {
                 created: rfc3339_now()?,
                 expires: rfc3339(expires)?,
                 control_endpoint: hub_cfg.endpoint.clone(),
-                leaf_ttl_secs: ttl.duration().whole_seconds().max(0) as u64,
+                leaf_ttl_secs: ttl.whole_seconds(),
                 identity_mode: manifest.identity.mode,
                 registrar_endpoint: if manifest.registrar.endpoint.is_empty() {
                     None
@@ -347,20 +401,35 @@ impl HubCredentialPack {
                 },
                 rendered_by: interflow_buildinfo::VERSION_WITH_TAG.to_owned(),
             },
-            principals,
+            &principals,
             store,
-            manifest,
-            node_config,
+            &node_config,
             &trust_workspaces,
+            policies,
+            PolicyEmbed::Realm {
+                slices: &trust_workspaces,
+            },
         )
     }
+}
+
+/// What signed policy documents a pack embeds.
+#[derive(Clone, Copy)]
+enum PolicyEmbed<'a> {
+    /// An agent pack: only its workspace's slice, at the flat
+    /// `policy/policy.toml` path the agent loader reads.
+    Slice(&'a str),
+    /// A hub or ingress pack: the realm-wide document plus one slice per
+    /// workspace in the pack's tenant table (so it can serve before the
+    /// first publication).
+    Realm { slices: &'a [String] },
 }
 
 /// Whether the deployment's public leg sits behind a front proxy (nginx
 /// stream map / LB): `frontend-proxy` and `manual` topologies do, `acme`
 /// terminates TLS on the ingress itself. This is the one bit that decides
 /// every `[edge]` topology default below.
-fn fronted_topology(manifest: &crate::manifest::Manifest) -> bool {
+const fn fronted_topology(manifest: &crate::manifest::Manifest) -> bool {
     matches!(
         manifest.public_tls.mode,
         crate::manifest::PublicTlsMode::FrontendProxy | crate::manifest::PublicTlsMode::Manual
@@ -380,8 +449,7 @@ fn resolve_edge(
 ) -> NodeEdgeConfig {
     let pick = |slot: Option<&str>, fronted_value: &str, direct_value: &str| {
         let default = if fronted { fronted_value } else { direct_value };
-        slot.map(str::to_owned)
-            .unwrap_or_else(|| default.to_owned())
+        slot.map_or_else(|| default.to_owned(), str::to_owned)
     };
     NodeEdgeConfig {
         new_conn_rate_per_ip_per_minute: overrides
@@ -417,11 +485,12 @@ fn resolve_edge(
 fn render_pack(
     out: &Path,
     metadata: PackMetadata,
-    principals: BTreeMap<String, IdentityMaterial>,
+    principals: &BTreeMap<String, IdentityMaterial>,
     store: &IssuerStore,
-    manifest: &crate::manifest::Manifest,
-    node_config: NodeConfig,
+    node_config: &NodeConfig,
     trust_workspaces: &[String],
+    policies: &PolicyBundle,
+    embed: PolicyEmbed<'_>,
 ) -> Result<IssuedPack> {
     // Trust bundle: realm issuer + the workspace issuers this pack's role
     // needs to anchor (per-kind derivation — see the render functions).
@@ -438,8 +507,6 @@ fn render_pack(
     }
     let policy_key = hex::encode(store.policy_verifier()?.as_bytes());
     let trust = TrustBundle::build(&metadata.realm, metadata.generation, &policy_key, issuers)?;
-    let policy = RuntimePolicy::from_manifest(manifest, metadata.generation);
-    let (policy_bytes, signature) = policy.signed(&store.policy_signer()?)?;
 
     // Directory layout.
     let identity_dir = out.join("identity");
@@ -451,7 +518,7 @@ fn render_pack(
             source: e,
         })?;
     }
-    for (name, material) in &principals {
+    for (name, material) in principals {
         let stem = name.replace('/', "-");
         let cert_path = identity_dir.join(format!("{stem}.crt"));
         let key_path = identity_dir.join(format!("{stem}.key"));
@@ -469,20 +536,34 @@ fn render_pack(
         path: out.join("pack.toml").display().to_string(),
         source: e,
     })?;
-    let node_toml = toml::to_string_pretty(&node_config)
+    let node_toml = toml::to_string_pretty(node_config)
         .map_err(|e| Error::serialize("node.toml".to_string()).with_source(e))?;
     std::fs::write(out.join("node.toml"), node_toml).map_err(|e| Error::Io {
         path: out.join("node.toml").display().to_string(),
         source: e,
     })?;
-    std::fs::write(policy_dir.join("policy.toml"), &policy_bytes).map_err(|e| Error::Io {
-        path: policy_dir.join("policy.toml").display().to_string(),
-        source: e,
-    })?;
-    std::fs::write(policy_dir.join("policy.sig"), &signature).map_err(|e| Error::Io {
-        path: policy_dir.join("policy.sig").display().to_string(),
-        source: e,
-    })?;
+    match embed {
+        PolicyEmbed::Slice(workspace) => {
+            let slice = policies.slices.get(workspace).ok_or_else(|| {
+                Error::pack(format!(
+                    "policy bundle carries no slice for workspace {workspace:?}"
+                ))
+            })?;
+            slice.save_at(&policy_dir)?;
+        }
+        PolicyEmbed::Realm { slices } => {
+            policies.realm.save_at(&policy_dir)?;
+            let slices_dir = policy_dir.join("workspaces");
+            for workspace in slices {
+                let slice = policies.slices.get(workspace).ok_or_else(|| {
+                    Error::pack(format!(
+                        "policy bundle carries no slice for workspace {workspace:?}"
+                    ))
+                })?;
+                slice.save_at(&slices_dir.join(workspace))?;
+            }
+        }
+    }
     write_digests(out)?;
     Ok(IssuedPack {
         dir: out.to_owned(),
@@ -500,14 +581,17 @@ fn render_pack(
 pub fn write_digests(dir: &Path) -> Result<()> {
     let mut entries = collect_files(dir)?;
     entries.sort();
-    let mut sums = String::new();
-    for rel in entries {
-        let bytes = std::fs::read(dir.join(&rel)).map_err(|e| Error::Io {
-            path: dir.join(&rel).display().to_string(),
-            source: e,
-        })?;
-        sums.push_str(&format!("{}  {}\n", sha256_hex(&bytes), rel));
-    }
+    let lines = entries
+        .iter()
+        .map(|rel| -> Result<String> {
+            let bytes = std::fs::read(dir.join(rel)).map_err(|e| Error::Io {
+                path: dir.join(rel).display().to_string(),
+                source: e,
+            })?;
+            Ok(format!("{}  {rel}\n", sha256_hex(&bytes)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sums = lines.concat();
     let path = dir.join("SHA256SUMS");
     std::fs::write(&path, sums).map_err(|e| Error::Io {
         path: path.display().to_string(),

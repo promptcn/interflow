@@ -2704,11 +2704,11 @@ dependencies = [
 
 [[package]]
 name = "interflow-buildinfo"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "interflow-certs"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "der",
  "rcgen 0.14.8",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "clap",
  "criterion",
@@ -2761,11 +2761,11 @@ dependencies = [
 
 [[package]]
 name = "interflow-contract"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "interflow-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2811,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-expose"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-gui"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "dirs",
  "embed-resource",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-identity"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-mesh"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-registrar"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-renewal"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "humantime",
  "interflow-cli",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-testkit"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3048,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "interflow-util"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "hex",
  "http",
@@ -4154,9 +4154,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -5172,9 +5172,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

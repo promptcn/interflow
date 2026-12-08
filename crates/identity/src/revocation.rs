@@ -102,7 +102,8 @@ impl RevocationList {
     }
 }
 
-/// The RFC 5280 reason code a deny-list reason string signs as. Legacy
+/// The RFC 5280 reason code a deny-list reason string signs as.
+///
 /// free-text entries (`operator-requested` and friends) carry no RFC
 /// severity: `unspecified` is the honest code for them — never
 /// `remove_from_crl`, whose RFC meaning ("removed from a delta-CRL") is
@@ -190,6 +191,7 @@ pub fn cert_serial_hex(cert_pem: &str) -> Result<String> {
 
 /// The RFC 5280 `crl_number` a signed CRL PEM carries — the same monotonic
 /// counter every issuance site mints from [`RevocationList::next_crl_number`].
+///
 /// This is the read side for material already on disk (the issuer store's
 /// CRL files, a pack's embedded snapshot, a hub's live push lane):
 /// consumers compare numbers to read "no change" and to refuse rollbacks.
@@ -207,12 +209,13 @@ pub fn crl_number(crl_pem: &str) -> Result<u64> {
 }
 
 /// The canonical minimal-hex form of a certificate serial: numeric
-/// equality (what DER serial integers mean) — leading zero nybbles (and
-/// the DER sign byte, already absent from [`cert_serial_hex`] output but
-/// stripped defensively) do not change the number. The pre-parsed set from
-/// [`crl_revoked_serials`] and every membership lookup pass through this,
-/// making the O(1) query exactly equivalent to [`crl_revokes_serial`]'s
-/// BigUint comparison.
+/// equality (what DER serial integers mean).
+///
+/// Leading zero nybbles (and the DER sign byte, already absent from
+/// [`cert_serial_hex`] output but stripped defensively) do not change the
+/// number. The pre-parsed set from [`crl_revoked_serials`] and every
+/// membership lookup pass through this, making the O(1) query exactly
+/// equivalent to [`crl_revokes_serial`]'s BigUint comparison.
 pub fn normalize_serial_hex(serial_hex: &str) -> String {
     // A defensive sign-byte strip: an even-length hex string starting
     // "00" may be a sign-prefixed encoding of the shorter number.
@@ -242,8 +245,10 @@ pub fn normalize_serial_hex(serial_hex: &str) -> String {
 
 /// The full revoked-serial set of a CRL in PEM form, pre-parsed into
 /// normalized hex ([`normalize_serial_hex`]) — the reload-time material
-/// for O(1) membership queries (2026-11-04 audit §3.2: the old query path
-/// re-parsed the whole PEM per registration/poll).
+/// for O(1) membership queries.
+///
+/// 2026-11-04 audit §3.2: the old query path re-parsed the whole PEM per
+/// registration/poll.
 pub fn crl_revoked_serials(crl_pem: &str) -> Result<std::collections::HashSet<String>> {
     use x509_parser::pem::parse_x509_pem;
     use x509_parser::prelude::FromDer;
@@ -263,8 +268,9 @@ pub fn crl_revoked_serials(crl_pem: &str) -> Result<std::collections::HashSet<St
 
 /// Whether a CRL in PEM form revokes the given certificate serial (hex,
 /// same canonical form [`cert_serial_hex`] produces) — the pack-side
-/// consumption half of the deny-list pipeline (a node checks its own leaf
-/// against the CRL material it carries).
+/// consumption half of the deny-list pipeline.
+///
+/// A node checks its own leaf against the CRL material it carries.
 ///
 /// `Ok(None)` = the CRL parsed but the serial's issuer/scope could not be
 /// decided here — callers treat that as "cannot judge", never as "clean".
@@ -378,7 +384,7 @@ mod tests {
             x509_parser::revocation_list::CertificateRevocationList::from_der(&pem.contents)
                 .unwrap();
         assert_eq!(
-            parsed.crl_number().map(|n| n.to_string()),
+            parsed.crl_number().map(ToString::to_string),
             Some(list.next_crl_number.to_string()),
             "the CRL carries the monotonic counter"
         );
@@ -392,8 +398,7 @@ mod tests {
         assert_eq!(
             reasons.get("00:ff").copied().flatten(),
             Some(1),
-            "key-compromise → RFC reason 1 (KeyCompromise), got {:?}",
-            reasons
+            "key-compromise → RFC reason 1 (KeyCompromise), got {reasons:?}"
         );
         assert_eq!(
             reasons.get("00:ee").copied().flatten(),
@@ -409,8 +414,7 @@ mod tests {
             reasons.get("00:cc").copied().flatten(),
             None,
             "legacy free text → unspecified: rcgen omits the extension (the \
-             RFC-equivalent spelling) — never removeFromCrl (8), got {:?}",
-            reasons
+             RFC-equivalent spelling) — never removeFromCrl (8), got {reasons:?}"
         );
     }
 
@@ -436,9 +440,6 @@ mod tests {
     /// entry and the query.
     #[test]
     fn revoked_serial_set_matches_biguint_query() {
-        fn hex_of(bytes: &[u8]) -> String {
-            bytes.iter().map(|b| format!("{b:02x}")).collect()
-        }
         // Deterministic matrix over the tricky encodings; the property
         // form below generalizes it.
         let dir = tempfile::tempdir().unwrap();
@@ -481,7 +482,7 @@ mod tests {
         // number share one key.
         assert_eq!(normalize_serial_hex("00ff"), normalize_serial_hex("ff"));
         assert_eq!(normalize_serial_hex("00"), "00");
-        assert_eq!(hex_of(&[0xff]), "ff");
+        assert_eq!(hex::encode([0xff]), "ff");
     }
 
     use proptest::{prop_assert_eq, proptest};
@@ -512,7 +513,7 @@ mod tests {
 
             // Byte-align the query value, then pad with "00" pairs (the
             // DER sign-byte / leading-zero encodings).
-            let mut query = query_value.clone();
+            let mut query = query_value;
             if query.len() % 2 != 0 {
                 query.insert(0, '0');
             }

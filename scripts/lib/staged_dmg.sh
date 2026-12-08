@@ -13,6 +13,10 @@ staged_product_name() {
     node -p "require('./src-tauri/tauri.conf.json').productName"
 }
 
+staged_bundle_identifier() {
+    node -p "require('./src-tauri/tauri.conf.json').identifier"
+}
+
 staged_dmg_path() {
     local app_version product_name dmg_arch
     app_version="$(node -p "require('./package.json').version")"

@@ -1,0 +1,20 @@
+# rendered by interflow-cli 2026-12-08_8ae1023-dirty
+[Unit]
+Description=Interflow agent node alpha (realm promptcn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+TimeoutStartSec=30s
+ExecStart=/usr/local/bin/interflow-mesh agent --pack /srv/interflow/realms/promptcn/packs/agent-alpha
+Restart=always
+RestartSec=5
+User=interflow
+Group=interflow
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/interflow/realms/promptcn/packs/agent-alpha
+
+[Install]
+WantedBy=multi-user.target

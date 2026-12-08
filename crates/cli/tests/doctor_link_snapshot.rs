@@ -154,8 +154,8 @@ async fn snapshot_toolchain_reads_a_live_hub() {
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
     assert_eq!(
-        saved["snapshot"]["format_version"],
-        interflow_mesh::hub::snapshot::FLEET_SNAPSHOT_FORMAT_VERSION,
+        saved["snapshot"]["snapshot_schema"],
+        interflow_mesh::hub::snapshot::FLEET_SNAPSHOT_SCHEMA_VERSION,
         "{saved:?}"
     );
     assert!(

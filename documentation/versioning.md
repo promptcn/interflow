@@ -165,6 +165,18 @@ migration counter: it migrates on read.
 
 Current membership:
 
+- The fleet snapshot's `snapshot_schema` counter
+  (`crates/mesh/src/hub/snapshot.rs`, `FLEET_SNAPSHOT_SCHEMA_VERSION`). The
+  saved capture (`status snapshot --out`) is an observation record on the
+  operator's machine: a capture taken before a pack-epoch upgrade must stay
+  readable by `status diff` and `doctor link --upgrade-check --baseline`, so
+  the document's compatibility is its own schema counter, never the pack
+  `FORMAT_VERSION`. The counter also rides the `GET /snapshot` document so a
+  CLI never misreads a hub's shape, but that check is reader compatibility —
+  accept a schema at or below this build's, refuse newer — not the epoch's
+  peer admission, which the frame layer owns. A capture written before the
+  counter existed carries no field and reads as schema 0 (the schema-1
+  shape).
 - `backup.json`'s `version` field (`crates/identity/src/backup.rs`): v2 is
   the one and only shape — the `version` field is required and
   `backup_dir` is absolute (the v1 CWD-relative quirk retired with the

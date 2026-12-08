@@ -497,9 +497,8 @@ impl MountedDmg {
 
         // The bundle's MAIN executable is the GUI binary — the same name
         // the process checks (pgrep/pkill) key on, so one const governs
-        // both "what runs" and "what the gate reads". Helper executables
-        // beside it (the bindings exporter ships in the bundle too) are
-        // not the identity carrier.
+        // both "what runs" and "what the gate reads". Any older bundle that
+        // also carries helper executables beside it stays readable.
         let macos_dir = app_root.join("Contents/MacOS");
         let bin = macos_dir.join(GUI_BIN);
         if !bin.is_file() {

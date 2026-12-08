@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use interflow_cli::doctor_journal;
 use interflow_cli::outln;
 use interflow_cli::plan;
+use interflow_cli::realm;
 use interflow_cli::runtime;
 use interflow_identity::pack::CredentialPack;
 use interflow_identity::pack::sealed::{SealKey, install, seal};
@@ -38,6 +39,58 @@ enum SetupFace {
     Expose,
     /// Site-to-site relay (offline-tier starter).
     Mesh,
+}
+
+/// `interflow-cli realm …` subcommands.
+#[derive(Subcommand)]
+enum RealmCommand {
+    /// Provision a new realm in one command: deployment tree, manifest,
+    /// issuer store, automatic backups, CA/policy material and the
+    /// rendered dist tree (normally followed by `node install`).
+    Add(RealmAddArgs),
+}
+
+#[derive(clap::Args)]
+struct RealmAddArgs {
+    /// Realm id — also the deployment folder name.
+    realm: String,
+    /// Deployments root (default `~/interflow-deployments`).
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Product face the realm targets.
+    #[arg(long, value_enum, default_value_t = SetupFace::Expose)]
+    face: SetupFace,
+    #[arg(long, default_value = "relay.example.com")]
+    control_endpoint: String,
+    #[arg(long, default_value = "https://registrar.example.com")]
+    registrar_endpoint: String,
+    #[arg(long, default_value = "app.example.com")]
+    host: String,
+    #[arg(long, default_value = "desktop")]
+    agent: String,
+    #[arg(long, default_value = "asr")]
+    service: String,
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    service_address: String,
+    #[arg(long, default_value = "central")]
+    hub_name: String,
+    #[arg(long, default_value = "mesh.example.com:6666")]
+    hub_endpoint: String,
+    /// Only create the tree + manifest; skip the apply funnel.
+    #[arg(long)]
+    no_apply: bool,
+    /// Permit a listener address another sibling deployment already
+    /// declares (realms on different hosts share this machine's root).
+    #[arg(long)]
+    allow_address_reuse: bool,
+    #[arg(long)]
+    backup_dir: Option<PathBuf>,
+    #[arg(long)]
+    backup_recipient: Option<String>,
+    #[arg(long)]
+    backup_identity_out: Option<PathBuf>,
+    #[arg(long)]
+    no_issuer_backup: bool,
 }
 
 /// `interflow-cli audit …` subcommands.
@@ -91,6 +144,11 @@ enum Command {
         /// Output manifest path.
         #[arg(long, default_value = "interflow.toml")]
         out: PathBuf,
+    },
+    /// Provision and manage realms (one manifest + issuer store each).
+    Realm {
+        #[command(subcommand)]
+        command: RealmCommand,
     },
     /// Validate or apply a deployment manifest.
     Plan {
@@ -789,6 +847,38 @@ async fn main() -> interflow_core::error::Result<()> {
             }
             Ok(())
         }
+        Command::Realm { command } => match command {
+            RealmCommand::Add(args) => {
+                let opts = realm::RealmAdd {
+                    realm: args.realm,
+                    root: args.root.unwrap_or_else(realm::default_root),
+                    face: match args.face {
+                        SetupFace::Expose => realm::RealmFace::Expose,
+                        SetupFace::Mesh => realm::RealmFace::Mesh,
+                    },
+                    control_endpoint: args.control_endpoint,
+                    registrar_endpoint: args.registrar_endpoint,
+                    host: args.host,
+                    agent: args.agent,
+                    service: args.service,
+                    service_address: args.service_address,
+                    hub_name: args.hub_name,
+                    hub_endpoint: args.hub_endpoint,
+                    apply: !args.no_apply,
+                    allow_address_reuse: args.allow_address_reuse,
+                    backup: plan::BackupInitOptions {
+                        skip: args.no_issuer_backup,
+                        recipient: args.backup_recipient,
+                        backup_dir: args.backup_dir,
+                        identity_out: args.backup_identity_out,
+                    },
+                };
+                for line in realm::add(&opts).await? {
+                    outln!("{line}");
+                }
+                Ok(())
+            }
+        },
         Command::Plan { command } => match command {
             PlanCommand::Validate { manifest } => {
                 for line in plan::validate(&manifest)? {
@@ -1072,7 +1162,7 @@ async fn main() -> interflow_core::error::Result<()> {
                     } else {
                         root.join("systemd")
                     };
-                let findings = interflow_cli::host_reconcile::scan(&unit_dir, &root.join("packs"));
+                let findings = interflow_cli::host_reconcile::scan(&unit_dir, &root.join("realms"));
                 if !findings.is_empty() {
                     outln!("⚠ host reconciliation: leftovers remain:");
                     for finding in &findings {

@@ -173,6 +173,11 @@ pub enum AuditKind {
     PolicyPublished {
         /// The policy generation that was published.
         generation: u64,
+        /// The workspace whose slice was published; empty for the
+        /// realm-wide document. Additive: records written before format
+        /// epoch 4 carry no key and read as the realm-wide document.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        workspace: String,
     },
     /// A signed policy update was rejected at publication (bad signature /
     /// rollback / malformed).
@@ -1443,7 +1448,10 @@ mod biography_tests {
         };
         assert!(record_mentions_agent(&pause, "ws/node", None));
         // Unrelated kinds never leak in.
-        let published = AuditKind::PolicyPublished { generation: 5 };
+        let published = AuditKind::PolicyPublished {
+            generation: 5,
+            workspace: String::new(),
+        };
         assert!(!record_mentions_agent(&published, "ws/node", None));
     }
 

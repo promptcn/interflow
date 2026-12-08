@@ -24,7 +24,8 @@ pub enum SealKey {
 
 /// A freshly generated sealing passphrase: 18 random bytes as 24 base64url
 /// characters (144 bits) — at or above the strength of a human-chosen one,
-/// with none of the reuse habits. CLI `pack seal --generate-passphrase` and
+/// with none of the reuse habits.
+///
 /// the GUI issue wizard share this one source, so both surfaces seal with
 /// the same entropy.
 pub fn generate_passphrase() -> Result<String> {
@@ -67,13 +68,13 @@ pub fn seal(pack_dir: &Path, out_file: &Path, key: &SealKey) -> Result<()> {
             }
             let path = entry.path();
             if path.is_dir() {
-                builder
-                    .append_dir_all(&rel, &path)
-                    .map_err(|e| Error::pack(format!("pack tar entry {rel:?}")).with_source(e))?;
+                builder.append_dir_all(&rel, &path).map_err(|e| {
+                    Error::pack(format!("pack tar entry {}", rel.display())).with_source(e)
+                })?;
             } else {
-                builder
-                    .append_path_with_name(&path, &rel)
-                    .map_err(|e| Error::pack(format!("pack tar entry {rel:?}")).with_source(e))?;
+                builder.append_path_with_name(&path, &rel).map_err(|e| {
+                    Error::pack(format!("pack tar entry {}", rel.display())).with_source(e)
+                })?;
             }
         }
         builder
@@ -158,7 +159,11 @@ pub(super) fn tighten_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     for entry in entries {
         use std::os::unix::fs::PermissionsExt;
-        if !entry.is_dir && entry.rel.ends_with(".key") {
+        if !entry.is_dir
+            && Path::new(&entry.rel)
+                .extension()
+                .is_some_and(|ext| ext == "key")
+        {
             let path = dir.join(&entry.rel);
             let mut perms = std::fs::metadata(&path)
                 .map_err(|e| Error::Io {

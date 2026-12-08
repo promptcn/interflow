@@ -22,15 +22,26 @@ use std::path::Path;
 /// missing key means a truncated or forged document and must fail loudly.
 /// Unknown keys likewise fail loudly (`deny_unknown_fields`): a typo in a
 /// policy field must never pass verification against old semantics.
+///
+/// One shape carries two documents: the realm-wide document (`workspace =
+/// ""`) that the hub uses for admission, and one independently signed
+/// **slice** per workspace (`workspace = "<name>"`) that agents receive.
+/// Slices never carry another tenant's rows (see
+/// [`RuntimePolicy::from_manifest_slice`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimePolicy {
-    /// Rotation generation. The pack-embedded snapshot shares the pack's
-    /// generation at render time; after that the policy generation evolves
-    /// on its own (signed policy updates bump it without re-signing any
-    /// identity), and every node refuses a generation lower than the
-    /// highest it has applied.
+    /// Rotation generation of this document's lineage. A workspace slice and
+    /// the realm-wide document are independent lineages; a slice's
+    /// generation advances only when that slice's content changes. Every
+    /// node refuses a generation lower than the highest it has applied for
+    /// the scope it holds.
     pub generation: Generation,
+    /// `""` = realm-wide document; otherwise the slice's workspace. Every
+    /// consumer validates this against the scope it expected (pack
+    /// metadata, `state/policy` override, hub tenant), so a document cannot
+    /// be accepted into the wrong tenant by accident.
+    pub workspace: String,
     pub routes: Vec<PolicyRoute>,
     pub services: Vec<PolicyService>,
     /// The ingress nodes allowed to open workspace flows
@@ -74,7 +85,8 @@ pub struct PolicyRoute {
     pub service: String,
 }
 
-/// A declared service. The **id** is the only authorization fact; the
+/// A declared service.
+///
 /// optional `address` is the issuer-supplied **default dial target** — a
 /// convenience hint, never binding: the node's machine-local preference
 /// always wins (expose addresses are "where this machine's own traffic
@@ -104,7 +116,8 @@ pub struct IngressAuthorization {
 
 /// One authorized site-to-site stream: `source_agent` may ask
 /// `target_agent` to dial `remote_addr` (the target declares the matching
-/// egress rule, so both sides of the flow are signer-approved). Carries the
+/// egress rule, so both sides of the flow are signer-approved).
+///
 /// listen-side rule face: the serving agent binds `listen` under this
 /// `name` and applies `idle_timeout_secs` to the stream.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -127,9 +140,10 @@ pub struct PolicyMeshStream {
 
 /// One serve-side mesh rule as signed into the policy: the offer an agent
 /// makes to its peers — exactly one of `target_addr` (one concrete service)
-/// or `target_cidr` (an authorized range, any port inside it). The serving
-/// agent derives its engine egress rules and its egress allowlist from
-/// these entries.
+/// or `target_cidr` (an authorized range, any port inside it).
+///
+/// The serving agent derives its engine egress rules and its egress allowlist
+/// from these entries.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyMeshEgress {
@@ -158,12 +172,35 @@ impl PolicyMeshEgress {
 }
 
 impl RuntimePolicy {
-    /// Renders the policy for a manifest (derived — the manifest stays the
-    /// desired-state source of truth). Public: `plan apply`'s policy-update
-    /// path signs exactly this derivation.
+    /// Renders the realm-wide policy for a manifest (derived — the manifest
+    /// stays the desired-state source of truth). Public: `plan apply`'s
+    /// policy-update path signs exactly this derivation. The hub uses this
+    /// document for cross-workspace admission; agents never receive it.
     pub fn from_manifest(manifest: &crate::manifest::Manifest, generation: Generation) -> Self {
+        Self::from_manifest_slice(manifest, "", generation)
+    }
+
+    /// Renders one document: the realm-wide document when `workspace` is
+    /// empty, otherwise that workspace's signed slice.
+    ///
+    /// A slice is the projection an agent of that workspace needs and
+    /// nothing else:
+    /// - a mesh row is included only when this workspace is its **source**
+    ///   (the target's needs are its own `mesh_egress` offer; copying the
+    ///   row into the target's slice would reveal the source tenant's
+    ///   agent, listen address and rule name);
+    /// - the roster drops hub rows and every other tenant's nodes.
+    pub fn from_manifest_slice(
+        manifest: &crate::manifest::Manifest,
+        workspace: &str,
+        generation: Generation,
+    ) -> Self {
+        let in_scope = |row_workspace: &str| workspace.is_empty() || row_workspace == workspace;
         let mut services = Vec::new();
         for (agent, config) in &manifest.agent {
+            if !in_scope(&config.workspace) {
+                continue;
+            }
             for service in &config.services {
                 services.push(PolicyService {
                     workspace: config.workspace.clone(),
@@ -182,9 +219,12 @@ impl RuntimePolicy {
         });
         let mut authorizations = Vec::new();
         for (ingress, config) in &manifest.ingress {
-            for workspace in &config.workspaces {
+            for served in &config.workspaces {
+                if !in_scope(served) {
+                    continue;
+                }
                 authorizations.push(IngressAuthorization {
-                    workspace: workspace.clone(),
+                    workspace: served.clone(),
                     ingress: ingress.clone(),
                 });
             }
@@ -192,6 +232,9 @@ impl RuntimePolicy {
         authorizations.sort();
         let mut mesh = Vec::new();
         for (agent, config) in &manifest.agent {
+            if !in_scope(&config.workspace) {
+                continue;
+            }
             for rule in &config.mesh_ingress {
                 let Some(target) = manifest.agent.get(&rule.target_agent) else {
                     continue; // manifest validation already rejects this
@@ -212,6 +255,9 @@ impl RuntimePolicy {
         mesh.sort();
         let mut mesh_egress = Vec::new();
         for (agent, config) in &manifest.agent {
+            if !in_scope(&config.workspace) {
+                continue;
+            }
             for rule in &config.mesh_egress {
                 mesh_egress.push(PolicyMeshEgress {
                     workspace: config.workspace.clone(),
@@ -226,30 +272,48 @@ impl RuntimePolicy {
         }
         mesh_egress.sort();
         let mut nodes = Vec::new();
-        for ingress in manifest.ingress.keys() {
+        for (ingress, config) in &manifest.ingress {
+            if !workspace.is_empty() && !config.workspaces.iter().any(|served| served == workspace)
+            {
+                continue;
+            }
             nodes.push(PolicyNode {
                 kind: "ingress".to_owned(),
                 node: ingress.clone(),
             });
         }
-        for agent in manifest.agent.keys() {
+        for (agent, config) in &manifest.agent {
+            if !in_scope(&config.workspace) {
+                continue;
+            }
             nodes.push(PolicyNode {
                 kind: "agent".to_owned(),
                 node: agent.clone(),
             });
         }
-        for hub in manifest.mesh.hub.keys() {
-            nodes.push(PolicyNode {
-                kind: "hub".to_owned(),
-                node: hub.clone(),
-            });
+        // Hubs are realm infrastructure: only the realm-wide document lists
+        // them. A tenant slice never learns the fleet's hub names.
+        if workspace.is_empty() {
+            for hub in manifest.mesh.hub.keys() {
+                nodes.push(PolicyNode {
+                    kind: "hub".to_owned(),
+                    node: hub.clone(),
+                });
+            }
         }
         nodes.sort();
         Self {
             generation,
+            workspace: workspace.to_owned(),
             routes: manifest
                 .route
                 .iter()
+                .filter(|r| {
+                    workspace.is_empty()
+                        || r.service
+                            .split_once('/')
+                            .is_some_and(|(route_workspace, _)| route_workspace == workspace)
+                })
                 .map(|r| PolicyRoute {
                     host: r.host.clone(),
                     service: r.service.clone(),
@@ -266,7 +330,7 @@ impl RuntimePolicy {
     /// Canonical TOML bytes — the exact bytes that are signed.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         toml::to_string_pretty(self)
-            .map(|s| s.into_bytes())
+            .map(std::string::String::into_bytes)
             .map_err(|e| Error::serialize("runtime policy".to_string()).with_source(e))
     }
 
@@ -283,6 +347,34 @@ impl RuntimePolicy {
     pub fn digest(&self) -> Result<String> {
         let bytes = self.to_bytes()?;
         Ok(format!("sha256:{}", sha256_hex(&bytes)))
+    }
+
+    /// Digest of the document's **content**, independent of its generation.
+    ///
+    /// `plan apply` compares this against the highest-generation artifact
+    /// of the same scope to decide whether a slice needs a new generation:
+    /// the generation itself must not make identical content look changed.
+    pub fn content_digest(&self) -> Result<String> {
+        let mut body = self.clone();
+        body.generation = 0;
+        let bytes = body.to_bytes()?;
+        Ok(format!("sha256:{}", sha256_hex(&bytes)))
+    }
+
+    /// Enforces that this document belongs to the expected scope: the
+    /// workspace's name for an agent slice, `""` for a realm-wide document.
+    ///
+    /// The hub derives the tenant from the certificate chain; every loader
+    /// (pack, `state/policy` override, pull apply) validates it here so a
+    /// document can never be accepted into the wrong tenant by accident.
+    pub fn validate_scope(&self, expected: &str) -> Result<()> {
+        if self.workspace == expected {
+            return Ok(());
+        }
+        Err(Error::policy(format!(
+            "policy scope mismatch: document is for workspace {:?}, expected {:?}",
+            self.workspace, expected
+        )))
     }
 
     /// Serializes + signs, returning `(policy.toml bytes, signature)`.
@@ -357,8 +449,12 @@ pub struct SignedPolicyFiles {
 impl SignedPolicyFiles {
     /// Writes `policy/policy.toml` + `policy/policy.sig` under `dir`.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        let dir = dir.join("policy");
-        std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
+        self.save_at(&dir.join("policy"))
+    }
+
+    /// Writes `policy.toml` + `policy.sig` into exactly `dir`.
+    pub fn save_at(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::Io {
             path: dir.display().to_string(),
             source: e,
         })?;
@@ -374,8 +470,14 @@ impl SignedPolicyFiles {
         Ok(())
     }
 
-    /// Loads and verifies against `verifier`.
+    /// Loads and verifies the pair in `dir` (the exact directory holding
+    /// `policy.toml` + `policy.sig`).
     pub fn load(dir: &Path, verifier: &VerifyingKey) -> Result<Self> {
+        Self::load_at(dir, verifier)
+    }
+
+    /// Loads and verifies the pair in exactly `dir`.
+    pub fn load_at(dir: &Path, verifier: &VerifyingKey) -> Result<Self> {
         let bytes = std::fs::read(dir.join("policy.toml")).map_err(|e| Error::Io {
             path: dir.join("policy.toml").display().to_string(),
             source: e,
@@ -389,6 +491,69 @@ impl SignedPolicyFiles {
     }
 }
 
+/// The signed documents a pack bakes: the realm-wide document (used by the
+/// hub for admission and by ingress routing) plus one slice per workspace.
+#[derive(Debug, Clone)]
+pub struct PolicyBundle {
+    pub realm: SignedPolicyFiles,
+    pub slices: std::collections::BTreeMap<String, SignedPolicyFiles>,
+}
+
+impl PolicyBundle {
+    /// Renders and signs every document from the manifest at the given
+    /// per-scope generations.
+    pub fn signed(
+        manifest: &crate::manifest::Manifest,
+        generations: &PolicyGenerations,
+        signer: &SigningKey,
+    ) -> Result<Self> {
+        let realm = RuntimePolicy::from_manifest(manifest, generations.realm);
+        let (_, signature) = realm.signed(signer)?;
+        let realm = SignedPolicyFiles {
+            policy: realm,
+            signature,
+        };
+        let mut slices = std::collections::BTreeMap::new();
+        for workspace in manifest.workspace.keys() {
+            let policy = RuntimePolicy::from_manifest_slice(
+                manifest,
+                workspace,
+                generations.generation_for(workspace),
+            );
+            let (_, signature) = policy.signed(signer)?;
+            slices.insert(workspace.clone(), SignedPolicyFiles { policy, signature });
+        }
+        Ok(Self { realm, slices })
+    }
+}
+
+/// The generation each signed policy document should carry. A scope absent
+/// from `workspaces` falls back to `realm` (the `uniform` case used by
+/// `rotate`/issue paths that render one node in isolation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyGenerations {
+    pub realm: Generation,
+    pub workspaces: std::collections::BTreeMap<String, Generation>,
+}
+
+impl PolicyGenerations {
+    /// One generation for every scope.
+    pub const fn uniform(generation: Generation) -> Self {
+        Self {
+            realm: generation,
+            workspaces: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The generation for one workspace's slice.
+    pub fn generation_for(&self, workspace: &str) -> Generation {
+        self.workspaces
+            .get(workspace)
+            .copied()
+            .unwrap_or(self.realm)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -398,6 +563,7 @@ mod tests {
     fn rollback_is_rejected() {
         let policy = RuntimePolicy {
             generation: 3,
+            workspace: String::new(),
             routes: vec![],
             services: vec![],
             ingress_authorizations: vec![],
@@ -545,6 +711,7 @@ address = "127.0.0.1:3000"
     fn absent_required_policy_fields_fail_closed() {
         let no_address = r#"
 generation = 1
+workspace = ""
 routes = []
 services = [{ workspace = "a", agent = "lan-a", id = "web" }]
 ingress_authorizations = []
@@ -555,6 +722,7 @@ nodes = []
         assert!(RuntimePolicy::parse(no_address.as_bytes()).is_err());
         let no_egress = r#"
 generation = 1
+workspace = ""
 routes = []
 services = [{ workspace = "a", agent = "lan-a", id = "web", address = "127.0.0.1:3000" }]
 ingress_authorizations = []
@@ -564,6 +732,7 @@ nodes = []
         assert!(RuntimePolicy::parse(no_egress.as_bytes()).is_err());
         let no_roster = r#"
 generation = 1
+workspace = ""
 routes = []
 services = []
 ingress_authorizations = []
@@ -574,6 +743,19 @@ mesh_egress = []
             RuntimePolicy::parse(no_roster.as_bytes()).is_err(),
             "the roster is a required face since format epoch 3"
         );
+        let no_workspace = r"
+generation = 1
+routes = []
+services = []
+ingress_authorizations = []
+mesh = []
+mesh_egress = []
+nodes = []
+";
+        assert!(
+            RuntimePolicy::parse(no_workspace.as_bytes()).is_err(),
+            "the workspace discriminator is required since format epoch 4"
+        );
     }
 
     /// A typo'd top-level key fails loudly instead of signing past it.
@@ -581,6 +763,7 @@ mesh_egress = []
     fn unknown_top_level_key_is_rejected() {
         let shape = r#"
 generation = 1
+workspace = ""
 routes = []
 services = []
 ingress_authorizations = []
@@ -590,6 +773,115 @@ nodes = []
 routez = []
 "#;
         assert!(RuntimePolicy::parse(shape.as_bytes()).is_err());
+    }
+
+    /// A workspace slice carries exactly that tenant's rows: its services,
+    /// its authorizations, its outbound mesh rules and offers, its routes,
+    /// and its own agents plus the ingresses serving it. Other tenants and
+    /// the realm's hub rows never appear.
+    #[test]
+    fn workspace_slices_project_exactly_one_tenant() {
+        let manifest = crate::manifest::Manifest::parse(
+            r#"
+[realm]
+id = "r"
+control_endpoint = "relay.example.com:16666"
+[registrar]
+endpoint = "https://registrar.example.com"
+[mesh.hub.central]
+endpoint = "hub.example.com:6666"
+[workspace.a]
+[workspace.b]
+[ingress.edge]
+workspaces = ["a", "b"]
+[[route]]
+host = "a.example.com"
+service = "a/web-a/web"
+[[route]]
+host = "b.example.com"
+service = "b/web-b/web"
+[agent.lan-a]
+workspace = "a"
+[[agent.lan-a.mesh_ingress]]
+name = "svc"
+listen = "127.0.0.1:3001"
+target_agent = "lan-b"
+remote_addr = "10.0.0.5:80"
+[agent.web-a]
+workspace = "a"
+[[agent.web-a.services]]
+id = "web"
+address = "127.0.0.1:3000"
+[agent.lan-b]
+workspace = "b"
+[[agent.lan-b.mesh_egress]]
+name = "svc"
+target_addr = "10.0.0.5:80"
+[agent.web-b]
+workspace = "b"
+[[agent.web-b.services]]
+id = "web"
+address = "127.0.0.1:4000"
+"#,
+        )
+        .unwrap();
+        let realm = RuntimePolicy::from_manifest(&manifest, 7);
+        assert_eq!(realm.workspace, "");
+        assert_eq!(realm.services.len(), 2);
+        assert_eq!(realm.mesh.len(), 1);
+        assert_eq!(realm.routes.len(), 2);
+        assert!(
+            realm.nodes.iter().any(|n| n.kind == "hub"),
+            "the realm document carries the fleet roster"
+        );
+
+        let alpha = RuntimePolicy::from_manifest_slice(&manifest, "a", 2);
+        assert_eq!(alpha.workspace, "a");
+        assert_eq!(alpha.services.len(), 1);
+        assert_eq!(alpha.services[0].agent, "web-a");
+        assert_eq!(alpha.ingress_authorizations.len(), 1);
+        assert_eq!(alpha.ingress_authorizations[0].workspace, "a");
+        // Only the source side's row: the target's needs are its own offer.
+        assert_eq!(alpha.mesh.len(), 1);
+        assert_eq!(alpha.mesh[0].source_workspace, "a");
+        assert_eq!(alpha.mesh_egress, Vec::new());
+        assert_eq!(alpha.routes.len(), 1);
+        assert_eq!(alpha.routes[0].host, "a.example.com");
+        let alpha_nodes: Vec<(&str, &str)> = alpha
+            .nodes
+            .iter()
+            .map(|n| (n.kind.as_str(), n.node.as_str()))
+            .collect();
+        assert_eq!(
+            alpha_nodes,
+            vec![("agent", "lan-a"), ("agent", "web-a"), ("ingress", "edge")]
+        );
+
+        let beta = RuntimePolicy::from_manifest_slice(&manifest, "b", 3);
+        assert!(
+            beta.mesh.is_empty(),
+            "the target side never sees the source row"
+        );
+        assert_eq!(beta.mesh_egress.len(), 1);
+        assert_eq!(beta.services[0].agent, "web-b");
+        assert!(beta.nodes.iter().all(|n| n.node != "central"));
+
+        // Content equality is generation-independent; different tenants
+        // never compare equal.
+        let alpha_again = RuntimePolicy::from_manifest_slice(&manifest, "a", 99);
+        assert_eq!(
+            alpha.content_digest().unwrap(),
+            alpha_again.content_digest().unwrap()
+        );
+        assert_ne!(
+            alpha.content_digest().unwrap(),
+            beta.content_digest().unwrap()
+        );
+        // The scope check is the load-time guard against cross-tenant
+        // documents.
+        alpha.validate_scope("a").unwrap();
+        assert!(alpha.validate_scope("b").is_err());
+        assert!(realm.validate_scope("").is_ok());
     }
 
     /// The fleet roster signs every declared node — ingress, agent, and hub

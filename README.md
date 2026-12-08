@@ -344,6 +344,8 @@ cargo nextest run --workspace --all-features
 docker build -t interflow:latest .
 ```
 
+> **macOS GUI first launch**: macOS `.dmg` bundles (both Release downloads and local `./scripts/build-dmg.sh` builds) are whole-bundle ad-hoc signed and not notarized with an Apple Developer ID. When opening a downloaded app for the first time on macOS, approve it once in **System Settings → Privacy & Security → Open Anyway**.
+
 ### Common just targets
 
 ```

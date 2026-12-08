@@ -67,7 +67,7 @@ impl PackStamp {
 
     /// How `next` relates to this stamp.
     #[must_use]
-    pub fn relation(&self, next: &PackStamp) -> PackRelation {
+    pub fn relation(&self, next: &Self) -> PackRelation {
         match next.generation.cmp(&self.generation) {
             std::cmp::Ordering::Greater => PackRelation::Advanced,
             std::cmp::Ordering::Less => PackRelation::RolledBack,

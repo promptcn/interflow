@@ -44,7 +44,6 @@ impl ActiveCredentialSet {
         let root = pack.dir.join("state").join("credentials");
         match Self::load_active(pack, &root) {
             Ok(Some(active)) => Ok(active),
-            Ok(None) => Self::bootstrap_and_persist(pack, &root),
             // A ledger the pack's own CRL material condemns is dead weight
             // to shed, not a load failure: quarantine it for the audit
             // trail, then re-derive a fresh sequence from the bootstrap
@@ -56,10 +55,10 @@ impl ActiveCredentialSet {
                 quarantine_revoked_sequence(&root, sequence, &serial);
                 Self::bootstrap_and_persist(pack, &root)
             }
-            // Any other damage (expired leaves, a broken pointer, key
-            // mismatch) keeps its silent fallback: bootstrap IS the
-            // recovery path.
-            Err(_) => Self::bootstrap_and_persist(pack, &root),
+            // No sequence yet, and any other damage (expired leaves, a
+            // broken pointer, key mismatch) keeps the silent fallback:
+            // bootstrap IS the recovery path.
+            Ok(None) | Err(_) => Self::bootstrap_and_persist(pack, &root),
         }
     }
 
@@ -373,8 +372,7 @@ fn validate_credential(
         return Err(Error::pack(format!(
             "credential {stem:?} expired at {}",
             OffsetDateTime::from_unix_timestamp(not_after)
-                .map(rfc3339)
-                .unwrap_or_else(|_| Ok("unknown".to_owned()))
+                .map_or_else(|_| Ok("unknown".to_owned()), rfc3339)
                 .unwrap_or_else(|_| "unknown".to_owned())
         )));
     }

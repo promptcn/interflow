@@ -220,6 +220,10 @@ impl Service<Request<Incoming>> for HubService {
                 (&Method::GET, "/ping") => svc.handle_ping().await,
                 (&Method::GET, "/agents") => svc.handle_list_agents().await,
                 (&Method::PUT, "/policy") => svc.handle_policy_publish(req).await,
+                (&Method::PUT, path) if path.starts_with("/policy/workspaces/") => {
+                    let workspace = path.trim_start_matches("/policy/workspaces/");
+                    svc.handle_policy_slice_publish(req, workspace).await
+                }
                 (&Method::PUT, "/crls") => svc.handle_crl_publish(req).await,
                 (&Method::GET, "/policy") => svc.handle_policy_pull(req).await,
                 (&Method::GET, "/policy/floor") => svc.handle_policy_floor().await,

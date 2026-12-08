@@ -1,8 +1,9 @@
 //! Leaf-credential expiry phasing — the single source of the "how close
-//! to expiry is this credential" math, consumed by the GUI card/detail
-//! views, `interflow-cli doctor`, and the hub's per-agent credential-expiry
-//! observations. One module so every surface shows the same phase for the
-//! same credential at the same moment.
+//! to expiry is this credential" math.
+//!
+//! Consumed by the GUI card/detail views, `interflow-cli doctor`, and the
+//! hub's per-agent credential-expiry observations. One module so every
+//! surface shows the same phase for the same credential at the same moment.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ pub const WARN_RATIO: f64 = 0.2;
 pub const CRITICAL_RATIO: f64 = 0.1;
 
 /// The OFFLINE tier's fleet-face warn line, in days: fewer than one of
-/// these remaining reads ⚠. The anchor is the offline rotate ceremony's
+/// these remaining reads ⚠.
+///
 /// rhythm (~45d): two weeks out is the last comfortable moment to run
 /// it — after that the operator is scheduling against the red line.
 /// The fleet faces' thresholds; the per-leaf phase math above is
@@ -43,7 +45,7 @@ pub enum LeafPhase {
 impl LeafPhase {
     /// The lowercase phase name used in audit records and CLI output
     /// (`healthy` / `warn` / `critical`).
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Healthy => "healthy",
             Self::Warn => "warn",
@@ -56,7 +58,7 @@ impl LeafPhase {
 /// `ts` format; biography's window bound reads it).
 pub fn parse_rfc3339_unix(ts: &str) -> std::result::Result<i64, String> {
     time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
-        .map(|parsed| parsed.unix_timestamp())
+        .map(time::OffsetDateTime::unix_timestamp)
         .map_err(|e| e.to_string())
 }
 
@@ -75,7 +77,7 @@ pub struct LeafHealth {
 /// fraction.
 pub fn leaf_phase_from_ttl(not_after_unix: i64, ttl_secs: u64, now_unix: i64) -> LeafHealth {
     let remaining = not_after_unix - now_unix;
-    let phase = phase_of(remaining, ttl_secs.min(i64::MAX as u64) as i64);
+    let phase = phase_of(remaining, i64::try_from(ttl_secs).unwrap_or(i64::MAX));
     LeafHealth {
         phase,
         remaining_secs: remaining,
@@ -140,19 +142,19 @@ pub fn now_unix() -> i64 {
     use std::time::SystemTime;
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// RFC 3339 UTC rendering of a unix timestamp (expiry surfaces show this
 /// so "when exactly" needs no local conversion guesswork).
 pub fn format_rfc3339(unix: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(unix)
-        .map(|t| {
+    time::OffsetDateTime::from_unix_timestamp(unix).map_or_else(
+        |_| unix.to_string(),
+        |t| {
             t.format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default()
-        })
-        .unwrap_or_else(|_| unix.to_string())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -190,7 +192,7 @@ mod tests {
     fn both_entries_agree_for_a_fully_issued_leaf() {
         let ttl = 90 * DAY;
         let now = 82 * DAY; // 8d left: under the 10% line
-        let from_ttl = leaf_phase_from_ttl(ttl, ttl as u64, now);
+        let from_ttl = leaf_phase_from_ttl(ttl, u64::try_from(ttl).unwrap(), now);
         let from_validity = leaf_phase_from_validity(0, ttl, now);
         assert_eq!(from_ttl, from_validity);
         assert_eq!(from_ttl.phase, LeafPhase::Critical);

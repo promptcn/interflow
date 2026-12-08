@@ -6,6 +6,16 @@
 //! `interflow-cli plan apply`. Nothing on the public side ever carries an
 //! internal listen address or a certificate path.
 
+// `Deserialize` on the fieldless `WorkspaceConfig` makes serde_derive emit
+// a `__Field` enum with no variants, and clippy 1.100's `empty_enums` fires
+// on that expansion — an attribute on the item itself does not reach it, so
+// the expectation is module-scoped. A clippy that stops firing turns it
+// into an `unfulfilled_lint_expectations` error, and it goes away.
+#![expect(
+    clippy::empty_enums,
+    reason = "serde_derive's variantless __Field enum for the fieldless WorkspaceConfig"
+)]
+
 use crate::{Error, Result, body_size::BodySizeLimit, issuance::LeafTtl, validate_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,12 +110,29 @@ pub struct IdentityConfig {
 }
 
 /// The independently deployed identity registrar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrarConfig {
     /// HTTPS endpoint used for unattended enrollment and renewal.
     #[serde(default)]
     pub endpoint: String,
+    /// Loopback listen address of this realm's registrar process. Several
+    /// realms may share one host, so each gets its own port.
+    #[serde(default = "default_registrar_listen")]
+    pub listen: String,
+}
+
+fn default_registrar_listen() -> String {
+    "127.0.0.1:18666".to_owned()
+}
+
+impl Default for RegistrarConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            listen: default_registrar_listen(),
+        }
+    }
 }
 
 /// An ingress node: a public entry point.
@@ -137,7 +164,8 @@ pub struct IngressConfig {
     pub edge: Option<EdgeOverrides>,
 }
 
-/// Human-authored `[ingress.<node>] [edge]` overrides. The manifest is a
+/// Human-authored `[ingress.<node>] [edge]` overrides.
+///
 /// person-owned artifact: partial input is the norm, so every field stays
 /// optional and the whole section may be absent — the pack renderer resolves
 /// the gaps into the canonical, all-concrete
@@ -183,6 +211,9 @@ fn default_control_listen() -> String {
 
 /// A workspace: the isolation and authorization namespace. Single-workspace
 /// deployments get `default` and never see the concept.
+// The table's presence IS the declaration, so the value type is empty by
+// design — which is also what triggers the module-level `empty_enums`
+// expectation above (serde_derive's `__Field` enum has no variants).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {}
@@ -242,10 +273,10 @@ pub enum AgentTransport {
 
 impl AgentTransport {
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            AgentTransport::H2 => "h2",
-            AgentTransport::Quic => "quic",
+            Self::H2 => "h2",
+            Self::Quic => "quic",
         }
     }
 }
@@ -344,7 +375,8 @@ pub struct MeshIngressRule {
 }
 
 /// A serve-side mesh rule on an agent: what this agent is willing to dial
-/// for peers (also its egress authorization). Exactly one of `target_addr`
+/// for peers (also its egress authorization).
+///
 /// (one concrete service) or `target_cidr` (a whole authorized range, any
 /// port) — the engine's `is_target_allowed` matches both shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,8 +503,9 @@ fn validate_mesh_idle_timeout(
     Ok(())
 }
 
-/// What an agent pack bakes in from the SHAPE of its policy lists — the
-/// two facts a signed policy bundle cannot deliver later, which is why
+/// What an agent pack bakes in from the SHAPE of its policy lists.
+///
+/// The two facts a signed policy bundle cannot deliver later, which is why
 /// they belong to the identity face while the rules themselves do not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentPackShape {
@@ -487,8 +520,58 @@ pub struct AgentPackShape {
 }
 
 /// Whether an agent declares any site-to-site rule.
-fn agent_has_mesh_rules(agent: &AgentConfig) -> bool {
+const fn agent_has_mesh_rules(agent: &AgentConfig) -> bool {
     !agent.mesh_ingress.is_empty() || !agent.mesh_egress.is_empty()
+}
+
+/// The identity-face inputs of one pack: exactly what its renderer bakes,
+/// minus anything a signed policy document delivers later.
+///
+/// This is the per-pack counterpart of the realm-wide identity digest:
+/// editing one node's identity moves only that node's face, so `plan apply`
+/// re-renders only the affected packs. Policy content (services, routes,
+/// mesh rules and the roster) never appears here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackFace {
+    pub kind: crate::pack::PackKind,
+    pub node: String,
+    pub realm: String,
+    pub identity_mode: IdentityMode,
+    pub leaf_ttl_secs: u64,
+    pub registrar_endpoint: Option<String>,
+    /// The endpoint this pack's node dials (pack metadata's
+    /// `control_endpoint`): the realm control endpoint for expose faces,
+    /// the hub endpoint for mesh-role agents, the hub's own endpoint for a
+    /// hub pack.
+    pub dial_endpoint: String,
+    pub role: PackRoleFace,
+}
+
+/// The role-specific half of a [`PackFace`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackRoleFace {
+    Agent {
+        workspace: String,
+        transport: String,
+        mesh_role: bool,
+        trust_workspaces: Vec<String>,
+    },
+    Ingress {
+        workspaces: Vec<String>,
+        listen: String,
+        control_listen: String,
+        quic_listen: Option<String>,
+        edge: Option<EdgeOverrides>,
+        public_tls: PublicTlsConfig,
+    },
+    Hub {
+        listen: String,
+        quic_listen: Option<String>,
+        metrics_listen: Option<String>,
+        endpoint: String,
+        trust_workspaces: Vec<String>,
+    },
 }
 
 /// The desired-state manifest.
@@ -504,7 +587,10 @@ pub struct Manifest {
     pub registrar: RegistrarConfig,
     #[serde(default)]
     pub ingress: BTreeMap<String, IngressConfig>,
+    // A table whose presence IS the declaration: `[workspace.<name>]` is
+    // the manifest's shape, so a set would change the document format.
     #[serde(default)]
+    #[allow(clippy::zero_sized_map_values)]
     pub workspace: BTreeMap<String, WorkspaceConfig>,
     #[serde(default)]
     pub agent: BTreeMap<String, AgentConfig>,
@@ -543,7 +629,7 @@ impl Manifest {
     /// mode's: registrar leaves renew unattended and stay short; offline
     /// leaves carry the whole rotation cadence.
     pub(crate) fn effective_leaf_ttl(&self) -> Result<LeafTtl> {
-        use IdentityMode::*;
+        use IdentityMode::{Offline, Registrar};
         // The registrar-tier range text tracks the cfg'd test-build floor
         // (see issuance::MIN_LEAF_TTL_SECONDS).
         #[cfg(not(feature = "short-leaf-ttl"))]
@@ -569,7 +655,9 @@ impl Manifest {
             IdentityMode::Offline => "offline",
         };
         let Some(text) = self.identity.leaf_ttl.as_deref() else {
-            return LeafTtl::from_seconds(default as i64);
+            return LeafTtl::from_seconds(i64::try_from(default).map_err(|e| {
+                Error::manifest("identity.leaf_ttl default is out of range").with_source(e)
+            })?);
         };
         let seconds = humantime::parse_duration(text)
             .map_err(|e| {
@@ -648,6 +736,29 @@ impl Manifest {
                 }
             }
         }
+        match self.registrar.listen.parse::<SocketAddr>() {
+            Ok(addr) if !addr.ip().is_loopback() => {
+                return Err(Error::manifest(format!(
+                    "[registrar].listen {:?} must be a loopback address — several realms may \
+                     share one host and the registrar is fronted locally",
+                    self.registrar.listen
+                )));
+            }
+            Ok(addr) if addr.port() == 0 => {
+                return Err(Error::manifest(format!(
+                    "[registrar].listen {:?} uses port 0 — name a concrete loopback port",
+                    self.registrar.listen
+                )));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(Error::manifest(format!(
+                    "[registrar].listen {:?} is not a valid socket address — expected \
+                     <ip>:<port> (e.g. 127.0.0.1:18666)",
+                    self.registrar.listen
+                )));
+            }
+        }
         _ = self.effective_leaf_ttl()?;
 
         // Workspaces.
@@ -696,8 +807,7 @@ impl Manifest {
                 if has_mesh_role {
                     if let Some(hub_endpoint) = self.mesh_hub_endpoint() {
                         if !interflow_util::parse_endpoint(hub_endpoint)
-                            .map(|endpoint| endpoint.explicit_port.is_some())
-                            .unwrap_or(false)
+                            .is_ok_and(|endpoint| endpoint.explicit_port.is_some())
                         {
                             return Err(Error::manifest(format!(
                                 "agent '{agent_id}' transport = \"quic\" requires a hub \
@@ -719,8 +829,7 @@ impl Manifest {
                     // No hub declared: validate_mesh rejects mesh rules
                     // without one with its own dedicated error.
                 } else if !interflow_util::parse_endpoint(&self.realm.control_endpoint)
-                    .map(|endpoint| endpoint.explicit_port.is_some())
-                    .unwrap_or(false)
+                    .is_ok_and(|endpoint| endpoint.explicit_port.is_some())
                 {
                     return Err(Error::manifest(format!(
                         "agent '{agent_id}' transport = \"quic\" requires a control endpoint \
@@ -819,6 +928,45 @@ impl Manifest {
                     }
                     Ok(_) => {}
                 }
+            }
+
+            // Bind addresses are validated at plan time: a typo used to
+            // survive `plan validate`/`apply` and only fail at node start.
+            // Same-node duplicates (same protocol) are rejected here; nodes
+            // are assumed to live on distinct hosts otherwise.
+            let mut tcp_binds: BTreeSet<SocketAddr> = BTreeSet::new();
+            let mut udp_binds: BTreeSet<SocketAddr> = BTreeSet::new();
+            let mut bind = |raw: &str, proto: &str, tcp: bool| -> Result<()> {
+                let addr: SocketAddr = raw.parse().map_err(|_| {
+                    Error::manifest(format!(
+                        "ingress '{node}' {proto} {raw:?} is not a valid socket address — \
+                         expected <ip>:<port> (e.g. 0.0.0.0:443)"
+                    ))
+                })?;
+                if addr.port() == 0 {
+                    return Err(Error::manifest(format!(
+                        "ingress '{node}' {proto} {raw:?} uses port 0 — the ephemeral-port \
+                         mode is testkit-only; name a concrete port"
+                    )));
+                }
+                let set = if tcp { &mut tcp_binds } else { &mut udp_binds };
+                if !set.insert(addr) {
+                    return Err(Error::manifest(format!(
+                        "ingress '{node}' declares {raw:?} twice ({proto} and another \
+                         {proto} listener)"
+                    )));
+                }
+                Ok(())
+            };
+            bind(&ingress.listen, "listen", true)?;
+            bind(&ingress.control_listen, "control_listen", true)?;
+            if let Some(raw) = &ingress.quic_listen {
+                bind(raw, "quic_listen", false)?;
+            }
+            if let Some(edge) = &ingress.edge
+                && let Some(raw) = &edge.acme_http_listen
+            {
+                bind(raw, "acme_http_listen", true)?;
             }
 
             // The `[edge]` override section: string-valued modes and the
@@ -1027,7 +1175,17 @@ impl Manifest {
                 }
             }
         }
-        if !self.mesh.hub.is_empty() {
+        if self.mesh.hub.is_empty() {
+            // No hub: mesh rules would have nowhere to relay through.
+            for (agent_id, agent) in &self.agent {
+                if !agent.mesh_ingress.is_empty() || !agent.mesh_egress.is_empty() {
+                    return Err(Error::manifest(format!(
+                        "agent '{agent_id}' declares mesh rules but the manifest declares no \
+                         [mesh.hub.<name>] — site-to-site needs a hub to relay through",
+                    )));
+                }
+            }
+        } else {
             let any_mesh_agent = self
                 .agent
                 .values()
@@ -1038,16 +1196,6 @@ impl Manifest {
                      [[agent]]"
                         .to_owned(),
                 ));
-            }
-        } else {
-            // No hub: mesh rules would have nowhere to relay through.
-            for (agent_id, agent) in &self.agent {
-                if !agent.mesh_ingress.is_empty() || !agent.mesh_egress.is_empty() {
-                    return Err(Error::manifest(format!(
-                        "agent '{agent_id}' declares mesh rules but the manifest declares no \
-                         [mesh.hub.<name>] — site-to-site needs a hub to relay through",
-                    )));
-                }
             }
         }
         // Egress targets first, across every agent: a malformed target must
@@ -1160,6 +1308,39 @@ impl Manifest {
         Ok(())
     }
 
+    /// Every bind address the declaration names, tagged `true` = TCP,
+    /// `false` = UDP. `realm add` compares two deployments' sets; the
+    /// per-node duplicate check lives in [`Manifest::validate`].
+    #[must_use]
+    pub fn listener_addresses(&self) -> Vec<(bool, String)> {
+        let mut out = Vec::new();
+        for ingress in self.ingress.values() {
+            out.push((true, ingress.listen.clone()));
+            out.push((true, ingress.control_listen.clone()));
+            if let Some(quic) = &ingress.quic_listen {
+                out.push((false, quic.clone()));
+            }
+            if let Some(edge) = &ingress.edge
+                && let Some(acme) = &edge.acme_http_listen
+            {
+                out.push((true, acme.clone()));
+            }
+        }
+        for hub in self.mesh.hub.values() {
+            out.push((true, hub.listen.clone()));
+            if let Some(quic) = &hub.quic_listen {
+                out.push((false, quic.clone()));
+            }
+            if let Some(metrics) = &hub.metrics_listen {
+                out.push((true, metrics.clone()));
+            }
+        }
+        if !self.registrar.endpoint.is_empty() {
+            out.push((true, self.registrar.listen.clone()));
+        }
+        out
+    }
+
     /// All service identities declared by agents
     /// (`workspace/agent/service` → address).
     pub fn service_index(&self) -> BTreeMap<String, String> {
@@ -1198,6 +1379,78 @@ impl Manifest {
     /// Whether an agent participates in the site-to-site face.
     pub fn agent_has_mesh_role(&self, agent_id: &str) -> bool {
         self.agent.get(agent_id).is_some_and(agent_has_mesh_rules)
+    }
+
+    /// What one pack's render bakes that a signed policy cannot deliver
+    /// later — the per-pack identity face. `None` when the manifest does
+    /// not declare that `(kind, node)`.
+    pub fn pack_face(&self, kind: crate::pack::PackKind, node: &str) -> Option<PackFace> {
+        let leaf_ttl_secs = self.effective_leaf_ttl().ok()?.whole_seconds();
+        let registrar_endpoint = if self.registrar.endpoint.is_empty() {
+            None
+        } else {
+            Some(self.registrar.endpoint.clone())
+        };
+        let base = |dial_endpoint: String, role: PackRoleFace| PackFace {
+            kind,
+            node: node.to_owned(),
+            realm: self.realm.id.clone(),
+            identity_mode: self.identity.mode,
+            leaf_ttl_secs,
+            registrar_endpoint: registrar_endpoint.clone(),
+            dial_endpoint,
+            role,
+        };
+        match kind {
+            crate::pack::PackKind::Agent => {
+                let agent = self.agent.get(node)?;
+                let shape = self.agent_pack_shape(node)?;
+                let dial_endpoint = if shape.mesh_role {
+                    self.mesh_hub_endpoint()?.to_owned()
+                } else {
+                    self.realm.control_endpoint.clone()
+                };
+                Some(base(
+                    dial_endpoint,
+                    PackRoleFace::Agent {
+                        workspace: agent.workspace.clone(),
+                        transport: agent.transport.map_or_else(
+                            || "h2".to_owned(),
+                            |transport| transport.as_str().to_owned(),
+                        ),
+                        mesh_role: shape.mesh_role,
+                        trust_workspaces: shape.trust_workspaces,
+                    },
+                ))
+            }
+            crate::pack::PackKind::Ingress => {
+                let ingress = self.ingress.get(node)?;
+                Some(base(
+                    self.realm.control_endpoint.clone(),
+                    PackRoleFace::Ingress {
+                        workspaces: ingress.workspaces.clone(),
+                        listen: ingress.listen.clone(),
+                        control_listen: ingress.control_listen.clone(),
+                        quic_listen: ingress.quic_listen.clone(),
+                        edge: ingress.edge.clone(),
+                        public_tls: self.public_tls.clone(),
+                    },
+                ))
+            }
+            crate::pack::PackKind::Hub => {
+                let hub = self.mesh.hub.get(node)?;
+                Some(base(
+                    hub.endpoint.clone(),
+                    PackRoleFace::Hub {
+                        listen: hub.listen.clone(),
+                        quic_listen: hub.quic_listen.clone(),
+                        metrics_listen: hub.metrics_listen.clone(),
+                        endpoint: hub.endpoint.clone(),
+                        trust_workspaces: self.mesh_served_workspaces(),
+                    },
+                ))
+            }
+        }
     }
 
     /// The single declared hub's dial endpoint (v1 manifests allow exactly
@@ -1313,6 +1566,34 @@ service = "main/desktop/asr"
         assert!(err.to_string().contains("invalid address"), "{err}");
     }
 
+    /// Listener addresses die at plan time: a typo'd `listen`, a same-node
+    /// TCP duplicate, and a non-loopback registrar port all fail here
+    /// instead of at node boot.
+    #[test]
+    fn listener_addresses_are_validated_at_plan_time() {
+        let bad = VALID.replace(
+            "[ingress.edge]\nworkspaces = [\"main\"]",
+            "[ingress.edge]\nworkspaces = [\"main\"]\nlisten = \"not-an-address\"",
+        );
+        let err = Manifest::parse(&bad).unwrap_err().to_string();
+        assert!(err.contains("not a valid socket address"), "{err}");
+
+        let duplicate = VALID.replace(
+            "[ingress.edge]\nworkspaces = [\"main\"]",
+            "[ingress.edge]\nworkspaces = [\"main\"]\ncontrol_listen = \"0.0.0.0:443\"",
+        );
+        let err = Manifest::parse(&duplicate).unwrap_err().to_string();
+        assert!(err.contains("declares"), "{err}");
+
+        let non_loopback = VALID.replace(
+            "[registrar]\nendpoint = \"https://registrar.example.com\"",
+            "[registrar]\nendpoint = \"https://registrar.example.com\"\nlisten = \
+             \"0.0.0.0:18666\"",
+        );
+        let err = Manifest::parse(&non_loopback).unwrap_err().to_string();
+        assert!(err.contains("loopback"), "{err}");
+    }
+
     #[test]
     fn empty_service_address_is_rejected() {
         let err = Manifest::parse(&VALID.replace("127.0.0.1:8080", "")).unwrap_err();
@@ -1416,7 +1697,7 @@ service = "main/desktop/asr"
             ("\"99999999999999999999m\"", "larger than nginx accepts"),
             ("100", "expected a string"),
         ] {
-            let text = format!(r#"{VALID}max_body_size = {spelling}"#);
+            let text = format!(r"{VALID}max_body_size = {spelling}");
             let err = Manifest::parse(&text).unwrap_err();
             assert!(
                 interflow_util::format_chain(&err).contains(refusal),
@@ -1641,7 +1922,7 @@ target_addr = "127.0.0.1:3000"
     fn mesh_only_manifest_parses_without_control_endpoint() {
         let m = Manifest::parse(MESH_VALID).unwrap();
         assert_eq!(m.mesh.hub.len(), 1);
-        assert!(m.realm.control_endpoint.is_empty());
+        assert_eq!(m.realm.control_endpoint, "");
         assert_eq!(
             m.agent["lan-a"].mesh_ingress[0].target_agent,
             "lan-b".to_owned()

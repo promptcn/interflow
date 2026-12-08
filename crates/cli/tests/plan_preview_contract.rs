@@ -223,7 +223,7 @@ struct Promises {
     nothing_to_apply: bool,
     baseline_cache_refresh: bool,
     policy_only_fast_path: bool,
-    rerenders_every_pack: bool,
+    rerenders_affected_packs: bool,
     pack_tree_stale: bool,
     publishes_above_watermarks: bool,
     watermarks_diverge: bool,
@@ -241,7 +241,7 @@ impl Promises {
             nothing_to_apply: stdout.contains(promise::NOTHING_TO_APPLY),
             baseline_cache_refresh: stdout.contains(promise::BASELINE_CACHE_REFRESH),
             policy_only_fast_path: stdout.contains(promise::POLICY_ONLY_FAST_PATH),
-            rerenders_every_pack: stdout.contains(promise::RERENDERS_EVERY_PACK),
+            rerenders_affected_packs: stdout.contains(promise::RERENDERS_AFFECTED_PACKS),
             pack_tree_stale: stdout.contains(promise::PACK_TREE_IS_STALE),
             publishes_above_watermarks: stdout.contains(promise::PUBLISHES_ABOVE_THE_WATERMARKS),
             watermarks_diverge: stdout.contains(promise::WATERMARKS_DIVERGE),
@@ -264,7 +264,7 @@ impl Promises {
             || self.nothing_to_apply
             || self.baseline_cache_refresh
             || self.policy_only_fast_path
-            || self.rerenders_every_pack
+            || self.rerenders_affected_packs
             || self.pack_tree_stale
             || self.publishes_above_watermarks
             || self.watermarks_diverge
@@ -277,7 +277,7 @@ impl Promises {
     /// family's invariant: an action with no covering promise is the seam.
     fn allows(self, marker: &str) -> bool {
         if marker == action::APPLIED {
-            return self.never_applied || self.rerenders_every_pack || self.pack_tree_stale;
+            return self.never_applied || self.rerenders_affected_packs || self.pack_tree_stale;
         }
         if marker == action::POLICY_ONLY_CHANGE {
             return self.policy_only_fast_path || self.watermarks_diverge;
@@ -298,7 +298,7 @@ impl Promises {
             // A publish happens whenever a generation is minted — never on
             // the no-op fork (the one place diff may say "no publish").
             return self.never_applied
-                || self.rerenders_every_pack
+                || self.rerenders_affected_packs
                 || self.pack_tree_stale
                 || self.publishes_above_watermarks
                 || self.watermarks_diverge
@@ -306,7 +306,7 @@ impl Promises {
                 || self.policy_only_fast_path;
         }
         if marker == action::EMBEDDED_REVOCATION_SNAPSHOT {
-            return self.never_applied || self.rerenders_every_pack || self.pack_tree_stale;
+            return self.never_applied || self.rerenders_affected_packs || self.pack_tree_stale;
         }
         if marker == action::RESTAMPED {
             return self.baseline_cache_refresh;
@@ -458,7 +458,7 @@ fn healthy_tree_identity_edits_honor_the_full_render() {
         16677,
     ));
     let (drift, p) = preview(&scene, &manifest);
-    assert!(p.rerenders_every_pack, "{drift}");
+    assert!(p.rerenders_affected_packs, "{drift}");
     let applied = scene.apply(&manifest);
     assert_honored(p, &drift, &applied);
     assert!(applied.stdout.contains(action::APPLIED));
@@ -538,7 +538,7 @@ fn stale_cache_identity_edits_are_settled_by_the_snapshot() {
     ));
     let (drift, p) = preview(&scene, &manifest);
     assert!(
-        p.rerenders_every_pack,
+        p.rerenders_affected_packs,
         "the snapshot proves the edit: {drift}"
     );
     let applied = scene.apply(&manifest);
@@ -585,7 +585,7 @@ fn revoke_after_a_policy_only_apply_diff_names_the_stale_tree_and_the_mint() {
     let (drift, p) = preview(&scene, &manifest);
     assert!(p.pack_tree_stale, "{drift}");
     assert!(
-        p.rerenders_every_pack && p.publishes_above_watermarks,
+        p.rerenders_affected_packs && p.publishes_above_watermarks,
         "the mint-and-publish is part of the prediction: {drift}"
     );
     assert!(
@@ -969,7 +969,7 @@ fn role_flip_honors_the_full_render() {
     ));
     let (drift, p) = preview(&scene, &flipped);
     assert!(
-        p.rerenders_every_pack,
+        p.rerenders_affected_packs,
         "a role flip is an identity edit: {drift}"
     );
     assert!(!p.policy_only_fast_path, "{drift}");
@@ -1004,7 +1004,7 @@ fn new_trusted_workspace_honors_the_full_render() {
     ));
     let (drift, p) = preview(&scene, &grown);
     assert!(
-        p.rerenders_every_pack,
+        p.rerenders_affected_packs,
         "a new trusted workspace is an identity edit: {drift}"
     );
     assert!(!p.policy_only_fast_path, "{drift}");
@@ -1037,7 +1037,7 @@ fn stale_baked_role_names_the_tree_and_rerenders() {
 
     let (drift, p) = preview(&scene, &manifest);
     assert!(
-        p.pack_tree_stale && p.rerenders_every_pack,
+        p.pack_tree_stale && p.rerenders_affected_packs,
         "a baked role the declaration left behind is a stale tree: {drift}"
     );
     assert!(
@@ -1086,7 +1086,7 @@ fn stale_trust_scope_names_the_tree_and_rerenders() {
 
     let (drift, p) = preview(&scene, &manifest);
     assert!(
-        p.pack_tree_stale && p.rerenders_every_pack,
+        p.pack_tree_stale && p.rerenders_affected_packs,
         "a trust scope behind the declaration is a stale tree: {drift}"
     );
     assert!(
@@ -1125,7 +1125,7 @@ fn stale_trust_scope_with_a_stray_anchor_names_the_tree() {
     .unwrap();
 
     let (drift, p) = preview(&scene, &manifest);
-    assert!(p.pack_tree_stale && p.rerenders_every_pack, "{drift}");
+    assert!(p.pack_tree_stale && p.rerenders_affected_packs, "{drift}");
     assert!(
         drift.contains("and anchors issuers no declared rule peers with (ghost)"),
         "{drift}"

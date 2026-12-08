@@ -26,13 +26,24 @@ struct InstalledPack {
     node: String,
     realm: String,
     dir: PathBuf,
-    /// The embedded policy's `(generation, roster)` when it carries one
-    /// (format epoch 3+); `None` = no roster authority for its realm.
-    roster: Option<(u64, Vec<(String, String)>)>,
+    /// The embedded policy's roster authority when it carries one (format
+    /// epoch 3+); `None` = no roster for this pack.
+    roster: Option<PackRoster>,
 }
 
-/// A unit file name that names a node (`interflow-<kind>-<node>.service`).
+/// One pack's roster view: the scope it speaks for (`""` = realm-wide,
+/// otherwise the workspace slice it carries), its document generation, and
+/// the signed `(kind, node)` rows.
+struct PackRoster {
+    scope: String,
+    generation: u64,
+    nodes: Vec<(String, String)>,
+}
+
+/// A unit file that names a node
+/// (`interflow-<realm>.<kind>-<node>.service`).
 struct UnitSlot {
+    realm: String,
     kind: PackKind,
     node: String,
     path: PathBuf,
@@ -42,6 +53,7 @@ struct UnitSlot {
 /// line (glyph included); severity decides ⚠ (act before the next boot)
 /// vs · (hygiene).
 pub struct ReconcileFinding {
+    realm: String,
     kind: PackKind,
     node: String,
     detail: FindingDetail,
@@ -62,29 +74,35 @@ enum FindingDetail {
 impl ReconcileFinding {
     /// The operator-facing line, glyph first — the caller indents it.
     pub fn describe(&self) -> String {
-        let slot = format!("{}-{}", self.kind.as_str(), self.node);
+        let slot = format!("{}.{}-{}", self.realm, self.kind.as_str(), self.node);
+        let pack = format!(
+            "realms/{}/packs/{}-{}",
+            self.realm,
+            self.kind.as_str(),
+            self.node
+        );
         match &self.detail {
             FindingDetail::UnitWithoutPack => format!(
                 "⚠ unit interflow-{slot}.service has no installed pack — disable and remove \
-                 it (interflow-cli node retire --pack packs/{slot}), or it races for ports \
+                 it (interflow-cli node retire --pack {pack}), or it races for ports \
                  on the next boot",
             ),
             FindingDetail::OffRoster { unit } => match unit {
                 Some(unit_path) => format!(
-                    "⚠ {slot} (pack packs/{slot} + unit {}) is NOT in the realm's current \
+                    "⚠ {slot} (pack {pack} + unit {}) is NOT in the realm's current \
                      signed roster — retired or renamed; retire it: interflow-cli node \
-                     retire --pack packs/{slot}",
+                     retire --pack {pack}",
                     unit_path.display()
                 ),
                 None => format!(
-                    "⚠ pack packs/{slot} is NOT in the realm's current signed roster — \
+                    "⚠ pack {pack} is NOT in the realm's current signed roster — \
                      retired or renamed; retire it: interflow-cli node retire --pack \
-                     packs/{slot}",
+                     {pack}",
                 ),
             },
             FindingDetail::PackWithoutUnit => format!(
-                "· pack packs/{slot} has no unit on this layout — run node install for it \
-                 or retire it (interflow-cli node retire --pack packs/{slot})",
+                "· pack {pack} has no unit on this layout — run node install for it \
+                 or retire it (interflow-cli node retire --pack {pack})",
             ),
         }
     }
@@ -102,50 +120,73 @@ fn is_history(name: &str) -> bool {
     name.starts_with('.') || name.ends_with(".previous") || name.contains(".retired-")
 }
 
-/// Parses `interflow-<kind>-<node>.service` into its node slot. Any other
-/// name (the registrar unit, operator files) is not a node unit → `None`.
-fn parse_unit_name(path: &Path) -> Option<(PackKind, String)> {
+/// Parses `interflow-<realm>.<kind>-<node>.service` into its slot. Any
+/// other name (the registrar unit, operator files) is not a node unit →
+/// `None`. The `.` delimiter is unambiguous: realm and node names exclude
+/// `.`, while both may contain `-`.
+fn parse_unit_name(path: &Path) -> Option<(String, PackKind, String)> {
     let name = path.file_name()?.to_str()?;
     let rest = name.strip_prefix("interflow-")?.strip_suffix(".service")?;
-    let (kind_str, node) = rest.split_once('-')?;
+    let (realm, slot) = rest.split_once('.')?;
+    if realm.is_empty() {
+        return None;
+    }
+    let (kind_str, node) = slot.split_once('-')?;
     let kind = match kind_str {
         "ingress" => PackKind::Ingress,
         "agent" => PackKind::Agent,
         "hub" => PackKind::Hub,
         _ => return None,
     };
-    Some((kind, node.to_owned()))
+    (!node.is_empty()).then(|| (realm.to_owned(), kind, node.to_owned()))
 }
 
-fn scan_packs(packs_root: &Path) -> Vec<InstalledPack> {
-    let Ok(entries) = std::fs::read_dir(packs_root) else {
+/// Scans the realm-namespaced install root (`<root>/realms/<realm>/packs`).
+fn scan_packs(realms_root: &Path) -> Vec<InstalledPack> {
+    let Ok(realms) = std::fs::read_dir(realms_root) else {
         return Vec::new();
     };
     let mut packs = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    for realm_dir in realms.flatten() {
+        let name = realm_dir.file_name();
         let Some(name) = name.to_str() else { continue };
-        if is_history(name) || !entry.path().is_dir() {
+        if is_history(name) || !realm_dir.path().is_dir() {
             continue;
         }
-        let Ok((kind, node, realm)) = interflow_identity::pack_kind_node_realm_of(&entry.path())
-        else {
+        let Ok(entries) = std::fs::read_dir(realm_dir.path().join("packs")) else {
             continue;
         };
-        let roster =
-            interflow_identity::pack_roster_of(&entry.path()).map(|(generation, nodes)| {
-                (
-                    generation,
-                    nodes.into_iter().map(|n| (n.kind, n.node)).collect(),
-                )
+        for entry in entries.flatten() {
+            let pack_name = entry.file_name();
+            let Some(pack_name) = pack_name.to_str() else {
+                continue;
+            };
+            if is_history(pack_name) || !entry.path().is_dir() {
+                continue;
+            }
+            let Ok((kind, node, realm)) =
+                interflow_identity::pack_kind_node_realm_of(&entry.path())
+            else {
+                continue;
+            };
+            let roster =
+                interflow_identity::pack_roster_of(&entry.path()).map(|authority| PackRoster {
+                    scope: authority.scope,
+                    generation: authority.generation,
+                    nodes: authority
+                        .nodes
+                        .into_iter()
+                        .map(|node| (node.kind, node.node))
+                        .collect(),
+                });
+            packs.push(InstalledPack {
+                kind,
+                node,
+                realm,
+                dir: entry.path(),
+                roster,
             });
-        packs.push(InstalledPack {
-            kind,
-            node,
-            realm,
-            dir: entry.path(),
-            roster,
-        });
+        }
     }
     packs
 }
@@ -157,63 +198,91 @@ fn scan_units(unit_dir: &Path) -> Vec<UnitSlot> {
     entries
         .flatten()
         .map(|entry| entry.path())
-        .filter_map(|path| parse_unit_name(&path).map(|(kind, node)| UnitSlot { kind, node, path }))
+        .filter_map(|path| {
+            parse_unit_name(&path).map(|(realm, kind, node)| UnitSlot {
+                realm,
+                kind,
+                node,
+                path,
+            })
+        })
         .collect()
 }
 
-/// The newest roster per realm among the installed packs. A realm whose
-/// packs all predate the roster face (or whose policies are unreadable)
-/// simply has no entry — roster judgment is skipped for it, never guessed.
-/// Same-generation ties (two deployments minted independently) break on the
-/// directory name purely for determinism — a real rename/redeploy rides the
-/// same issuer lineage and lands strictly above the watermark.
-/// One realm's newest roster authority, with the directory name that won
-/// the same-generation tie-break (determinism only).
-type RealmRoster = (u64, String, Vec<(String, String)>);
+/// `(realm, scope)` — `""` scope is the realm-wide document.
+type RosterScope = (String, String);
+/// The signed roster rows as `(kind, node)` pairs.
+type RosterRows = Vec<(String, String)>;
 
-fn newest_rosters(packs: &[InstalledPack]) -> BTreeMap<String, (u64, Vec<(String, String)>)> {
-    let mut by_realm: BTreeMap<String, RealmRoster> = BTreeMap::new();
+/// The newest roster per `(realm, scope)` among the installed packs. Scopes
+/// are independent lineages, so generations are only compared within one
+/// scope — a workspace slice's number says nothing about another
+/// workspace's or the realm document's. A scope whose packs all predate the
+/// roster face (or whose policies are unreadable) simply has no entry —
+/// roster judgment is skipped for it, never guessed. Same-generation ties
+/// break on the directory name purely for determinism.
+fn newest_rosters_by_scope(packs: &[InstalledPack]) -> BTreeMap<RosterScope, (u64, RosterRows)> {
+    let mut by_scope: BTreeMap<RosterScope, (u64, String, RosterRows)> = BTreeMap::new();
     for pack in packs {
-        let Some((generation, roster)) = &pack.roster else {
+        let Some(roster) = &pack.roster else {
             continue;
         };
+        let key = (pack.realm.clone(), roster.scope.clone());
         let dir_name = pack
             .dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let better = by_realm
-            .get(&pack.realm)
+        let better = by_scope
+            .get(&key)
             .is_none_or(|(current_gen, current_dir, _)| {
-                (*generation, &dir_name) > (*current_gen, current_dir)
+                (roster.generation, &dir_name) > (*current_gen, current_dir)
             });
         if better {
-            by_realm.insert(pack.realm.clone(), (*generation, dir_name, roster.clone()));
+            by_scope.insert(key, (roster.generation, dir_name, roster.nodes.clone()));
         }
     }
-    by_realm
+    by_scope
         .into_iter()
-        .map(|(realm, (generation, _, roster))| (realm, (generation, roster)))
+        .map(|(key, (generation, _, nodes))| (key, (generation, nodes)))
         .collect()
 }
 
-/// Scans one host's footprint: `unit_dir` (system layout: the systemd unit
-/// directory; self-contained layouts: `<root>/systemd`) and `packs_root`.
-/// Purely read-only; findings are named, never acted on.
-pub fn scan(unit_dir: &Path, packs_root: &Path) -> Vec<ReconcileFinding> {
-    let packs = scan_packs(packs_root);
+/// The roster that covers one pack: the realm-wide document when the realm
+/// has one, otherwise the pack's own scope. `None` = unjudgeable.
+fn covering_roster<'a>(
+    rosters: &'a BTreeMap<RosterScope, (u64, RosterRows)>,
+    pack: &InstalledPack,
+) -> Option<&'a (u64, RosterRows)> {
+    let realm_scope = (pack.realm.clone(), String::new());
+    if let Some(roster) = rosters.get(&realm_scope) {
+        return Some(roster);
+    }
+    let own_scope = pack.roster.as_ref()?.scope.clone();
+    rosters.get(&(pack.realm.clone(), own_scope))
+}
+
+/// Scans one host's footprint.
+///
+/// `unit_dir` is the systemd unit directory (self-contained layouts use
+/// `<root>/systemd`); `realms_root` is the realm-namespaced install root
+/// (`<root>/realms`). Purely read-only; findings are named, never acted
+/// on.
+pub fn scan(unit_dir: &Path, realms_root: &Path) -> Vec<ReconcileFinding> {
+    let packs = scan_packs(realms_root);
     let units = scan_units(unit_dir);
-    let rosters = newest_rosters(&packs);
+    let rosters = newest_rosters_by_scope(&packs);
     let unit_dir_exists = unit_dir.is_dir();
+    let same_slot = |unit: &UnitSlot, pack: &InstalledPack| {
+        unit.realm == pack.realm && unit.kind == pack.kind && unit.node == pack.node
+    };
 
     let mut findings = Vec::new();
     // 1. Units with no installed pack.
     for unit in &units {
-        if !packs
-            .iter()
-            .any(|p| p.kind == unit.kind && p.node == unit.node)
-        {
+        if !packs.iter().any(|pack| same_slot(unit, pack)) {
             findings.push(ReconcileFinding {
+                realm: unit.realm.clone(),
                 kind: unit.kind,
                 node: unit.node.clone(),
                 detail: FindingDetail::UnitWithoutPack,
@@ -223,7 +292,7 @@ pub fn scan(unit_dir: &Path, packs_root: &Path) -> Vec<ReconcileFinding> {
     for pack in &packs {
         // 2. The signed roster: absent membership names retired/renamed
         //    leftovers, pack AND unit together.
-        let roster_knows_it = rosters.get(&pack.realm).is_none_or(|(_, roster)| {
+        let roster_knows_it = covering_roster(&rosters, pack).is_none_or(|(_, roster)| {
             roster
                 .iter()
                 .any(|(kind, node)| *kind == pack.kind.as_str() && node == &pack.node)
@@ -231,9 +300,10 @@ pub fn scan(unit_dir: &Path, packs_root: &Path) -> Vec<ReconcileFinding> {
         if !roster_knows_it {
             let unit = units
                 .iter()
-                .find(|u| u.kind == pack.kind && u.node == pack.node)
-                .map(|u| u.path.clone());
+                .find(|unit| same_slot(unit, pack))
+                .map(|unit| unit.path.clone());
             findings.push(ReconcileFinding {
+                realm: pack.realm.clone(),
                 kind: pack.kind,
                 node: pack.node.clone(),
                 detail: FindingDetail::OffRoster { unit },
@@ -241,12 +311,9 @@ pub fn scan(unit_dir: &Path, packs_root: &Path) -> Vec<ReconcileFinding> {
             continue;
         }
         // 3. A rostered pack with no unit on a unit-managed layout.
-        if unit_dir_exists
-            && !units
-                .iter()
-                .any(|u| u.kind == pack.kind && u.node == pack.node)
-        {
+        if unit_dir_exists && !units.iter().any(|unit| same_slot(unit, pack)) {
             findings.push(ReconcileFinding {
+                realm: pack.realm.clone(),
                 kind: pack.kind,
                 node: pack.node.clone(),
                 detail: FindingDetail::PackWithoutUnit,
@@ -261,10 +328,10 @@ pub fn scan(unit_dir: &Path, packs_root: &Path) -> Vec<ReconcileFinding> {
 ///
 /// A machine's nginx carries vhosts for the ingress nodes installed ON it,
 /// and the packs root is the host's own record of that set.
-pub fn installed_ingress_nodes(packs_root: &Path) -> Vec<String> {
-    let mut nodes: Vec<String> = scan_packs(packs_root)
+pub fn installed_ingress_nodes(realms_root: &Path, realm: &str) -> Vec<String> {
+    let mut nodes: Vec<String> = scan_packs(realms_root)
         .into_iter()
-        .filter(|pack| pack.kind == PackKind::Ingress)
+        .filter(|pack| pack.realm == realm && pack.kind == PackKind::Ingress)
         .map(|pack| pack.node)
         .collect();
     nodes.sort();
@@ -343,14 +410,17 @@ mod tests {
     /// Writes a minimal installable pack: pack.toml carrying the identity
     /// face plus (optionally) an embedded policy with a roster.
     fn write_pack(
-        packs_root: &Path,
+        realms_root: &Path,
         kind: &str,
         node: &str,
         realm: &str,
         generation: u64,
         roster: Option<&[(&str, &str)]>,
     ) -> PathBuf {
-        let dir = packs_root.join(format!("{kind}-{node}"));
+        let dir = realms_root
+            .join(realm)
+            .join("packs")
+            .join(format!("{kind}-{node}"));
         std::fs::create_dir_all(dir.join("policy")).unwrap();
         std::fs::write(
             dir.join("pack.toml"),
@@ -380,10 +450,10 @@ mod tests {
         dir
     }
 
-    fn write_unit(unit_dir: &Path, kind: &str, node: &str) {
+    fn write_unit(unit_dir: &Path, realm: &str, kind: &str, node: &str) {
         std::fs::create_dir_all(unit_dir).unwrap();
         std::fs::write(
-            unit_dir.join(format!("interflow-{kind}-{node}.service")),
+            unit_dir.join(format!("interflow-{realm}.{kind}-{node}.service")),
             "# unit\n",
         )
         .unwrap();
@@ -393,9 +463,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let units = root.join("systemd");
-        let packs = root.join("packs");
-        std::fs::create_dir_all(&packs).unwrap();
-        (tmp, units, packs)
+        let realms = root.join("realms");
+        std::fs::create_dir_all(&realms).unwrap();
+        (tmp, units, realms)
     }
 
     fn described(findings: &[ReconcileFinding]) -> Vec<String> {
@@ -415,9 +485,9 @@ mod tests {
         write_pack(&packs, "ingress", "ecs-edge", "expose", 8, Some(roster));
         write_pack(&packs, "hub", "ecs-hub", "mesh", 5, Some(roster));
         write_pack(&packs, "agent", "worker", "mesh", 5, Some(roster));
-        write_unit(&units, "ingress", "ecs-edge");
-        write_unit(&units, "hub", "ecs-hub");
-        write_unit(&units, "agent", "worker");
+        write_unit(&units, "expose", "ingress", "ecs-edge");
+        write_unit(&units, "mesh", "hub", "ecs-hub");
+        write_unit(&units, "mesh", "agent", "worker");
         assert!(
             scan(&units, &packs).is_empty(),
             "an in-service multi-realm host must produce zero findings"
@@ -436,10 +506,10 @@ mod tests {
         write_pack(&packs, "ingress", "edge", "expose", 4, Some(old_roster));
         write_pack(&packs, "hub", "ecs-hub", "mesh", 9, Some(new_roster));
         write_pack(&packs, "ingress", "ecs-edge", "expose", 9, Some(new_roster));
-        write_unit(&units, "hub", "promptcn");
-        write_unit(&units, "ingress", "edge");
-        write_unit(&units, "hub", "ecs-hub");
-        write_unit(&units, "ingress", "ecs-edge");
+        write_unit(&units, "mesh", "hub", "promptcn");
+        write_unit(&units, "expose", "ingress", "edge");
+        write_unit(&units, "mesh", "hub", "ecs-hub");
+        write_unit(&units, "expose", "ingress", "ecs-edge");
         let lines = described(&scan(&units, &packs));
         assert_eq!(lines.len(), 2, "exactly the two stale pairs: {lines:?}");
         for line in &lines {
@@ -453,8 +523,10 @@ mod tests {
             );
         }
         assert!(
-            lines.iter().any(|l| l.contains("hub-promptcn")
-                && l.contains("interflow-hub-promptcn.service")),
+            lines
+                .iter()
+                .any(|l| l.contains("realms/mesh/packs/hub-promptcn")
+                    && l.contains("interflow-mesh.hub-promptcn.service")),
             "the finding names the pack AND the unit: {lines:?}"
         );
         assert!(
@@ -472,14 +544,14 @@ mod tests {
         write_pack(&packs, "hub", "ecs-hub", "mesh", 9, Some(roster));
         write_pack(&packs, "ingress", "ecs-edge", "expose", 9, Some(roster));
         // The old ingress's unit survived its pack's removal.
-        write_unit(&units, "ingress", "edge");
+        write_unit(&units, "expose", "ingress", "edge");
         // The hub pack never got its unit.
-        write_unit(&units, "ingress", "ecs-edge");
+        write_unit(&units, "expose", "ingress", "ecs-edge");
         let lines = described(&scan(&units, &packs));
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines.iter().any(|l| l.contains(
-                "unit interflow-ingress-edge.service has no \
+                "unit interflow-expose.ingress-edge.service has no \
                  installed pack"
             ) && l.starts_with("⚠")),
             "the unit-without-pack danger is named: {lines:?}"
@@ -487,7 +559,8 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("packs/hub-ecs-hub has no unit") && l.starts_with("·")),
+                .any(|l| l.contains("realms/mesh/packs/hub-ecs-hub has no unit")
+                    && l.starts_with("·")),
             "the pack-without-unit hygiene note is named: {lines:?}"
         );
     }
@@ -500,23 +573,35 @@ mod tests {
         // Rollback + retirement archives + staging siblings.
         write_pack(&packs, "hub", "ecs-hub", "mesh", 9, None);
         std::fs::rename(
-            packs.join("hub-ecs-hub"),
-            packs.join("hub-ecs-hub.previous"),
+            packs.join("mesh").join("packs").join("hub-ecs-hub"),
+            packs
+                .join("mesh")
+                .join("packs")
+                .join("hub-ecs-hub.previous"),
         )
         .unwrap();
         write_pack(&packs, "ingress", "edge", "expose", 4, None);
         std::fs::rename(
-            packs.join("ingress-edge"),
-            packs.join("ingress-edge.retired-2026-11-04"),
+            packs.join("expose").join("packs").join("ingress-edge"),
+            packs
+                .join("expose")
+                .join("packs")
+                .join("ingress-edge.retired-2026-11-04"),
         )
         .unwrap();
-        std::fs::create_dir_all(packs.join(".staging-install-999")).unwrap();
-        write_unit(&units, "hub", "ecs-hub");
+        std::fs::create_dir_all(
+            packs
+                .join("mesh")
+                .join("packs")
+                .join(".staging-install-999"),
+        )
+        .unwrap();
+        write_unit(&units, "mesh", "hub", "ecs-hub");
         // A pre-epoch-3 pack (policy without the nodes face): roster judgment
         // is skipped — its unit exists, its pack parses, zero findings.
         write_pack(&packs, "agent", "laptop", "mesh", 2, None);
         write_pack(&packs, "hub", "ecs-hub", "mesh", 9, None);
-        write_unit(&units, "agent", "laptop");
+        write_unit(&units, "mesh", "agent", "laptop");
         assert!(
             scan(&units, &packs).is_empty(),
             "history and pre-roster shapes must stay silent"
@@ -528,7 +613,7 @@ mod tests {
     #[test]
     fn non_node_surfaces_are_ignored() {
         let (_tmp, units, packs) = temp_layout();
-        write_unit(&units, "hub", "ecs-hub");
+        write_unit(&units, "mesh", "hub", "ecs-hub");
         write_pack(&packs, "hub", "ecs-hub", "mesh", 9, None);
         std::fs::create_dir_all(&units).unwrap();
         std::fs::write(units.join("interflow-registrar.service"), "# unit\n").unwrap();

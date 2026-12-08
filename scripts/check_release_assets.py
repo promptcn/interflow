@@ -34,7 +34,13 @@ as a manual audit command from any clone of a public repository:
 Asset names come from `gh api` when the gh CLI is installed, otherwise from
 an anonymous REST read (GH_TOKEN, if set, raises the rate limit; the
 repository is GH_REPO / GITHUB_REPOSITORY, else the clone's origin remote).
-Exits non-zero naming every missing asset.
+The Releases API is eventually consistent: right after the parallel upload
+legs finish it can still serve the previous asset list, so the roster is
+polled — up to --attempts reads --interval seconds apart — and only a
+roster still incomplete on the last read fails (the v0.13.0 cut's
+verify-assets job ran four seconds after the final upload and read a stale
+page; the page itself was complete). Exits non-zero naming every missing
+asset.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from collections import Counter
 
@@ -180,6 +187,18 @@ def main() -> None:
         help="path to release.yml (default: %(default)s)",
     )
     ap.add_argument("--tag", required=True, help="release tag, e.g. v0.12.0")
+    ap.add_argument(
+        "--attempts",
+        type=int,
+        default=10,
+        help="how many times to read the page before a gap is final (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--interval",
+        type=float,
+        default=20.0,
+        help="seconds between reads (default: %(default)s)",
+    )
     args = ap.parse_args()
 
     try:
@@ -194,26 +213,42 @@ def main() -> None:
         sys.exit(1)
 
     expected = expected_cli(job_block(text, "build-matrix"), args.tag)
+    gui_classes = expected_gui(job_block(text, "gui"))
 
-    assets = [name.strip() for name in asset_names(args.tag) if name.strip()]
-    actual = set(assets)
+    def gaps(assets: list[str]) -> list[str]:
+        actual = set(assets)
+        missing = [name for name in expected if name not in actual]
+        for ext, count in gui_classes:
+            have = [a for a in assets if a.endswith(ext) and not a.endswith(".sha256")]
+            have_sha = [a for a in assets if a.endswith(f"{ext}.sha256")]
+            if len(have) < count:
+                missing.append(
+                    f"{count} x *{ext} (found {len(have)}: {', '.join(have) or 'none'})"
+                )
+            if len(have_sha) < count:
+                missing.append(
+                    f"{count} x *{ext}.sha256 (found {len(have_sha)}: "
+                    f"{', '.join(have_sha) or 'none'})"
+                )
+        return missing
 
-    missing = [name for name in expected if name not in actual]
-    for ext, count in expected_gui(job_block(text, "gui")):
-        have = [a for a in assets if a.endswith(ext) and not a.endswith(".sha256")]
-        have_sha = [a for a in assets if a.endswith(f"{ext}.sha256")]
-        if len(have) < count:
-            missing.append(
-                f"{count} x *{ext} (found {len(have)}: {', '.join(have) or 'none'})"
+    assets: list[str] = []
+    missing: list[str] = []
+    for attempt in range(1, args.attempts + 1):
+        assets = [name.strip() for name in asset_names(args.tag) if name.strip()]
+        missing = gaps(assets)
+        if not missing:
+            break
+        if attempt < args.attempts:
+            print(
+                f"==> release {args.tag}: {len(assets)} assets so far, roster incomplete "
+                f"({len(missing)} gap(s)) — reading again in {args.interval}s "
+                f"(attempt {attempt}/{args.attempts})"
             )
-        if len(have_sha) < count:
-            missing.append(
-                f"{count} x *{ext}.sha256 (found {len(have_sha)}: "
-                f"{', '.join(have_sha) or 'none'})"
-            )
+            time.sleep(args.interval)
 
     print(f"==> release {args.tag}: {len(assets)} assets on the page")
-    for a in sorted(actual):
+    for a in sorted(assets):
         print(f"    {a}")
 
     if missing:
@@ -222,7 +257,7 @@ def main() -> None:
             print(f"FAIL: missing expected asset: {m}", file=sys.stderr)
         print(
             "FAIL: the Release page does not carry the full matrix roster "
-            "(see above) — a partial release shipped",
+            f"after {args.attempts} read(s) (see above) — a partial release shipped",
             file=sys.stderr,
         )
         sys.exit(1)

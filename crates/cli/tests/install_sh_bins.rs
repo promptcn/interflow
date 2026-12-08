@@ -143,7 +143,11 @@ fn byte_identical_bins_skip_changed_bins_copy() {
     // The self-contained layout carries the packs root too — the tree a
     // container or test sandbox gets.
     assert!(
-        dst.path().join("packs").is_dir(),
+        dst.path()
+            .join("realms")
+            .join("promptcn")
+            .join("packs")
+            .is_dir(),
         "packs/ prepared under --root"
     );
 }

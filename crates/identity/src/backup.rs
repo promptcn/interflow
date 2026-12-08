@@ -81,7 +81,8 @@ fn parse_identity(identity: &str) -> Result<crate::envelope::SecretKey> {
     })
 }
 
-/// The public recipient half of an offline recovery identity. Restore prints
+/// The public recipient half of an offline recovery identity.
+///
 /// it so the operator can re-arm backups with `backup init --recipient` and
 /// keep using the one identity they already stored — the recipient is public
 /// data (it lives in every `backup.json`), so printing it leaks nothing.
@@ -202,13 +203,13 @@ fn resolve_backup_dir(store_root: &Path, backup_dir: &Path) -> Result<PathBuf> {
     Ok(match backup_dir.canonicalize() {
         Ok(canonical) => canonical,
         Err(_) => std::env::current_dir()
-            .map(|cwd| cwd.join(backup_dir))
-            .unwrap_or_else(|_| backup_dir.to_owned()),
+            .map_or_else(|_| backup_dir.to_owned(), |cwd| cwd.join(backup_dir)),
     })
 }
 
 /// Writes the backup configuration (one-time; refuses to overwrite —
 /// changing the key is [`rekey`], moving the directory is [`relocate`]).
+///
 /// Creates the backup directory so writability fails here, not at the first
 /// checkpoint.
 pub fn configure(
@@ -245,6 +246,7 @@ pub fn configure(
 }
 
 /// Replaces the encryption recipient, keeping directory and retention.
+///
 /// Existing backups remain readable only by the OLD identity — checkpoint
 /// immediately after rekeying so the newest version follows the new key.
 pub fn rekey(store_root: &Path, new_recipient: &str) -> Result<BackupConfig> {
@@ -256,13 +258,14 @@ pub fn rekey(store_root: &Path, new_recipient: &str) -> Result<BackupConfig> {
         ));
     };
     parse_recipient(new_recipient)?;
-    cfg.recipient = new_recipient.trim().to_owned();
+    new_recipient.trim().clone_into(&mut cfg.recipient);
     cfg.initialized_at = crate::timestamp::rfc3339_now()?;
     write_config(store_root, &cfg)?;
     Ok(cfg)
 }
 
 /// Moves the backup target directory, keeping recipient and retention.
+///
 /// Prior versions stay in the old directory — readable by the same recovery
 /// identity, untouched by the new directory's retention — while new
 /// checkpoints land in the new one. This is the sanctioned way to point
@@ -316,7 +319,8 @@ pub enum Checkpoint {
 }
 
 /// Writes a new encrypted, versioned checkpoint of the store, or reports
-/// that nothing changed. The tar is deterministic (sorted entries, mtimes
+/// that nothing changed.
+///
 /// zeroed), so the content hash — and with it the version name — is a pure
 /// function of file contents and modes.
 pub fn checkpoint(store_root: &Path) -> Result<Checkpoint> {
@@ -436,7 +440,9 @@ fn list_versions(backup_dir: &Path) -> Result<Vec<Version>> {
         // envelope) and `.age` (legacy, pre-envelope — still orderable and
         // retention-prunable; opening one fails with the legacy-format
         // error instead of silently vanishing from the version list).
-        if !(name.starts_with(NAME_PREFIX) && (name.ends_with(".ifseal") || name.ends_with(".age")))
+        let extension = Path::new(&name).extension();
+        if !(name.starts_with(NAME_PREFIX)
+            && extension.is_some_and(|ext| ext == "ifseal" || ext == "age"))
         {
             continue;
         }
@@ -716,10 +722,11 @@ pub fn verify(backup_file: &Path, identity: &str) -> Result<VerifyReport> {
     let mut certs = Vec::new();
     let mut key_files = 0;
     for file in &files {
-        if file.rel.ends_with(".key") {
+        let extension = Path::new(&file.rel).extension();
+        if extension.is_some_and(|ext| ext == "key") {
             key_files += 1;
         }
-        if file.rel.ends_with(".crt") {
+        if extension.is_some_and(|ext| ext == "crt") {
             for der in crate::pem_certs(&file.bytes)? {
                 let (_, cert) = x509_parser::parse_x509_certificate(&der).map_err(|e| {
                     Error::issuance(format!("certificate in backup member {:?}", file.rel))
@@ -762,9 +769,7 @@ pub struct RestoreReport {
 /// Refuses a non-empty target so a live store is never overwritten.
 pub fn restore(backup_file: &Path, identity: &str, to_dir: &Path) -> Result<RestoreReport> {
     if to_dir.exists() {
-        let empty = std::fs::read_dir(to_dir)
-            .map(|mut d| d.next().is_none())
-            .unwrap_or(false);
+        let empty = std::fs::read_dir(to_dir).is_ok_and(|mut d| d.next().is_none());
         if !empty {
             return Err(Error::issuance(format!(
                 "restore target {} is not empty — move it aside first (a live issuer store is \
@@ -863,8 +868,10 @@ pub struct BackupStatus {
 }
 
 /// Computes backup health: configuration, version inventory, and whether
-/// the newest checkpoint matches the store's current content (with dedup,
-/// a mismatch means a mutation happened without a successful checkpoint).
+/// the newest checkpoint matches the store's current content.
+///
+/// With dedup, a mismatch means a mutation happened without a successful
+/// checkpoint.
 pub fn status(store_root: &Path) -> Result<BackupStatus> {
     let cfg = config(store_root)?;
     let Some(cfg) = cfg else {
@@ -1079,11 +1086,11 @@ mod tests {
             while i + 512 <= bytes.len() {
                 if bytes[i..i + 16].starts_with(b"realm-issuer.crt") {
                     let block = &mut bytes[i..i + 512];
-                    for b in block[..100].iter_mut() {
+                    for b in &mut block[..100] {
                         *b = 0;
                     }
                     block[..7].copy_from_slice(b"../evil");
-                    for b in block[148..156].iter_mut() {
+                    for b in &mut block[148..156] {
                         *b = b' ';
                     }
                     let sum: u64 = block.iter().map(|&b| u64::from(b)).sum();
@@ -1353,7 +1360,7 @@ mod tests {
         let s0 = status(&root).unwrap();
         assert!(s0.newest_is_current);
         let backup_dir = s0.config.clone().unwrap().backup_dir;
-        let current_hash8 = s0.current_hash8.clone().unwrap();
+        let current_hash8 = s0.current_hash8.unwrap();
 
         // A decoy with an OLDER name timestamp carrying today's content —
         // what a synced-in copy of last week's backup looks like.
@@ -1373,7 +1380,7 @@ mod tests {
         for v in list_versions(&backup_dir).unwrap() {
             set_mtime(&v.path, reset);
         }
-        set_mtime(&decoy, reset + std::time::Duration::from_secs(86_400));
+        set_mtime(&decoy, reset + std::time::Duration::from_hours(24));
         assert!(
             status(&root).unwrap().newest_is_current,
             "newest must follow the name timestamp, not the reset mtime"

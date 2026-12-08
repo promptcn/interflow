@@ -14,6 +14,157 @@ the first public release carrying this changelog.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-09
+
+### Added
+
+- CLI: `interflow-cli realm add <realm>` provisions a realm in one command
+  — deployment tree (`~/interflow-deployments/<realm>/`), manifest,
+  issuer store, automatic backups and the rendered dist tree — refusing to
+  overwrite an existing realm. A preflight refuses a listener address a
+  sibling deployment already declares (`--allow-address-reuse` for realms
+  on different hosts), and the new `[registrar].listen` gives each realm
+  its own loopback registrar port.
+
+### Security
+
+- Policy distribution is now per workspace: mesh and expose agents receive
+  only their own workspace's signed slice of the runtime policy instead of
+  the realm-wide document. The hub derives the tenant from the client
+  certificate chain and serves that workspace's services, ingress
+  authorizations, outbound mesh rules, egress offers, routes and roster
+  rows; the realm-wide document (cross-workspace admission and ingress
+  routing) stays with the hub and ingress hosts. A slice self-identifies
+  (`workspace`), is independently signed, and carries its own generation,
+  so a policy edit in one workspace no longer re-signs or re-delivers
+  another workspace's slice. Agent packs embed their workspace slice;
+  hub and ingress packs embed the realm document plus one slice per
+  tenant. The signed policy format epoch advances to 4. A pre-epoch
+  `state/policy` document is rejected (scope mismatch) and the embedded
+  slice keeps serving until the next pull replaces it.
+
+### Changed
+
+- Server-side installation is realm-namespaced so several realms can share
+  one host without colliding: packs install to
+  `/srv/interflow/realms/<realm>/packs/<kind>-<node>` and units are named
+  `interflow-<realm>.<kind>-<node>.service` (the registrar unit:
+  `interflow-<realm>.registrar.service`, paths under
+  `/srv/interflow/realms/<realm>/registrar/`). The `.` delimiter keeps
+  unit names parseable even when realm and node both contain hyphens.
+  `doctor host` and `node retire` speak the new layout.
+- Manifest validation now parses every ingress listener
+  (`listen`/`control_listen`/`quic_listen`/`[edge].acme_http_listen`) and
+  the registrar listener at plan time, rejecting port 0, non-loopback
+  registrar addresses and same-node duplicate binds — a typo dies in
+  `plan validate` instead of at node boot.
+- `interflow-cli plan apply` re-renders only the packs whose identity face
+  actually moved instead of every pack on any identity edit. The identity
+  face is now computed per pack (`Manifest::pack_face`: realm, resolved
+  dial endpoint, identity mode/TTL, registrar, role, trust scope and
+  listener/topology inputs), and each pack's generation is its own lineage
+  (on-disk `pack.toml` + 1, above any staging sibling). A trust-material
+  probe re-renders a pack whose embedded CA certificates or policy key no
+  longer match the issuer store (the manifest text cannot show a CA
+  replacement), and embedded CRL snapshots are scoped to the issuers each
+  pack actually trusts — a revoke in an untrusted workspace no longer
+  re-renders this pack. `plan diff` and `plan stage` name the affected
+  packs; staged nodes whose packs are unaffected still ship.
+- Build: `interflow-identity` now inherits the workspace lint set
+  (`[lints] workspace = true` — the one crate that never carried it), and
+  the 249 findings that exposed are fixed rather than allowed: checked
+  integer conversions replace `as` casts at the SQLite / `time` /
+  `humantime` width boundaries (a negative stored policy generation, or one
+  past `i64::MAX`, is now a reported error instead of a wrapped number),
+  file-extension checks go through `Path::extension` instead of string
+  suffixes, `LeafTtl` gained `whole_seconds()` so pack metadata's
+  `leaf_ttl_secs` comes from one checked conversion, long doc-comment
+  first paragraphs are split for rustdoc, plus test and clippy hygiene
+  (merged match arms, borrowed arguments, `assert_eq!` on empty values).
+  No behavior change beyond the two conversion error paths.
+- Build: the Rust toolchain is bumped from 1.99.1 to 1.100.1
+  (`rust-toolchain.toml`; the Docker image's builder moves to
+  `rust:1.100.1-slim`) — the first bump under the exact pin, made as its
+  own change with the new lints fixed in it. Clippy 1.100's
+  `redundant_clone` sees one more clone (the GUI's desired-start failure
+  path) and three in the mesh e2e tests; its new `empty_enums` lint fires
+  on the variantless enum `serde_derive` generates for the fieldless
+  `WorkspaceConfig`, which a module-scoped `#[expect]` records as
+  derive-generated; and the non-unix `settle_ownership` stub now carries
+  the same two clippy allowances as the tree's other non-unix stubs, which
+  the lint set reaches now that `interflow-identity` inherits it. No
+  behavior change.
+
+### Fixed
+
+- Fleet snapshots (`status snapshot --out`) now carry their own schema
+  counter (`snapshot_schema`, `FLEET_SNAPSHOT_SCHEMA_VERSION`), independent
+  of the pack format epoch, so a baseline captured before a format-epoch
+  upgrade stays readable: `status diff` and
+  `doctor link --upgrade-check --baseline` load it instead of refusing it
+  with "different format epochs". The wire `GET /snapshot` document keeps
+  the same reader rule as the file — accept a schema at or below this
+  build's, refuse newer by name — while `format_version` remains only the
+  capture-time epoch for provenance. `doctor link --upgrade-check
+  --baseline` and `status diff` now share one loader.
+- `doctor link --hub` names the failing categories in its error instead of
+  telling the operator to look for `✘` rows that may not exist: connection
+  quality, silent policy/CRL faces, silent watchers, stuck queued ops,
+  mixed build strings, watermark inversion, a missing policy bundle, and
+  critical credentials are each named with the legs carrying them. Every
+  row that fails the reading now renders `✘`; `⚠` is reserved for
+  warnings that do not fail it.
+- GUI (macOS): `src-tauri/tauri.conf.json` now configures whole-bundle ad-hoc
+  code signing (`bundle.macOS.signingIdentity = "-"`), sealing `Info.plist`,
+  the `com.interflow.app` bundle identifier, and `Contents/Resources/` into the
+  `.app` signature instead of leaving only the arm64 linker's unsealed
+  `linker-signed` ad-hoc directory (which failed `codesign --verify` with
+  `code has no resources but signature indicates they must be present` and
+  caused Gatekeeper to reject quarantined cross-machine installs as damaged
+  with no Open Anyway path). First launch of a downloaded macOS DMG still
+  requires one-time approval in **System Settings → Privacy & Security → Open
+  Anyway** because bundles are not Apple-notarized; `APPLE_SIGNING_IDENTITY`
+  overrides the default if Developer ID signing is configured later.
+- GUI (packaging): gated the dev-only `export-bindings` binary behind a new
+  `export-bindings` Cargo feature (`required-features = ["export-bindings"]` in
+  `src-tauri/Cargo.toml`) so release GUI bundles across macOS, Windows, and
+  Linux no longer compile or ship the codegen tool alongside `interflow-gui`
+  (removing ~19.5 MB from `Interflow.app/Contents/MacOS/`). Both local
+  `scripts/build-dmg.sh` and `.github/workflows/release.yml` now run a shared
+  macOS DMG verification gate (`scripts/lib/build_guard.sh --verify-macos-dmg`)
+  enforcing `codesign --verify --deep --strict`, bound `Info.plist` /
+  `CodeResources`, no `linker-signed` flag, exact bundle identifier, and a
+  single `interflow-gui` executable under `Contents/MacOS/`.
+- Dependencies: `serde_json` 1.0.150 → 1.0.157 clears RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (RawValue deserialization that
+  bypassed JSON validation and the nesting-depth limit, and non-UTF-8 error
+  text for boolean map keys), and `pin-project-lite` 0.2.17 → 0.2.19
+  replaces a yanked release — `cargo deny` stays green.
+
+### Migration
+
+- Signed policy format epoch 4 (per-workspace scope). Run
+  `interflow-cli plan apply` from the issuer machine and upgrade every
+  hub, ingress, and agent together: epoch-3 packs are rejected at load
+  (`pack format_version must be 4`) and mixed-version peers fail closed at
+  the first frame. There is no coexistence window and no migration tool;
+  apply re-renders every pack, writes the realm document plus per-workspace
+  slices to `dist/policy/workspaces/<workspace>/`, and publishes them
+  when the hub is reachable. A manually distributed agent update must now
+  carry its own workspace slice, not `dist/policy/policy.toml`. Hub and
+  ingress packs gain `policy/workspaces/`; `state/policy/workspaces/` is
+  the hub's slice update channel.
+- Realm-scoped install layout: `node install` now writes
+  `interflow-<realm>.<kind>-<node>.service` and
+  `/srv/interflow/realms/<realm>/packs/<kind>-<node>`. After upgrading,
+  re-run `node install` for every node; disable and remove the old
+  `interflow-<kind>-<node>.service` unit and archive the old
+  `/srv/interflow/packs/<kind>-<node>` directory (the state it carries —
+  `state/` and `audit.jsonl` — moves with the pack, so install the new
+  pack first and let `doctor host` name leftovers). The registrar unit is
+  renamed the same way and its bootstrap comments now point at
+  `/srv/interflow/realms/<realm>/registrar/`.
+
 ## [0.13.0] - 2026-12-01
 
 ### Added

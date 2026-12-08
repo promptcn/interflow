@@ -1,6 +1,6 @@
 {
   "name": "interflow",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Interflow GUI (Tauri 2 + React): pack-driven agent frontend and tooling.",
   "private": true,
   "scripts": {
@@ -9,7 +9,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "gen:bindings": "cargo run --manifest-path src-tauri/Cargo.toml --bin export-bindings -- src/bindings.ts"
+    "gen:bindings": "cargo run --manifest-path src-tauri/Cargo.toml --features export-bindings --bin export-bindings -- src/bindings.ts"
   },
   "author": "PromptcnAI",
   "license": "Apache-2.0",

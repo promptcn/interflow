@@ -18,7 +18,7 @@
 //! Backlog: (internal design notes)
 //! and (internal design notes).
 
-use super::{Divergence, PolicyWatermarks, TreeStale};
+use super::{Divergence, PackIds, PolicyWatermarks};
 use std::path::Path;
 
 /// What the read face (`plan diff`) promises about the next `plan apply`.
@@ -33,7 +33,7 @@ pub mod promise {
     /// publishes; no pack re-renders).
     pub const POLICY_ONLY_FAST_PATH: &str = "takes the policy-only fast path";
     /// Every pack re-renders (identity edits, a stale tree).
-    pub const RERENDERS_EVERY_PACK: &str = "re-renders every pack";
+    pub const RERENDERS_AFFECTED_PACKS: &str = "re-renders the affected packs";
     /// The pack-tree freshness probes fired.
     pub const PACK_TREE_IS_STALE: &str = "pack tree is stale";
     /// The re-render mints and publishes a generation above the watermarks.
@@ -73,7 +73,7 @@ pub mod action {
     /// The stale-tree full render: packs re-render AND a generation
     /// publishes.
     pub const RERENDERING_AND_PUBLISHING: &str =
-        "re-rendering every pack and publishing above the watermarks";
+        "re-rendering the affected packs and publishing above the watermarks";
     /// The diverged-watermarks re-publish.
     pub const REPUBLISHING_ABOVE_THE_WATERMARKS: &str = "re-publishing above the watermarks";
     /// A generation landed on the hub.
@@ -118,24 +118,27 @@ pub(super) fn policy_edits_pending() -> String {
     )
 }
 
-pub(super) fn identity_edits_pending() -> String {
+pub(super) fn identity_edits_pending(affected: &PackIds) -> String {
     format!(
-        "identity-face edits pending — the next `plan apply` {}",
-        promise::RERENDERS_EVERY_PACK
+        "identity-face edits pending ({} affected pack(s): {}) — the next `plan apply` {}",
+        affected.len(),
+        affected.iter().cloned().collect::<Vec<_>>().join(", "),
+        promise::RERENDERS_AFFECTED_PACKS
     )
 }
 
-/// The stale-tree prediction: the probe's finding verbatim ([`TreeStale::fact`]),
-/// then what apply does about it — render AND publish, the half the ✔ line
-/// used to leave unsaid.
-pub(super) fn pack_tree_stale_preview(stale: &TreeStale) -> String {
+/// The stale-tree prediction: the probe's findings verbatim
+/// (`TreeStale::fact`), then what apply does about it — render AND publish,
+/// the half the ✔ line used to leave unsaid.
+pub(super) fn pack_tree_stale_preview(facts: &[String], affected: &PackIds) -> String {
     format!(
-        "{} — {} — the next `plan apply` {} and {} ({})",
+        "{} — {} — the next `plan apply` {} ({} pack(s): {}) and {}",
         promise::PACK_TREE_IS_STALE,
-        stale.fact(),
-        promise::RERENDERS_EVERY_PACK,
-        promise::PUBLISHES_ABOVE_THE_WATERMARKS,
-        stale.consequence()
+        facts.join("; "),
+        promise::RERENDERS_AFFECTED_PACKS,
+        affected.len(),
+        affected.iter().cloned().collect::<Vec<_>>().join(", "),
+        promise::PUBLISHES_ABOVE_THE_WATERMARKS
     )
 }
 
@@ -230,13 +233,14 @@ pub(super) fn baseline_cache_refresh_action() -> String {
 
 /// The stale-tree ✔ line — the same [`TreeStale::fact`] the preview embeds,
 /// then the action in the present tense.
-pub(super) fn pack_tree_stale_action(stale: &TreeStale) -> String {
+pub(super) fn pack_tree_stale_action(facts: &[String], affected: &PackIds) -> String {
     format!(
-        "{} {} — {} ({})",
+        "{} {} — {} ({} pack(s): {})",
         action::MANIFEST_UNCHANGED_BUT,
-        stale.fact(),
+        facts.join("; "),
         action::RERENDERING_AND_PUBLISHING,
-        stale.consequence()
+        affected.len(),
+        affected.iter().cloned().collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -270,12 +274,14 @@ pub(super) fn watermarks_diverged_action(
         watermarks.dist,
         watermarks
             .hub
-            .map_or_else(|| "unreachable".to_string(), |hub| hub.floor.to_string()),
-        watermarks.hub.map_or_else(
+            .as_ref()
+            .map_or_else(|| "unreachable".to_string(), |hub| hub.floor.to_string(),),
+        watermarks.hub.as_ref().map_or_else(
             || "unreachable".to_string(),
-            |hub| hub
-                .serving
-                .map_or_else(|| "not reported".to_string(), |s| s.to_string())
+            |hub| {
+                hub.serving
+                    .map_or_else(|| "not reported".to_string(), |s| s.to_string())
+            },
         ),
         divergence.narrate(),
         action::REPUBLISHING_ABOVE_THE_WATERMARKS

@@ -1,74 +1,85 @@
-//! The identity-face digest: which parts of a [`Manifest`] the applied
-//! baseline's `stripped_manifest_digest` covers.
+//! The identity-face digests: what the applied baseline's
+//! `stripped_manifest_digest` covers.
 //!
 //! The digest answers one question for `plan apply` / `plan diff`: "did the
 //! identity/trust/dial face of the declaration move since the last apply?"
-//! Everything the signed policy carries and a node can hot-apply (mesh
-//! rules, services, routes) is emptied before hashing, so a policy-only
-//! edit leaves the digest alone and takes the policy-only fast path, while
-//! any other edit re-renders every pack.
-//!
-//! The policy lists are emptied by CONTENT, not by existence: what a pack
-//! bakes in from their shape — an agent's role, the workspaces its trust
-//! bundle anchors — is identity material no signed bundle delivers later,
-//! so it rides the digest as an annex. The annex is read through
-//! [`Manifest::agent_pack_shape`], the same function the pack renderer
-//! calls: the digest counts as identity exactly what the pack carries.
+//! The face is computed **per pack** from [`Manifest::pack_face`] — exactly
+//! what that pack's render bakes (identity, dial endpoint, role, trust
+//! scope, listener/topology inputs). Policy content (services, routes,
+//! mesh rules and the roster) never appears, so a policy-only edit leaves
+//! every face alone and takes the policy-only fast path. An identity edit
+//! moves only the faces it actually touches, so apply re-renders only those
+//! packs.
 //!
 //! The digest is a cache of the applied declaration snapshot, not a truth
 //! of its own: when it disagrees with a freshly computed one, the two
 //! declaration texts are compared under this same rule (`plan`'s snapshot
 //! arbitration) — so the rule needs no version label. Evolving the rule is
-//! safe by construction: the same text, stripped by the same rule,
-//! compares equal whatever the recorded digest was produced by.
+//! safe by construction: the same text, faced by the same rule, compares
+//! equal whatever the recorded digest was produced by.
 
-use crate::manifest::{AgentPackShape, Manifest};
+use crate::manifest::Manifest;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 
-/// The digest of `manifest` with its policy face emptied: `sha256:<hex>`
-/// of the pack-shape annex followed by the canonical JSON of the stripped
-/// manifest.
-pub fn identity_face_digest(manifest: &Manifest) -> Result<String> {
-    // The annex reads the policy lists' shape — taken before the strip
-    // empties them.
-    let annex: BTreeMap<&str, AgentPackShape> = manifest
-        .agent
-        .keys()
-        .filter_map(|agent_id| {
-            manifest
-                .agent_pack_shape(agent_id)
-                .map(|shape| (agent_id.as_str(), shape))
-        })
-        .collect();
-    let mut stripped = manifest.clone();
-    strip_policy_face(&mut stripped);
-    let annex = serde_json::to_string(&annex)
-        .map_err(|e| Error::serialize("pack shape annex serialization").with_source(e))?;
-    let stripped = serde_json::to_string(&stripped)
-        .map_err(|e| Error::serialize("manifest serialization").with_source(e))?;
-    Ok(format!(
-        "sha256:{}",
-        interflow_util::sha256_hex(format!("{annex}\n{stripped}").as_bytes())
-    ))
+/// One digest per pack, keyed `"<kind>/<node>"` (the pack directory
+/// identity).
+pub fn pack_face_digests(manifest: &Manifest) -> Result<BTreeMap<String, String>> {
+    let mut faces = BTreeMap::new();
+    insert_faces(
+        manifest,
+        crate::pack::PackKind::Hub,
+        manifest.mesh.hub.keys(),
+        &mut faces,
+    )?;
+    insert_faces(
+        manifest,
+        crate::pack::PackKind::Ingress,
+        manifest.ingress.keys(),
+        &mut faces,
+    )?;
+    insert_faces(
+        manifest,
+        crate::pack::PackKind::Agent,
+        manifest.agent.keys(),
+        &mut faces,
+    )?;
+    Ok(faces)
 }
 
-/// Empties the policy material the identity face does not count: mesh rule
-/// lists, each agent's services, and the top-level routes — the whole
-/// hot-applied policy face.
-fn strip_policy_face(manifest: &mut Manifest) {
-    for agent in manifest.agent.values_mut() {
-        agent.mesh_ingress.clear();
-        agent.mesh_egress.clear();
-        agent.services.clear();
+fn insert_faces<'a>(
+    manifest: &Manifest,
+    kind: crate::pack::PackKind,
+    nodes: impl Iterator<Item = &'a String>,
+    faces: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for node in nodes {
+        let Some(face) = manifest.pack_face(kind, node) else {
+            continue;
+        };
+        let bytes = serde_json::to_vec(&face)
+            .map_err(|e| Error::serialize("pack face serialization").with_source(e))?;
+        faces.insert(
+            format!("{}/{}", kind.as_str(), node),
+            format!("sha256:{}", interflow_util::sha256_hex(&bytes)),
+        );
     }
-    manifest.route.clear();
+    Ok(())
+}
+
+/// The digest of the whole per-pack face table — the cached summary the
+/// applied baseline stores.
+pub fn identity_face_digest(manifest: &Manifest) -> Result<String> {
+    let faces = serde_json::to_vec(&pack_face_digests(manifest)?)
+        .map_err(|e| Error::serialize("pack face table serialization").with_source(e))?;
+    Ok(format!("sha256:{}", interflow_util::sha256_hex(&faces)))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::manifest::AgentPackShape;
 
     const EXPOSE_FACE: &str = r#"
 [realm]
@@ -257,6 +268,37 @@ address = "127.0.0.1:8080"
         );
         assert_ne!(incoming, MESH_FACE, "fixture edit anchor missing");
         assert_ne!(digest_of(&incoming), base);
+    }
+
+    /// Per-pack faces: adding one agent moves only that agent's face (and
+    /// the hub's only when its served-workspace set changes) — the property
+    /// selective rendering depends on.
+    #[test]
+    fn adding_an_agent_moves_only_that_agents_face() {
+        let base = Manifest::parse(MESH_FACE).unwrap();
+        let grown = Manifest::parse(&MESH_FACE.replace(
+            "[agent.desktop]\n",
+            "[agent.newbie]\nworkspace = \"main\"\n[[agent.newbie.services]]\nid = \"web\"\n\
+                 address = \"127.0.0.1:9999\"\n\n[agent.desktop]\n",
+        ))
+        .unwrap();
+        let before = pack_face_digests(&base).unwrap();
+        let after = pack_face_digests(&grown).unwrap();
+        assert_eq!(
+            before.get("agent/connector"),
+            after.get("agent/connector"),
+            "an unrelated agent's face is untouched"
+        );
+        assert_eq!(
+            before.get("hub/central"),
+            after.get("hub/central"),
+            "a non-mesh agent does not change the hub's served set"
+        );
+        assert!(
+            after.contains_key("agent/newbie"),
+            "the new agent has a face"
+        );
+        assert_eq!(before.len() + 1, after.len());
     }
 
     /// The annex is read through the pack renderer's own source: for every

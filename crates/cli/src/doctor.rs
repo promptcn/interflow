@@ -642,7 +642,7 @@ fn check_host(root: &std::path::Path) -> interflow_core::error::Result<()> {
         "Host reconciliation — interflow units and packs under {}:",
         root.display()
     );
-    let findings = interflow_cli::host_reconcile::scan(&unit_dir, &root.join("packs"));
+    let findings = interflow_cli::host_reconcile::scan(&unit_dir, &root.join("realms"));
     if findings.is_empty() {
         outln!("  ✔ no orphans: every interflow unit and pack on this host is accounted for");
         return Ok(());
@@ -1477,7 +1477,7 @@ fn resolve_node_placement(
     let facts = PlacementFacts {
         certs_dir_explicit: certs_dir.is_explicit(),
         certs_dir_present: certs_dir.path().is_dir(),
-        node_installed_here: installed_ingress_nodes(&root.join("packs"))
+        node_installed_here: installed_ingress_nodes(&root.join("realms"), &pack.metadata.realm)
             .contains(&pack.metadata.node),
         node_vhost_fragment_here: deployed_vhost_cert_paths(&pack.metadata.node).is_some(),
     };
@@ -1764,6 +1764,7 @@ fn nginx_fragment_reconciliation(
     outln!("  nginx fragment set:");
     let findings = match fragment_set_reconciliation(
         &pack.metadata.node,
+        &pack.metadata.realm,
         &pack.policy.routes,
         Some(packs_root),
         nginx_dir,
@@ -1808,6 +1809,7 @@ fn nginx_fragment_reconciliation(
 /// (internal design notes)
 fn fragment_set_reconciliation(
     node: &str,
+    realm: &str,
     routes: &[interflow_identity::policy::PolicyRoute],
     packs_root: Option<&std::path::Path>,
     nginx_dir: &std::path::Path,
@@ -1819,7 +1821,9 @@ fn fragment_set_reconciliation(
     }
     let mut ingress_nodes = vec![node.to_owned()];
     if let Some(root) = packs_root {
-        for node in interflow_cli::host_reconcile::installed_ingress_nodes(root) {
+        for node in
+            interflow_cli::host_reconcile::installed_ingress_nodes(&root.join("realms"), realm)
+        {
             if !ingress_nodes.contains(&node) {
                 ingress_nodes.push(node);
             }
@@ -3123,7 +3127,7 @@ service = "default/desktop/mail"
         routes: &[interflow_identity::policy::PolicyRoute],
         nginx_dir: &std::path::Path,
     ) -> Vec<FragmentFinding> {
-        match fragment_set_reconciliation("edge", routes, None, nginx_dir) {
+        match fragment_set_reconciliation("edge", "promptcn", routes, None, nginx_dir) {
             FragmentReconciliation::Findings(findings) => Some(findings),
             FragmentReconciliation::NothingDeployed => None,
         }
@@ -3306,7 +3310,7 @@ service = "default/desktop/mail"
         let tmp = tempfile::tempdir().unwrap();
         let nginx_dir = tmp.path().join("nginx");
         assert!(matches!(
-            fragment_set_reconciliation("edge", &[], None, &nginx_dir),
+            fragment_set_reconciliation("edge", "promptcn", &[], None, &nginx_dir),
             FragmentReconciliation::NothingDeployed
         ));
     }

@@ -11,6 +11,13 @@ default-run = "interflow-gui"
 name = "interflow_gui"
 path = "src/lib.rs"
 
+[features]
+# Dev-only TS contract generator (`npm run gen:bindings`). Gated out of default
+# builds so `tauri build` neither compiles nor bundles it into release installers
+# (macOS .app, Windows NSIS/MSI, Linux AppImage/DEB); CI checks it via
+# `--all-features`.
+export-bindings = []
+
 [[bin]]
 name = "interflow-gui"
 path = "src/main.rs"
@@ -18,6 +25,7 @@ path = "src/main.rs"
 [[bin]]
 name = "export-bindings"
 path = "src/bin/export_bindings.rs"
+required-features = ["export-bindings"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

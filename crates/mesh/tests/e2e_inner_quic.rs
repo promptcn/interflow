@@ -240,7 +240,7 @@ async fn stripped_udp_e2e_flag_fails_closed_with_zero_dial() {
         .unwrap();
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = response.recv().await.expect("carrier alive").clone();
+            let frame = response.recv().await.expect("carrier alive");
             if matches!(frame.stream_type, FrameType::Close) {
                 return;
             }
@@ -263,7 +263,7 @@ async fn hub_rejects_udp_e2e_open_with_plaintext_target() {
         .unwrap();
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = response.recv().await.expect("carrier alive").clone();
+            let frame = response.recv().await.expect("carrier alive");
             if matches!(frame.stream_type, FrameType::Close) {
                 return;
             }
@@ -396,7 +396,7 @@ async fn silent_and_garbled_udp_quic_handshakes_time_out_without_dial() {
     }
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = response.recv().await.expect("carrier alive").clone();
+            let frame = response.recv().await.expect("carrier alive");
             if matches!(frame.stream_type, FrameType::Close) {
                 return;
             }

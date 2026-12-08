@@ -30,7 +30,15 @@
 /// signed fact so host-side reconciliation can tell a retired or renamed
 /// node's leftovers from a serving member. Same terms: every pack re-renders,
 /// no migration path.
-pub const FORMAT_VERSION: u8 = 3;
+///
+/// Epoch 4 (2026-12-08, per-workspace policy scope): the Runtime Policy
+/// gained the required `workspace` discriminator (empty = the realm-wide
+/// document, non-empty = that workspace's independently signed slice). Hub
+/// and ingress packs now embed per-workspace slices beside the realm
+/// document (`policy/workspaces/`), and a document's generation is its own
+/// scope's lineage rather than the pack generation. Same terms: every pack
+/// re-renders, no migration path, coordinated upgrade only.
+pub const FORMAT_VERSION: u8 = 4;
 
 /// The generational-handle contract.
 ///
@@ -40,12 +48,14 @@ pub const FORMAT_VERSION: u8 = 3;
 pub mod generation;
 /// A rotation generation.
 ///
-/// The value is monotonic within a deployment's signed objects. A Credential
-/// Pack and the Trust Bundle and Runtime Policy embedded in it must carry the
-/// same generation. A Runtime Policy *update* (delivered outside the pack —
-/// `state/policy` or the control plane) rides the same counter on its own
-/// cadence: it must be ≥ the embedded snapshot's generation, and every node
-/// refuses anything older than the highest it has applied.
+/// The value is monotonic within one signed lineage. A Credential Pack and
+/// its Trust Bundle share the pack-material generation. Signed Runtime
+/// Policy documents ride their own lineages since epoch 4: the realm-wide
+/// document and each workspace slice advance independently, only when their
+/// content changes. A Runtime Policy *update* (delivered outside the pack —
+/// `state/policy` or the control plane) must be ≥ the embedded snapshot's
+/// generation for the same scope, and every node refuses anything older than
+/// the highest it has applied for that scope.
 pub type Generation = u64;
 
 /// Capability bits for the QUIC Hello/HelloAck handshake (u32 bitfield on the

@@ -1209,8 +1209,16 @@ async fn handle_quic_stream(
         // shared code path the h2 `GET /policy` face goes through.
         let seen = decode_policy_pull_request(&opened.payload)
             .map_err(|_| InterflowError::protocol("invalid QUIC policy pull payload"))?;
-        let pull =
-            match crate::hub::policy::serve_policy_conditional(&hub, &source_agent, &peer, seen) {
+        // The registry key is the qualified `tenant/agent`; a malformed key
+        // must never fall back to the realm-wide document.
+        let pull = match crate::hub::state::PeerIdentity::split_qualified(&source_agent) {
+            Some((tenant, _)) => match crate::hub::policy::serve_policy_conditional(
+                &hub,
+                tenant,
+                &source_agent,
+                &peer,
+                seen,
+            ) {
                 crate::hub::policy::PolicyServe::NoFace => PolicyPull::NoPolicyFace,
                 crate::hub::policy::PolicyServe::UpToDate { serving_generation } => {
                     PolicyPull::UpToDate {
@@ -1226,7 +1234,9 @@ async fn handle_quic_stream(
                     signature,
                     generation: serving_generation,
                 }),
-            };
+            },
+            None => PolicyPull::NoPolicyFace,
+        };
         let payload = encode_policy_pull_response(&pull).map_err(|e| {
             InterflowError::protocol("QUIC PolicyPullResponse encode failed").with_source(e)
         })?;

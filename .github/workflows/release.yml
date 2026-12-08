@@ -272,6 +272,19 @@ jobs:
           find . -type f \( -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.exe' -o -name '*.msi' \) | while IFS= read -r f; do
             shasum -a 256 "$f" | sed 's|  \./[^ ]*/|  |' > "$f.sha256"
           done
+      # macOS bundle integrity gate: runs on both staging rehearsals and tags
+      # for arm64 and x64 DMGs, using the same single-source verifier that
+      # scripts/build-dmg.sh runs locally (whole-bundle codesign sealing
+      # Info.plist + resources, exact bundle ID, and no stray dev binaries
+      # beside interflow-gui).
+      - name: Verify macOS DMG bundle signature & contents
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dmg_dir="target/${{ matrix.target }}/release/bundle/dmg"
+          dmg="$(find "$dmg_dir" -maxdepth 1 -type f -name '*.dmg' ! -name '*.sha256')"
+          bundle_id="$(node -p "require('./src-tauri/tauri.conf.json').identifier")"
+          bash scripts/lib/build_guard.sh --verify-macos-dmg "$dmg" "$bundle_id" interflow-gui
       - name: Checksums (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

@@ -77,18 +77,30 @@ target_cidr = "127.0.0.0/8"
 "#,
     )
     .unwrap();
-    let policy = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest, 1);
-    let (bytes, sig) = policy.signed(&issuer.policy_signer().unwrap()).unwrap();
+    let policies = interflow_identity::policy::PolicyBundle::signed(
+        &manifest,
+        &interflow_identity::policy::PolicyGenerations::uniform(1),
+        &issuer.policy_signer().unwrap(),
+    )
+    .unwrap();
     let policy_dir = dir.join("state/policy");
     std::fs::create_dir_all(&policy_dir).unwrap();
-    std::fs::write(policy_dir.join("policy.toml"), &bytes).unwrap();
-    std::fs::write(policy_dir.join("policy.sig"), &sig).unwrap();
+    policies.realm.save_at(&policy_dir).unwrap();
+    let slice_dir = policy_dir.join("workspaces");
+    for (workspace, slice) in &policies.slices {
+        slice.save_at(&slice_dir.join(workspace)).unwrap();
+    }
     let channel = PolicyChannel {
         verifier_key_hex,
-        dir: policy_dir.clone(),
-        embedded_dir: policy_dir,
-        floor: std::sync::atomic::AtomicU64::new(1),
-        cached: std::sync::RwLock::new(None),
+        realm_dir: policy_dir.clone(),
+        realm_embedded_dir: policy_dir,
+        slice_dir: slice_dir.clone(),
+        slice_embedded_dir: slice_dir,
+        floors: std::sync::Mutex::new(std::collections::BTreeMap::from([
+            (String::new(), 1),
+            ("main".to_owned(), 1),
+        ])),
+        cached: std::sync::RwLock::new(std::collections::BTreeMap::new()),
     };
     // The TLS plane: built directly from the shared test kit's
     // certificate files (the store paths never touch it — the field

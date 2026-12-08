@@ -45,9 +45,10 @@ pub const REGISTRAR_LISTEN: &str = "127.0.0.1:18666";
 /// took them over; a backend with a different limit declares its own.
 pub const DEFAULT_MAX_BODY_SIZE: BodySizeLimit = BodySizeLimit::from_mib(100);
 
-/// Server-side install path of a node pack.
-pub fn installed_pack_dir(root: &str, kind: PackKind, node: &str) -> String {
-    format!("{root}/packs/{}-{node}", kind.as_str())
+/// Server-side install path of a node pack, namespaced by realm so several
+/// realms can share one host without colliding on `(kind, node)`.
+pub fn installed_pack_dir(root: &str, realm: &str, kind: PackKind, node: &str) -> String {
+    format!("{root}/realms/{realm}/packs/{}-{node}", kind.as_str())
 }
 
 /// The command line a node runs: the pack's kind (+ mesh role) selects the
@@ -141,13 +142,13 @@ pub fn strip_vintage(text: &str) -> String {
 /// (30s, the same budget the removed TCP probes used). No hardening
 /// directive blocks the notify path (`NotifyAccess` defaults to `main`,
 /// the ExecStart process itself).
-pub fn node_unit(root: &str, kind: PackKind, node: &str, mesh_role: bool) -> String {
+pub fn node_unit(root: &str, realm: &str, kind: PackKind, node: &str, mesh_role: bool) -> String {
     let kind_arg = kind.as_str();
-    let pack = installed_pack_dir(root, kind, node);
+    let pack = installed_pack_dir(root, realm, kind, node);
     let exec_start = node_exec_start(kind, mesh_role, &pack);
     format!(
-        "{}[Unit]\nDescription=Interflow {kind_arg} node {node}\nAfter=network-online.target\n\
-         Wants=network-online.target\n\n\
+        "{}[Unit]\nDescription=Interflow {kind_arg} node {node} (realm {realm})\n\
+         After=network-online.target\nWants=network-online.target\n\n\
          [Service]\nType=notify\nTimeoutStartSec=30s\n\
          ExecStart={ENGINE_BIN_DIR}/{exec_start}\nRestart=always\nRestartSec=5\n\
          User={INSTALL_USER}\nGroup={INSTALL_USER}\nNoNewPrivileges=true\n\
@@ -183,32 +184,34 @@ pub fn registrar_unit(manifest: &Manifest, root: &str, manifest_sha256: &str) ->
     format!(
         "{vintage}\
          # One-time bootstrap (operator, on the registrar server):\n\
-         #   0. install -m 0644 interflow-registrar.service /etc/systemd/system/ \\\n\
+         #   0. install -m 0644 interflow-{realm}.registrar.service /etc/systemd/system/ \\\n\
          #      && systemctl daemon-reload\n\
-         #   1. copy the issuer store to {root}/registrar/issuer (keep it 0600)\n\
+         #   1. copy the issuer store to {root}/realms/{realm}/registrar/issuer (keep it 0600)\n\
          #   2. interflow-registrar certificate \\\n\
-         #        --issuer {root}/registrar/issuer \\\n\
+         #        --issuer {root}/realms/{realm}/registrar/issuer \\\n\
          #        --realm {realm} --node registrar --endpoint {endpoint} \\\n\
-         #        --out-cert {root}/registrar/tls/registrar.crt \\\n\
-         #        --out-key {root}/registrar/tls/registrar.key\n\
-         #   3. systemctl enable --now interflow-registrar\n\
+         #        --out-cert {root}/realms/{realm}/registrar/tls/registrar.crt \\\n\
+         #        --out-key {root}/realms/{realm}/registrar/tls/registrar.key\n\
+         #   3. systemctl enable --now interflow-{realm}.registrar\n\
          [Unit]\n\
-         Description=Interflow registrar (independent identity issuer)\n\
+         Description=Interflow registrar (independent identity issuer, realm {realm})\n\
          After=network-online.target\nWants=network-online.target\n\n\
          [Service]\n\
          ExecStart=/usr/local/bin/interflow-registrar serve \\\n\
-         \x20 --issuer {root}/registrar/issuer \\\n\
-         \x20 --listen {REGISTRAR_LISTEN} \\\n\
+         \x20 --issuer {root}/realms/{realm}/registrar/issuer \\\n\
+         \x20 --listen {registrar_listen} \\\n\
          \x20 --endpoint {endpoint} \\\n\
-         \x20 --tls-cert {root}/registrar/tls/registrar.crt \\\n\
-         \x20 --tls-key {root}/registrar/tls/registrar.key \\\n\
+         \x20 --tls-cert {root}/realms/{realm}/registrar/tls/registrar.crt \\\n\
+         \x20 --tls-key {root}/realms/{realm}/registrar/tls/registrar.key \\\n\
          \x20 --leaf-ttl {leaf_ttl} \\\n\
          \x20 --control-endpoint {control_endpoint}{hub_flags}\n\
          Restart=always\nRestartSec=5\nUser={INSTALL_USER}\nGroup={INSTALL_USER}\n\
-         NoNewPrivileges=true\nProtectSystem=strict\nReadWritePaths={root}/registrar\n\n\
+         NoNewPrivileges=true\nProtectSystem=strict\n\
+         ReadWritePaths={root}/realms/{realm}/registrar\n\n\
          [Install]\nWantedBy=multi-user.target\n",
         realm = manifest.realm.id,
         control_endpoint = manifest.realm.control_endpoint,
+        registrar_listen = manifest.registrar.listen,
         vintage = vintage_comment(manifest_sha256),
     )
 }
@@ -523,20 +526,28 @@ pub fn nginx_vhost_fragment(
 /// (`install.sh --verify-staging` runs the same check alone, no root
 /// needed) — the transfer itself is gated, using system tools only.
 pub fn install_sh(manifest: &Manifest, manifest_sha256: &str) -> String {
+    let realm = manifest.realm.id.as_str();
+    let registrar_unit = registrar_unit_file_name(realm);
     let registrar_hint = if has_registrar(manifest) {
-        "\n# The registrar unit is not installed here either: follow the\n\
-         # bootstrap sequence in systemd/interflow-registrar.service.\n"
+        format!(
+            "\n# The registrar unit is not installed here either: follow the\n\
+             # bootstrap sequence in systemd/{registrar_unit}.\n"
+        )
     } else {
-        ""
+        String::new()
     };
+    let packs_root = format!("$SRV_ROOT/realms/{realm}/packs");
+    let registrar_root = format!("$SRV_ROOT/realms/{realm}/registrar");
     let registrar_dirs = if has_registrar(manifest) {
-        "\n# Registrar data layout (content is operator-copied; see\n\
-         # systemd/interflow-registrar.service for the bootstrap commands).\n\
-         install -d -o \"$INTERFLOW_USER\" -g \"$INTERFLOW_GROUP\" -m 0750 \\\n\
-         \x20 \"$SRV_ROOT/registrar\" \"$SRV_ROOT/registrar/issuer\" \\\n\
-         \x20 \"$SRV_ROOT/registrar/tls\"\n"
+        format!(
+            "\n# Registrar data layout (content is operator-copied; see\n\
+             # systemd/{registrar_unit} for the bootstrap commands).\n\
+             install -d -o \"$INTERFLOW_USER\" -g \"$INTERFLOW_GROUP\" -m 0750 \\\n\
+             \x20 \"{registrar_root}\" \"{registrar_root}/issuer\" \\\n\
+             \x20 \"{registrar_root}/tls\"\n"
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
         r#"#!/usr/bin/env bash
@@ -642,7 +653,7 @@ INTERFLOW_GROUP={INSTALL_USER}
 if [[ -n "$SELF_ROOT" ]]; then
   SRV_ROOT="$SELF_ROOT"
   BIN_DIR="$SELF_ROOT/bin"
-  install -d -m 0755 "$SRV_ROOT" "$SRV_ROOT/packs"{registrar_dirs}
+  install -d -m 0755 "$SRV_ROOT" {packs_root}{registrar_dirs}
 else
   SRV_ROOT={DEFAULT_INSTALL_ROOT}
   BIN_DIR=/usr/local/bin
@@ -657,7 +668,7 @@ else
   fi
 
   install -d -o "$INTERFLOW_USER" -g "$INTERFLOW_GROUP" -m 0750 \
-    "$SRV_ROOT" "$SRV_ROOT/packs"{registrar_dirs}
+    "$SRV_ROOT" {packs_root}{registrar_dirs}
 fi
 
 # A staging manifest, when present, gates the transfer itself: the same
@@ -707,12 +718,13 @@ install_bins() {{
 install_bins
 
 # Units are not installed here. Node units are written and enabled by
-# `interflow-cli node install --pack packs/<kind>-<node>` — the pack is the
-# node's only entry point: a machine gets a unit exactly when that
-# node's pack lands on it.{registrar_hint}
-echo "machine prepared — per node: interflow-cli node install --pack packs/<kind>-<node>"
+# `interflow-cli node install --pack realms/{realm}/packs/<kind>-<node>` —
+# the pack is the node's only entry point: a machine gets a unit exactly
+# when that node's pack lands on it.{registrar_hint}
+echo "machine prepared — per node: interflow-cli node install --pack realms/{realm}/packs/<kind>-<node>"
 "#,
         vintage = vintage_comment(manifest_sha256),
+        packs_root = packs_root,
     )
 }
 
@@ -725,33 +737,47 @@ pub(crate) fn write_fragment(path: &Path, body: &str) -> interflow_core::error::
     Ok(())
 }
 
-/// The systemd unit file name for one node — the one spelling the dist
+/// The systemd unit file name for one node: the one spelling the dist
 /// review copy ([`derived_set`]) and the server's `node install` share.
+///
+/// The `.` delimiter is deliberate: realm and node names exclude `.`, so
+/// the name parses unambiguously even when both contain hyphens.
 #[must_use]
-pub fn unit_file_name(kind: PackKind, node: &str) -> String {
-    format!("interflow-{}-{node}.service", kind.as_str())
+pub fn unit_file_name(realm: &str, kind: PackKind, node: &str) -> String {
+    format!("interflow-{realm}.{}-{node}.service", kind.as_str())
 }
 
-/// Writes `systemd/interflow-<kind>-<node>.service`.
+/// `interflow-<realm>.registrar.service`.
+pub fn registrar_unit_file_name(realm: &str) -> String {
+    format!("interflow-{realm}.registrar.service")
+}
+
+/// Writes `systemd/interflow-<realm>.<kind>-<node>.service`.
 pub fn write_node_unit(
     out_root: &Path,
+    realm: &str,
     kind: PackKind,
     node: &str,
     mesh_role: bool,
     root: &str,
 ) -> interflow_core::error::Result<()> {
-    let path = out_root.join("systemd").join(unit_file_name(kind, node));
-    write_fragment(&path, &node_unit(root, kind, node, mesh_role))
+    let path = out_root
+        .join("systemd")
+        .join(unit_file_name(realm, kind, node));
+    write_fragment(&path, &node_unit(root, realm, kind, node, mesh_role))
 }
 
-/// Writes `systemd/interflow-registrar.service` (registrar deployments).
+/// Writes `systemd/interflow-<realm>.registrar.service` (registrar
+/// deployments).
 pub fn write_registrar_unit(
     out_root: &Path,
     manifest: &Manifest,
     root: &str,
     manifest_sha256: &str,
 ) -> interflow_core::error::Result<()> {
-    let path = out_root.join("systemd").join("interflow-registrar.service");
+    let path = out_root
+        .join("systemd")
+        .join(registrar_unit_file_name(&manifest.realm.id));
     write_fragment(&path, &registrar_unit(manifest, root, manifest_sha256))
 }
 
@@ -1110,13 +1136,14 @@ pub fn derived_set(
     manifest_sha256: &str,
 ) -> interflow_core::error::Result<Vec<DerivedFile>> {
     let root = DEFAULT_INSTALL_ROOT;
+    let realm = manifest.realm.id.as_str();
     let mut files = Vec::new();
     let mut unit = |kind: PackKind, node: &str, mesh_role: bool| {
         files.push(DerivedFile {
             place: DerivedPlace::Systemd {
-                file: unit_file_name(kind, node),
+                file: unit_file_name(realm, kind, node),
             },
-            body: node_unit(root, kind, node, mesh_role),
+            body: node_unit(root, realm, kind, node, mesh_role),
         });
     };
     for node in manifest.mesh.hub.keys() {
@@ -1132,7 +1159,7 @@ pub fn derived_set(
     if has_registrar(manifest) {
         files.push(DerivedFile {
             place: DerivedPlace::Systemd {
-                file: "interflow-registrar.service".to_owned(),
+                file: registrar_unit_file_name(realm),
             },
             body: registrar_unit(manifest, root, manifest_sha256),
         });
@@ -1464,7 +1491,13 @@ service = "default/desktop/asr"
             registrar_unit(&manifest, DEFAULT_INSTALL_ROOT, &sha).contains(&vintage),
             "the registrar unit carries the vintage line"
         );
-        let unit = node_unit(DEFAULT_INSTALL_ROOT, PackKind::Ingress, "edge", false);
+        let unit = node_unit(
+            DEFAULT_INSTALL_ROOT,
+            &manifest.realm.id,
+            PackKind::Ingress,
+            "edge",
+            false,
+        );
         assert!(
             unit.starts_with(&build_vintage_comment()),
             "the node unit leads with the build-only vintage line"
@@ -1644,9 +1677,9 @@ service = "default/desktop/asr"
         assert_eq!(
             rels,
             vec![
-                "systemd/interflow-ingress-backup.service",
-                "systemd/interflow-ingress-edge.service",
-                "systemd/interflow-agent-desktop.service",
+                "systemd/interflow-promptcn.ingress-backup.service",
+                "systemd/interflow-promptcn.ingress-edge.service",
+                "systemd/interflow-promptcn.agent-desktop.service",
                 "nginx/stream/interflow-stream.conf",
                 "nginx/http/interflow-shared.conf",
                 "nginx/http/interflow-http.conf",
@@ -1674,9 +1707,9 @@ service = "default/desktop/asr"
         assert_eq!(
             rels,
             vec![
-                "systemd/interflow-hub-promptcn.service",
-                "systemd/interflow-agent-alpha.service",
-                "systemd/interflow-registrar.service",
+                "systemd/interflow-promptcn.hub-promptcn.service",
+                "systemd/interflow-promptcn.agent-alpha.service",
+                "systemd/interflow-promptcn.registrar.service",
                 "install.sh",
             ]
         );
@@ -1749,11 +1782,11 @@ service = "default/desktop/asr"
         }
         assert!(is_owned_artifact(
             DerivedDir::Systemd,
-            "interflow-registrar.service"
+            "interflow-promptcn.registrar.service"
         ));
         assert!(is_owned_artifact(
             DerivedDir::Systemd,
-            "interflow-agent-desktop.service"
+            "interflow-promptcn.agent-desktop.service"
         ));
         assert!(!is_owned_artifact(DerivedDir::Systemd, "custom.service"));
         assert!(!is_owned_artifact(

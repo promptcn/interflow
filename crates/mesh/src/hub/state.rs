@@ -12,7 +12,7 @@ use interflow_core::error::InterflowError;
 use interflow_core::protocol::{CircuitToken, RouteToken, StreamId, StreamProto};
 use interflow_core::security::{AuditSink, AuthRateLimiter, ConnTracker};
 pub use interflow_core::tunnel::TunnelData;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -483,23 +483,80 @@ pub struct CachedPolicy {
 /// Runtime face of the signed-policy publication channel.
 ///
 /// What `PUT /policy` verifies against, where accepted updates persist
-/// (the reload watcher polls the same files), the anti-rollback floor
-/// that only ever advances, and the serve cache that keeps steady-state
-/// pulls off the disk.
+/// (the reload watcher polls the same files), the anti-rollback floors
+/// (one per scope — `""` is the realm-wide document, a workspace name is
+/// its slice), and the per-scope serve cache that keeps steady-state pulls
+/// off the disk.
 pub struct PolicyChannel {
     /// The trust bundle's policy verifying key (hex).
     pub verifier_key_hex: String,
-    /// Persistence dir (`<pack>/state/policy`).
-    pub dir: std::path::PathBuf,
-    /// The pack's embedded policy snapshot dir (`<pack>/policy`) — served
-    /// to pullers when no update has been published.
-    pub embedded_dir: std::path::PathBuf,
-    /// Highest policy generation this hub has accepted.
-    pub floor: std::sync::atomic::AtomicU64,
-    /// Verified bundle cache, keyed by the channel fingerprint (see
-    /// [`CachedPolicy`]). `std::sync::RwLock`: both sides only clone/copy
-    /// under the lock, never await.
-    pub cached: std::sync::RwLock<Option<CachedPolicy>>,
+    /// Realm-document persistence dir (`<pack>/state/policy`).
+    pub realm_dir: std::path::PathBuf,
+    /// Realm-document embedded snapshot (`<pack>/policy`).
+    pub realm_embedded_dir: std::path::PathBuf,
+    /// Workspace-slice persistence root (`<pack>/state/policy/workspaces`).
+    pub slice_dir: std::path::PathBuf,
+    /// Workspace-slice embedded snapshot root
+    /// (`<pack>/policy/workspaces`).
+    pub slice_embedded_dir: std::path::PathBuf,
+    /// Highest generation this hub has accepted per scope. `""` is the
+    /// realm document. A tenant's high watermark never freezes another
+    /// tenant's lineage.
+    pub floors: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// Verified bundle cache, one entry per scope, keyed by that scope's
+    /// fingerprint pair (see [`CachedPolicy`]). `std::sync::RwLock`: both
+    /// sides only clone/copy under the lock, never await.
+    pub cached: std::sync::RwLock<BTreeMap<String, CachedPolicy>>,
+}
+
+impl PolicyChannel {
+    /// The anti-rollback floor for one scope (`""` = realm document).
+    pub fn floor(&self, scope: &str) -> u64 {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Raises one scope's floor; `true` when it actually advanced (the
+    /// caller bumps the floor version clock).
+    pub fn raise_floor(&self, scope: &str, value: u64) -> bool {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = floors.entry(scope.to_owned()).or_insert(0);
+        if *entry < value {
+            *entry = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Every workspace scope this hub knows about (floors or serve cache),
+    /// sorted. `""` (the realm document) is reported at the top level.
+    pub fn scopes(&self) -> Vec<String> {
+        let mut scopes: std::collections::BTreeSet<String> = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|scope| !scope.is_empty())
+            .cloned()
+            .collect();
+        scopes.extend(
+            self.cached
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .filter(|scope| !scope.is_empty())
+                .cloned(),
+        );
+        scopes.into_iter().collect()
+    }
 }
 
 /// Long-lived shared hub state.

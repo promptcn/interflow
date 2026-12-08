@@ -26,11 +26,12 @@ use time::{Duration, OffsetDateTime};
 pub const CA_VALIDITY_DAYS: i64 = 3650;
 
 pub const DEFAULT_LEAF_TTL_SECONDS: u64 = 24 * 60 * 60;
-/// Registrar-tier lower bound. Test builds only (the `short-leaf-ttl`
-/// feature, enabled exclusively through dev-dependencies — never through a
-/// production dependency) lower it to 30s so credential-lifecycle e2e can
-/// cross the 50% renewal threshold in real time; production builds keep
-/// the 1h floor.
+/// Registrar-tier lower bound.
+///
+/// Test builds only (the `short-leaf-ttl` feature, enabled exclusively
+/// through dev-dependencies — never through a production dependency) lower
+/// it to 30s so credential-lifecycle e2e can cross the 50% renewal threshold
+/// in real time; production builds keep the 1h floor.
 #[cfg(not(feature = "short-leaf-ttl"))]
 pub const MIN_LEAF_TTL_SECONDS: u64 = 60 * 60;
 #[cfg(feature = "short-leaf-ttl")]
@@ -52,6 +53,30 @@ pub const OFFLINE_DEFAULT_LEAF_TTL_SECONDS: u64 = 90 * 24 * 60 * 60;
 /// by the manifest layer.
 pub const ABSOLUTE_MAX_LEAF_TTL_SECONDS: u64 = OFFLINE_MAX_LEAF_TTL_SECONDS;
 
+/// [`LeafTtl`]'s bounds in the `time` crate's width (`Duration::seconds`
+/// takes an `i64`). `TryFrom` is not a const trait yet, so the const
+/// widening is a cast; the assertion below keeps it exact at compile time —
+/// a bound past `i64::MAX` fails the build instead of wrapping.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "exact: guarded by the const assertion below"
+)]
+const MIN_LEAF_TTL_I64: i64 = MIN_LEAF_TTL_SECONDS as i64;
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "exact: guarded by the const assertion below"
+)]
+const DEFAULT_LEAF_TTL_I64: i64 = DEFAULT_LEAF_TTL_SECONDS as i64;
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "exact: guarded by the const assertion below"
+)]
+const ABSOLUTE_MAX_LEAF_TTL_I64: i64 = ABSOLUTE_MAX_LEAF_TTL_SECONDS as i64;
+const _: () = assert!(
+    ABSOLUTE_MAX_LEAF_TTL_SECONDS <= i64::MAX as u64,
+    "leaf TTL bounds must fit in i64",
+);
+
 /// A bounded end-entity TTL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeafTtl(Duration);
@@ -60,23 +85,22 @@ impl LeafTtl {
     #[must_use]
     pub fn new(duration: Duration) -> Self {
         assert!(
-            duration >= Duration::seconds(MIN_LEAF_TTL_SECONDS as i64)
-                && duration <= Duration::seconds(ABSOLUTE_MAX_LEAF_TTL_SECONDS as i64),
+            duration >= Duration::seconds(MIN_LEAF_TTL_I64)
+                && duration <= Duration::seconds(ABSOLUTE_MAX_LEAF_TTL_I64),
             "leaf TTL must be between {LEAF_TTL_RANGE_TEXT}"
         );
         Self(duration)
     }
 
     #[must_use]
-    pub fn default_ttl() -> Self {
-        Self(Duration::seconds(DEFAULT_LEAF_TTL_SECONDS as i64))
+    pub const fn default_ttl() -> Self {
+        Self(Duration::seconds(DEFAULT_LEAF_TTL_I64))
     }
 
     /// Creates a TTL from seconds, returning an error outside the accepted
     /// range.
     pub fn from_seconds(seconds: i64) -> Result<Self> {
-        if !(MIN_LEAF_TTL_SECONDS as i64..=ABSOLUTE_MAX_LEAF_TTL_SECONDS as i64).contains(&seconds)
-        {
+        if !(MIN_LEAF_TTL_I64..=ABSOLUTE_MAX_LEAF_TTL_I64).contains(&seconds) {
             return Err(crate::Error::issuance(format!(
                 "leaf TTL must be between {LEAF_TTL_RANGE_TEXT}"
             )));
@@ -85,8 +109,18 @@ impl LeafTtl {
     }
 
     #[must_use]
-    pub fn duration(self) -> Duration {
+    pub const fn duration(self) -> Duration {
         self.0
+    }
+
+    /// The TTL in whole seconds — the pack metadata's `leaf_ttl_secs` face.
+    ///
+    /// [`Self::new`] and [`Self::from_seconds`] refuse a non-positive
+    /// duration, so the conversion is total in practice; the `0` arm keeps
+    /// it infallible for a `LeafTtl` built by a future constructor.
+    #[must_use]
+    pub fn whole_seconds(self) -> u64 {
+        u64::try_from(self.0.whole_seconds()).unwrap_or(0)
     }
 }
 
@@ -352,12 +386,13 @@ impl AppliedKind {
 }
 
 /// What `plan apply` last put into the world — the diff base that lets the
-/// next apply distinguish "the manifest's identity face changed" (re-render
-/// packs) from "only the policy face changed" (sign + publish a policy
-/// update; no identity is re-signed). Stored in the issuer store's
-/// bookkeeping db ([`crate::state_db`]) next to the binding contract, with
-/// the applied declaration text snapshotted alongside (the `plan diff`
-/// baseline).
+/// next apply distinguish "the manifest's identity face changed" from
+/// "only the policy face changed".
+///
+/// The first re-renders packs; the second signs + publishes a policy update
+/// with no identity re-signed. Stored in the issuer store's bookkeeping db
+/// ([`crate::state_db`]) next to the binding contract, with the applied
+/// declaration text snapshotted alongside (the `plan diff` baseline).
 ///
 /// The snapshot is the truth; `stripped_manifest_digest` is an unlabelled
 /// cache of it. A digest that compares equal settles the identity-face
@@ -386,10 +421,12 @@ pub struct AppliedState {
 
 /// The issuer store's binding to one manifest lineage — the persisted half
 /// of the trust-root isolation contract ((internal design notes), 「一个
-/// realm 一个 manifest」): one store signs exactly one realm, driven by
-/// exactly one manifest file. A second deployment scenario gets its own
-/// realm id and its own `--issuer` directory, so a leaked pack's blast
-/// radius stays inside the scenario that issued it.
+/// realm 一个 manifest」).
+///
+/// One store signs exactly one realm, driven by exactly one manifest file.
+/// A second deployment scenario gets its own realm id and its own
+/// `--issuer` directory, so a leaked pack's blast radius stays inside the
+/// scenario that issued it.
 ///
 /// `manifest_path` (canonical, absolute) is the lineage key: editing the
 /// same file rebinds silently, while a *different* manifest file claiming
@@ -839,7 +876,8 @@ impl IssuerStore {
 }
 
 /// Extracts the hostname/IP SAN from a control endpoint (`https://host:port`
-/// or bare `host:port`). IPv6 hosts arrive bracket-free; IP endpoints stay
+/// or bare `host:port`).
+///
 /// IPs. Unparseable endpoints fail closed as issuance errors — a certificate
 /// silently issued without a hostname SAN would only surface much later as
 /// a confusing handshake failure.
@@ -855,6 +893,7 @@ struct CaMaterial {
     key_pem: String,
 }
 
+#[derive(Clone, Copy)]
 enum CaProfile {
     Control,
     Workspace,
@@ -906,7 +945,7 @@ pub fn verify_policy_signature(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1077,7 +1116,7 @@ mod tests {
             parsed.public_key().subject_public_key.data,
             key.public_key_raw()
         );
-        assert!(renewed.key_pem.is_empty());
+        assert_eq!(renewed.key_pem, "");
     }
 
     #[test]

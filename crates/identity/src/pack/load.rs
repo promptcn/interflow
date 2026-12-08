@@ -6,7 +6,7 @@
 
 use super::stamp::PolicyOrigin;
 use super::{CredentialPack, IdentityEntry, NodeConfig, PackKind, PackMetadata, PackStamp};
-use crate::policy::{RuntimePolicy, SignedPolicyFiles};
+use crate::policy::SignedPolicyFiles;
 use crate::timestamp::rfc3339;
 use crate::trust::TrustBundle;
 use crate::{Error, PrincipalPath, Result, pem_certs, uri_san_from_cert_der};
@@ -76,7 +76,9 @@ impl CredentialPack {
         // without a verifiable signature is rejected outright.
         let verifier = policy_verifier(&trust)?;
         let signed = SignedPolicyFiles::load(&dir.join("policy"), &verifier)?;
-        validate_generation(metadata.generation, &trust, &signed.policy)?;
+        validate_generation(metadata.generation, &trust)?;
+        let scope = policy_scope(metadata.kind, metadata.workspace.as_deref());
+        signed.policy.validate_scope(&scope)?;
         // Authoritative policy: a newer signed bundle in `state/policy`
         // (the node-local update channel — state/ is outside SHA256SUMS on
         // purpose, the ed25519 signature is its integrity) supersedes the
@@ -88,7 +90,7 @@ impl CredentialPack {
         // log — a loader that logs on every load re-announces one standing
         // condition forever, once per periodic caller.
         let (policy, policy_signature, policy_origin) =
-            match Self::load_policy_override(dir, &verifier, signed.policy.generation) {
+            match Self::load_policy_override(dir, &verifier, signed.policy.generation, &scope) {
                 Ok(Some(update)) => (update.policy, update.signature, PolicyOrigin::StateChannel),
                 Ok(None) => (signed.policy, signed.signature, PolicyOrigin::Embedded),
                 Err(e) => (
@@ -211,7 +213,7 @@ impl CredentialPack {
     /// is the identity an update keeps: a re-render or a rotate of the same
     /// node passes; a different node's pack in the same directory does not.
     #[must_use]
-    pub fn same_identity(&self, other: &CredentialPack) -> bool {
+    pub fn same_identity(&self, other: &Self) -> bool {
         self.metadata.kind == other.metadata.kind
             && self.metadata.realm == other.metadata.realm
             && self.metadata.workspace == other.metadata.workspace
@@ -409,8 +411,7 @@ impl CredentialPack {
                 let _ = name;
                 if entry.not_after_unix < now {
                     let expired = OffsetDateTime::from_unix_timestamp(entry.not_after_unix)
-                        .map(rfc3339)
-                        .unwrap_or_else(|_| Ok("unknown".to_owned()))
+                        .map_or_else(|_| Ok("unknown".to_owned()), rfc3339)
                         .unwrap_or_else(|_| "unknown".to_owned());
                     return Err(Error::pack(format!(
                         "credential for {} expired at {expired} — rotate the pack \
@@ -449,12 +450,16 @@ impl CredentialPack {
         dir: &Path,
         verifier: &VerifyingKey,
         floor: Generation,
+        expected_scope: &str,
     ) -> Result<Option<SignedPolicyFiles>> {
         let state_policy = dir.join("state").join("policy");
         if !state_policy.join("policy.toml").is_file() {
             return Ok(None);
         }
         let signed = SignedPolicyFiles::load(&state_policy, verifier)?;
+        // A pack moved into another workspace carries its `state/` with it;
+        // a foreign slice there must never inherit into the new tenant.
+        signed.policy.validate_scope(expected_scope)?;
         signed.policy.check_not_rollback(floor)?;
         Ok(Some(signed))
     }
@@ -468,7 +473,7 @@ impl CredentialPack {
     /// policy keeps serving.
     pub fn policy_update(&self, floor: Generation) -> Result<Option<SignedPolicyFiles>> {
         let verifier = policy_verifier(&self.trust)?;
-        Self::load_policy_override(&self.dir, &verifier, floor)
+        Self::load_policy_override(&self.dir, &verifier, floor, &self.policy.workspace)
     }
 }
 
@@ -498,25 +503,31 @@ fn policy_verifier(trust: &TrustBundle) -> Result<VerifyingKey> {
         .map_err(|e| Error::trust("policy verifying key".to_string()).with_source(e))
 }
 
-/// Generation coherence of the pack's **embedded** signed objects: pack
-/// metadata, trust bundle, and the embedded policy snapshot all carry the
-/// render-time generation. A `state/policy` update supersedes the embedded
-/// policy on its own generation track (≥ the embedded generation — see
-/// `load_policy_override`), which is why this check runs before the override
-/// is considered.
-pub(crate) fn validate_generation(
-    generation: Generation,
-    trust: &TrustBundle,
-    policy: &RuntimePolicy,
-) -> Result<()> {
-    if trust.metadata.generation != generation || policy.generation != generation {
+/// Generation coherence of the pack's **material** signed objects: pack
+/// metadata and trust bundle share the pack generation. The embedded policy
+/// document rides its own scope lineage since format epoch 4 (the realm-wide
+/// document or the agent's workspace slice), so its generation is checked
+/// only for presence (≥ 1) by the scope validation below — not equated with
+/// the pack generation.
+pub(crate) fn validate_generation(generation: Generation, trust: &TrustBundle) -> Result<()> {
+    if trust.metadata.generation != generation {
         return Err(Error::pack(format!(
-            "pack generation mismatch: pack={generation}, trust={}, policy={} — all signed \
-             objects in one pack must share one generation",
-            trust.metadata.generation, policy.generation
+            "pack generation mismatch: pack={generation}, trust={} — pack and trust bundle \
+             must share one generation",
+            trust.metadata.generation
         )));
     }
     Ok(())
+}
+
+/// The expected policy scope for a pack kind: an agent's own workspace, or
+/// `""` (the realm-wide document) for hub and ingress packs.
+pub(crate) fn policy_scope(kind: PackKind, workspace: Option<&str>) -> String {
+    if kind == PackKind::Agent {
+        workspace.unwrap_or_default().to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// `interflow-cli identity inspect` output.
@@ -562,11 +573,11 @@ impl PackTreeStale {
     #[must_use]
     pub fn narrate(&self) -> String {
         match self {
-            PackTreeStale::Missing => "pack.toml is missing".to_owned(),
-            PackTreeStale::Unparseable => {
+            Self::Missing => "pack.toml is missing".to_owned(),
+            Self::Unparseable => {
                 "pack.toml does not parse as the current pack format (a retired vintage)".to_owned()
             }
-            PackTreeStale::Retired(found) => {
+            Self::Retired(found) => {
                 format!("pack.toml declares retired format_version {found}")
             }
         }
@@ -574,7 +585,8 @@ impl PackTreeStale {
 }
 
 /// Strict metadata probe for the apply gate: does `dir` carry a pack.toml in
-/// the CURRENT format? "Already applied" is a claim about the observable
+/// the CURRENT format?
+///
 /// output tree, so a pack the strict loader would refuse is not "applied" in
 /// any useful sense — the next apply re-renders it. `None` = current.
 #[must_use]
@@ -592,7 +604,8 @@ pub fn probe_pack_format(dir: &Path) -> Option<PackTreeStale> {
     None
 }
 
-/// One revocable credential as found by the directory scans. Everything the
+/// One revocable credential as found by the directory scans.
+///
 /// deny list needs comes from the certificate itself — the serial from the
 /// PEM, the issuer attribution from the URI SAN — so pack.toml vintage is
 /// irrelevant here by design.
@@ -603,7 +616,8 @@ pub struct RevocationIdentity {
 }
 
 /// Scans `identity/*.crt` for revocable credentials: the revocation lane's
-/// front door. Unlike [`CredentialPack::load`] it demands only that the
+/// front door.
+///
 /// certificates parse — a pack whose format the strict loader refuses (a
 /// retired vintage, a damaged pack.toml) still carries live credentials the
 /// deny list must reach. Revocation is the emergency lane; it never
@@ -614,10 +628,11 @@ pub fn scan_revocation_identities(dir: &Path) -> Result<Vec<RevocationIdentity>>
 
 /// Scans the active (renewed) credential sequence under
 /// `state/credentials` — the serials a running node actually authenticates
-/// with after renewals superseded its bootstrap identities (the same leg
-/// `ActiveCredentialSet::load_existing` used to feed). Best-effort: no
-/// state channel or unreadable pointer → no entries, never an error that
-/// could block revoking the bootstrap credentials.
+/// with after renewals superseded its bootstrap identities.
+///
+/// The same leg `ActiveCredentialSet::load_existing` used to feed.
+/// Best-effort: no state channel or unreadable pointer → no entries, never
+/// an error that could block revoking the bootstrap credentials.
 #[must_use]
 pub fn scan_active_credentials(dir: &Path) -> Vec<RevocationIdentity> {
     // Local shape of credentials.rs' pointer file — only the sequence
@@ -706,11 +721,12 @@ pub fn pack_generation_of(dir: &Path) -> Result<Generation> {
 
 /// Lenient identity probe for rotate's staging cleanup: the candidate
 /// directory's own pack must AGREE on `node` and `generation` before the
-/// janitorial sweep may delete it — a node merely named `<x>-gen<n>` (its
-/// BASE directory looks like another node's staging name) must never lose
-/// its pack to the sweep. Same lenient stance as
-/// [`pack_generation_of`]; a vintage pack.toml without `node` simply fails
-/// the probe and the candidate is left in place.
+/// janitorial sweep may delete it.
+///
+/// A node merely named `<x>-gen<n>` (its BASE directory looks like another
+/// node's staging name) must never lose its pack to the sweep. Same lenient
+/// stance as [`pack_generation_of`]; a vintage pack.toml without `node`
+/// simply fails the probe and the candidate is left in place.
 pub fn pack_node_and_generation_of(dir: &Path) -> Result<(String, Generation)> {
     #[derive(serde::Deserialize)]
     struct NodeAndGeneration {
@@ -729,10 +745,12 @@ pub fn pack_node_and_generation_of(dir: &Path) -> Result<(String, Generation)> {
 
 /// Lenient host-identity probe for host-level reconciliation
 /// (`doctor host`, `node install`'s closing sweep, `node retire`): the pack's
-/// kind, node, and realm — enough to name an installed node and group packs
-/// by realm — read across format vintages exactly like
-/// [`pack_node_and_generation_of`]. A directory whose pack.toml does not
-/// carry these keys is not an installed interflow node and fails the probe.
+/// kind, node, and realm.
+///
+/// Enough to name an installed node and group packs by realm. Read across
+/// format vintages exactly like [`pack_node_and_generation_of`]. A directory
+/// whose pack.toml does not carry these keys is not an installed interflow
+/// node and fails the probe.
 pub fn pack_kind_node_realm_of(dir: &Path) -> Result<(PackKind, String, String)> {
     #[derive(serde::Deserialize)]
     struct KindNodeRealm {
@@ -750,23 +768,41 @@ pub fn pack_kind_node_realm_of(dir: &Path) -> Result<(PackKind, String, String)>
     Ok((probe.kind, probe.node, probe.realm))
 }
 
+/// One pack's roster authority: which scope it speaks for, its document
+/// generation, and the signed `nodes` rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterAuthority {
+    /// `""` for the realm-wide document, otherwise the workspace whose
+    /// slice this roster belongs to.
+    pub scope: String,
+    pub generation: Generation,
+    pub nodes: Vec<crate::policy::PolicyNode>,
+}
+
 /// Lenient fleet-roster probe: the pack's embedded signed policy, read for
-/// its generation and `nodes` roster WITHOUT signature verification (the
-/// pack was verified when it was installed; this face only ranks candidates
-/// on a host scan — it never authorizes anything).
+/// its scope, generation and `nodes` roster WITHOUT signature verification.
+///
+/// The pack was verified when it was installed; this face only ranks
+/// candidates on a host scan — it never authorizes anything.
 ///
 /// `None` means "no roster authority": the policy is missing, unreadable, or
 /// predates format epoch 3 (no `nodes` face). Callers degrade gracefully —
 /// cross-referencing still works, roster judgment does not guess.
-pub fn pack_roster_of(dir: &Path) -> Option<(Generation, Vec<crate::policy::PolicyNode>)> {
+pub fn pack_roster_of(dir: &Path) -> Option<RosterAuthority> {
     #[derive(serde::Deserialize)]
     struct RosterOnly {
         generation: Generation,
+        #[serde(default)]
+        workspace: String,
         nodes: Option<Vec<crate::policy::PolicyNode>>,
     }
     let text = std::fs::read_to_string(dir.join("policy").join("policy.toml")).ok()?;
     let probe: RosterOnly = toml::from_str(&text).ok()?;
-    probe.nodes.map(|nodes| (probe.generation, nodes))
+    probe.nodes.map(|nodes| RosterAuthority {
+        scope: probe.workspace,
+        generation: probe.generation,
+        nodes,
+    })
 }
 
 /// The SHA256SUMS digest as revocation-record provenance, when the file is
@@ -793,7 +829,11 @@ pub(super) fn is_node_local(rel: &str) -> bool {
 pub(super) fn is_audit_ledger(name: &str) -> bool {
     name == "audit.jsonl"
         || name == "audit.jsonl.lock"
-        || (name.starts_with("audit-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.gz")))
+        || (name.starts_with("audit-")
+            && (name.ends_with(".jsonl.gz")
+                || Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "jsonl")))
 }
 
 /// A tree path that may legitimately sit in the pack WITHOUT being listed
@@ -1043,10 +1083,13 @@ service = "main/desktop/asr"
         let (_guard, out) = rendered_agent_pack("probe-retired");
         let text = std::fs::read_to_string(out.join("pack.toml"))
             .unwrap()
-            .replace("format_version = 3", "format_version = 4");
+            .replace(
+                &format!("format_version = {FORMAT_VERSION}"),
+                "format_version = 3",
+            );
         std::fs::write(out.join("pack.toml"), text).unwrap();
-        assert_eq!(probe_pack_format(&out), Some(PackTreeStale::Retired(4)));
-        assert!(PackTreeStale::Retired(4).narrate().contains('4'));
+        assert_eq!(probe_pack_format(&out), Some(PackTreeStale::Retired(3)));
+        assert!(PackTreeStale::Retired(3).narrate().contains('3'));
     }
 
     #[test]
@@ -1193,7 +1236,7 @@ service = "main/desktop/asr"
         std::fs::create_dir_all(out.join("trust")).unwrap();
         std::fs::write(out.join("trust/Thumbs.db"), b"thumbnail cache").unwrap();
         let pack = CredentialPack::load(&out).expect("OS metadata is exempt by name");
-        let mut ignored = pack.ignored_os_metadata.clone();
+        let mut ignored = pack.ignored_os_metadata;
         ignored.sort();
         assert_eq!(
             ignored,

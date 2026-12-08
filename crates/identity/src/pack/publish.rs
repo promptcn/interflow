@@ -95,7 +95,8 @@ pub enum Ownership {
 }
 
 /// A sibling directory a caller fills before [`publish`] swaps it into
-/// place. Dot-prefixed (pack inventories skip dot entries) and unique per
+/// place.
+///
 /// call (two publishes in one process never share a staging directory).
 ///
 /// Unpublished on drop: any early return — a failed render, a failed
@@ -216,7 +217,7 @@ fn publish_staged(
     let staged = staged.to_path_buf();
     swap_with(target, backup, || std::fs::rename(&staged, target))?;
     let _ = std::fs::remove_dir_all(staging_root);
-    pack.dir = target.to_owned();
+    target.clone_into(&mut pack.dir);
     Ok(pack)
 }
 
@@ -282,8 +283,10 @@ fn settle_ownership(staged: &Path, ownership: Ownership) -> Result<()> {
 
 /// Off unix there is no ownership to transfer (the service-install face is
 /// Linux-shaped; `Ownership::Service` is unix-only, so only `Caller` can
-/// be constructed and settling is a no-op).
+/// be constructed and settling is a no-op). The fallible shape is the unix
+/// contract callers compile against.
 #[cfg(not(unix))]
+#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
 fn settle_ownership(_staged: &Path, _ownership: Ownership) -> Result<()> {
     Ok(())
 }

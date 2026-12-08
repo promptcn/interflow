@@ -17,17 +17,17 @@ use interflow_identity::issuance::IssuerStore;
 use interflow_identity::issuance::StoreBinding;
 use interflow_identity::issuance::{AppliedKind, AppliedState};
 use interflow_identity::manifest::{Manifest, PublicTlsMode};
-use interflow_identity::pack::IssuedPack;
 use interflow_identity::pack::publish::{self, BackupPolicy, Ownership};
 use interflow_identity::pack::render::{
     AgentCredentialPack, HubCredentialPack, IngressCredentialPack,
 };
-use interflow_identity::policy::RuntimePolicy;
+use interflow_identity::pack::{IssuedPack, PackKind};
+use interflow_identity::policy::{PolicyBundle, PolicyGenerations, RuntimePolicy};
 use interflow_identity::revocation::{RevocationEntry, RevocationList, build_crl};
 use interflow_identity::{
     PackStamp, PackTreeStale, pack_digest_of, pack_generation_of, probe_pack_format,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 mod derived;
@@ -122,11 +122,10 @@ async fn apply_policy_only(
     let bundle_dir = out_root.join("policy");
     let endpoint = manifest_hub_endpoint(manifest);
     // Mint above every observable watermark: local bookkeeping, the dist
-    // artifacts, and — queried BEFORE signing — the running hub's floor
-    // (another operator may have published from a different machine, or a
-    // past full render may have reset the bookkeeping). The 409-retry below
+    // artifacts, and — queried BEFORE signing — the running hub's floors
+    // (the realm document's and every workspace's). The 409-retry below
     // stays as the race backstop. `pre_queried_hub` reuses the gate's dial.
-    let (floor, _) = policy_mint_floor(
+    let (floor, hub) = policy_mint_floor(
         issuer,
         out_root,
         &endpoint,
@@ -136,41 +135,116 @@ async fn apply_policy_only(
     )
     .await;
     let mut generation = floor + 1;
+    let (artifacts, legacy_artifacts) = artifact_policy_digests(out_root);
+    let signer = issuer.policy_signer().map_err(crate::runtime::pack_error)?;
 
     let mut published = false;
+    let mut recorded = generation;
     for attempt in 0..2 {
-        let policy = RuntimePolicy::from_manifest(manifest, generation);
-        let (bytes, signature) = policy
-            .signed(&issuer.policy_signer().map_err(crate::runtime::pack_error)?)
+        let generations = scoped_policy_generations(
+            manifest,
+            &artifacts,
+            legacy_artifacts,
+            hub.as_ref(),
+            generation,
+        )?;
+        recorded = generations.realm;
+        let policies = PolicyBundle::signed(manifest, &generations, &signer)
             .map_err(crate::runtime::pack_error)?;
-        std::fs::create_dir_all(&bundle_dir).map_err(interflow_core::error::InterflowError::Io)?;
-        std::fs::write(bundle_dir.join("policy.toml"), &bytes)
-            .map_err(interflow_core::error::InterflowError::Io)?;
-        std::fs::write(bundle_dir.join("policy.sig"), &signature)
-            .map_err(interflow_core::error::InterflowError::Io)?;
-        pushln!(lines, "{}", narration::policy_only_signed(generation));
+        policies
+            .realm
+            .save_at(&bundle_dir)
+            .map_err(crate::runtime::pack_error)?;
+        for (workspace, slice) in &policies.slices {
+            slice
+                .save_at(&bundle_dir.join("workspaces").join(workspace))
+                .map_err(crate::runtime::pack_error)?;
+        }
+        pushln!(
+            lines,
+            "{}",
+            narration::policy_only_signed(generations.realm)
+        );
+
+        // Slices first, the realm document last: a crash in between leaves
+        // the hub admitting *less* than the policy allows, never more.
+        let mut conflict = None;
+        let mut stop = false;
+        for (workspace, slice) in &policies.slices {
+            let scope_generation = generations.generation_for(workspace);
+            if !scope_needs_publish(&artifacts, hub.as_ref(), workspace, scope_generation) {
+                continue;
+            }
+            let (bytes, signature) = slice
+                .policy
+                .signed(&signer)
+                .map_err(crate::runtime::pack_error)?;
+            match publish_with_ephemeral_credential(
+                issuer,
+                &manifest.realm.id,
+                &endpoint,
+                &bytes,
+                &signature,
+                workspace,
+                lines,
+            )
+            .await
+            {
+                PublishResult::Published(_) => {}
+                PublishResult::Conflict(hub_floor) => {
+                    conflict = Some(hub_floor);
+                    break;
+                }
+                PublishResult::Unreachable | PublishResult::Rejected => {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if let Some(hub_floor) = conflict {
+            if attempt == 0 {
+                pushln!(
+                    lines,
+                    "  hub floor is generation {hub_floor} (advanced since the pre-flight query) \
+                     — re-signing at {} and retrying",
+                    hub_floor + 1
+                );
+                generation = hub_floor + 1;
+                continue;
+            }
+            break;
+        }
+        if stop {
+            break;
+        }
+        if !scope_needs_publish(&artifacts, hub.as_ref(), "", generations.realm) {
+            // Every artifact (the realm document included) already matches
+            // what the hub serves — the re-publish was a no-op.
+            published = true;
+            break;
+        }
+        let (bytes, signature) = policies
+            .realm
+            .policy
+            .signed(&signer)
+            .map_err(crate::runtime::pack_error)?;
         match publish_with_ephemeral_credential(
             issuer,
             &manifest.realm.id,
             &endpoint,
             &bytes,
             &signature,
+            "",
             lines,
         )
         .await
         {
             PublishResult::Published(accepted) => {
-                generation = accepted;
+                recorded = accepted;
                 published = true;
                 break;
             }
             PublishResult::Conflict(hub_floor) if attempt == 0 => {
-                pushln!(
-                    lines,
-                    "  hub floor is generation {hub_floor} (advanced since the pre-flight query) — \
-                     re-signing at {} and retrying",
-                    hub_floor + 1
-                );
                 generation = hub_floor + 1;
             }
             PublishResult::Conflict(_) | PublishResult::Unreachable | PublishResult::Rejected => {
@@ -186,15 +260,102 @@ async fn apply_policy_only(
         .record_applied(
             &AppliedState {
                 stripped_manifest_digest: identity_face_digest(manifest)?,
-                policy_generation: generation,
-                policy_digest: policy_digest_at(manifest, generation)?,
+                policy_generation: recorded,
+                policy_digest: policy_digest_at(manifest, recorded)?,
                 packs: prev.packs.clone(),
             },
             Some(manifest_text),
             AppliedKind::PolicyOnly,
         )
         .map_err(crate::runtime::pack_error)?;
-    Ok(generation)
+    Ok(recorded)
+}
+
+/// The per-scope generations for the next signed bundle. A scope whose
+/// content matches the highest-generation artifact and whose hub floor does
+/// not lead it keeps its artifact generation — an edit in workspace A never
+/// re-signs workspace B's slice. Whenever any slice mints a new generation,
+/// the realm document is minted too, preserving "the recorded generation is
+/// the global maximum" (the realm document carries every workspace's rows,
+/// so a content change normally moves it anyway).
+fn scoped_policy_generations(
+    manifest: &Manifest,
+    artifacts: &BTreeMap<String, (u64, String)>,
+    legacy_artifacts: bool,
+    hub: Option<&interflow_mesh::hub::policy::PolicyFloorQuery>,
+    minted: u64,
+) -> interflow_core::error::Result<PolicyGenerations> {
+    // A pre-epoch document cannot be attributed to a scope, so every scope
+    // mints above the global floor — the epoch-4 transition, once.
+    if legacy_artifacts {
+        return Ok(PolicyGenerations {
+            realm: minted,
+            workspaces: manifest
+                .workspace
+                .keys()
+                .map(|workspace| (workspace.clone(), minted))
+                .collect(),
+        });
+    }
+    let realm_digest = RuntimePolicy::from_manifest(manifest, 0)
+        .content_digest()
+        .map_err(crate::runtime::pack_error)?;
+    let mut any_slice_new = false;
+    let mut workspaces = BTreeMap::new();
+    for workspace in manifest.workspace.keys() {
+        let live = RuntimePolicy::from_manifest_slice(manifest, workspace, 0)
+            .content_digest()
+            .map_err(crate::runtime::pack_error)?;
+        let artifact = artifacts.get(workspace);
+        let content_changed = artifact.is_none_or(|(_, digest)| digest != &live);
+        let hub_floor = hub
+            .and_then(|hub| hub.workspaces.get(workspace))
+            .map_or(0, |floor| floor.floor);
+        let floored = artifact.is_none_or(|(generation, _)| hub_floor > *generation);
+        let generation = if content_changed || floored {
+            any_slice_new = true;
+            minted
+        } else {
+            artifact.map_or(minted, |(generation, _)| *generation)
+        };
+        workspaces.insert(workspace.clone(), generation);
+    }
+    let realm_artifact = artifacts.get("");
+    let realm_content_changed = realm_artifact.is_none_or(|(_, digest)| digest != &realm_digest);
+    let realm_hub_floor = hub.map_or(0, |hub| hub.floor);
+    let realm_floored = realm_artifact.is_none_or(|(generation, _)| realm_hub_floor > *generation);
+    let realm = if realm_content_changed || realm_floored || any_slice_new {
+        minted
+    } else {
+        realm_artifact.map_or(minted, |(generation, _)| *generation)
+    };
+    Ok(PolicyGenerations { realm, workspaces })
+}
+
+/// Whether one scope must be republished: its bytes/generation are new, or
+/// the hub is serving something else for it.
+fn scope_needs_publish(
+    artifacts: &BTreeMap<String, (u64, String)>,
+    hub: Option<&interflow_mesh::hub::policy::PolicyFloorQuery>,
+    scope: &str,
+    generation: u64,
+) -> bool {
+    if artifacts.get(scope).map(|(artifact, _)| *artifact) != Some(generation) {
+        return true;
+    }
+    hub_scope_serving(hub, scope).is_some_and(|serving| serving != generation)
+}
+
+fn hub_scope_serving(
+    hub: Option<&interflow_mesh::hub::policy::PolicyFloorQuery>,
+    scope: &str,
+) -> Option<u64> {
+    let hub = hub?;
+    if scope.is_empty() {
+        hub.serving
+    } else {
+        hub.workspaces.get(scope).and_then(|floor| floor.serving)
+    }
 }
 
 /// How one publication attempt landed.
@@ -339,6 +500,7 @@ async fn publish_with_ephemeral_credential(
     endpoint: &str,
     bytes: &[u8],
     signature: &[u8],
+    workspace: &str,
     lines: &mut Vec<String>,
 ) -> PublishResult {
     if endpoint.is_empty() {
@@ -352,12 +514,13 @@ async fn publish_with_ephemeral_credential(
         let cred = ControlCredential::mint(issuer, realm)?;
         let payload = bytes.to_vec();
         let proof = signature.to_vec();
+        let workspace = workspace.to_owned();
         cred.call(endpoint, move |ep, ca, cert, key| {
             let bytes = payload;
             let signature = proof;
             async move {
-                interflow_mesh::hub::policy::publish_policy(
-                    &ep, &ca, &cert, &key, &bytes, &signature,
+                interflow_mesh::hub::policy::publish_policy_scoped(
+                    &ep, &ca, &cert, &key, &bytes, &signature, &workspace,
                 )
                 .await
             }
@@ -559,6 +722,9 @@ fn policy_toml_generation(path: &std::path::Path) -> Option<u64> {
 fn dist_policy_floor(out_root: &Path) -> u64 {
     let mut floor =
         policy_toml_generation(&out_root.join("policy").join("policy.toml")).unwrap_or(0);
+    floor = floor.max(workspace_dir_floor(
+        &out_root.join("policy").join("workspaces"),
+    ));
     let packs = out_root.join("packs");
     if let Ok(entries) = std::fs::read_dir(&packs) {
         for entry in entries.flatten() {
@@ -573,10 +739,137 @@ fn dist_policy_floor(out_root: &Path) -> u64 {
                         &pack_dir.join("state").join("policy").join("policy.toml"),
                     )
                     .unwrap_or(0),
-                );
+                )
+                .max(workspace_dir_floor(
+                    &pack_dir.join("policy").join("workspaces"),
+                ))
+                .max(workspace_dir_floor(
+                    &pack_dir.join("state").join("policy").join("workspaces"),
+                ));
         }
     }
     floor
+}
+
+/// The highest generation among `<root>/<workspace>/policy.toml` documents
+/// (a slice mirror directory).
+fn workspace_dir_floor(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| policy_toml_generation(&entry.path().join("policy.toml")).unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The next generation for one node's pack: above the base AND every
+/// staging sibling of the same node (a rotate staging at generation N is a
+/// node state the new base must supersede). Per pack, not realm-wide —
+/// pack generations are independent lineages.
+fn next_pack_generation(packs_root: &Path, kind: &str, node: &str) -> u64 {
+    let base = interflow_identity::pack_generation_of(&packs_root.join(format!("{kind}-{node}")))
+        .unwrap_or(0);
+    let prefix = format!("{kind}-{node}-gen");
+    let mut floor = base;
+    if let Ok(entries) = std::fs::read_dir(packs_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(suffix) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Ok(generation) = suffix.parse::<u64>() {
+                floor = floor.max(generation);
+            }
+        }
+    }
+    floor + 1
+}
+
+/// Every signed policy document currently on disk, keyed by its scope
+/// (`""` = the realm document), as `(generation, content_digest)`. Only
+/// epoch-4 documents parse; older artifacts are simply absent, which makes
+/// their scope look changed — exactly what the epoch-4 re-render wants.
+fn artifact_policy_digests(out_root: &Path) -> (BTreeMap<String, (u64, String)>, bool) {
+    let mut map = BTreeMap::new();
+    let mut legacy = false;
+    record_policy_doc(
+        &out_root.join("policy").join("policy.toml"),
+        &mut map,
+        &mut legacy,
+    );
+    record_workspace_docs(
+        &out_root.join("policy").join("workspaces"),
+        &mut map,
+        &mut legacy,
+    );
+    let packs = out_root.join("packs");
+    if let Ok(entries) = std::fs::read_dir(&packs) {
+        for entry in entries.flatten() {
+            let pack_dir = entry.path();
+            record_policy_doc(
+                &pack_dir.join("policy").join("policy.toml"),
+                &mut map,
+                &mut legacy,
+            );
+            record_policy_doc(
+                &pack_dir.join("state").join("policy").join("policy.toml"),
+                &mut map,
+                &mut legacy,
+            );
+            record_workspace_docs(
+                &pack_dir.join("policy").join("workspaces"),
+                &mut map,
+                &mut legacy,
+            );
+            record_workspace_docs(
+                &pack_dir.join("state").join("policy").join("workspaces"),
+                &mut map,
+                &mut legacy,
+            );
+        }
+    }
+    (map, legacy)
+}
+
+fn record_policy_doc(path: &Path, map: &mut BTreeMap<String, (u64, String)>, legacy: &mut bool) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(policy) = RuntimePolicy::parse(&bytes) else {
+        // A pre-epoch document carries a generation this operator lineage
+        // already distributed but cannot be attributed to a slice scope.
+        // Treat it as a realm-wide floor that forces every scope to mint
+        // above it (the epoch-4 transition path).
+        if policy_toml_generation(path).is_some() {
+            *legacy = true;
+        }
+        return;
+    };
+    let Ok(digest) = policy.content_digest() else {
+        return;
+    };
+    let entry = map
+        .entry(policy.workspace)
+        .or_insert_with(|| (0, digest.clone()));
+    if policy.generation >= entry.0 {
+        *entry = (policy.generation, digest);
+    }
+}
+
+fn record_workspace_docs(
+    root: &Path,
+    map: &mut BTreeMap<String, (u64, String)>,
+    legacy: &mut bool,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        record_policy_doc(&entry.path().join("policy.toml"), map, legacy);
+    }
 }
 
 /// The floor the next minted generation must clear: the maximum of every
@@ -606,14 +899,23 @@ async fn policy_mint_floor(
         Some(pre) => Some(pre),
         None => hub_watermarks_with_ephemeral_credential(issuer, realm, endpoint).await,
     };
+    let hub_workspace_floor = hub.as_ref().map_or(0, |w| {
+        w.workspaces
+            .values()
+            .map(|workspace| workspace.floor)
+            .max()
+            .unwrap_or(0)
+    });
     let floor = bookkeeping
         .max(dist_floor)
-        .max(hub.as_ref().map_or(0, |w| w.floor));
+        .max(hub.as_ref().map_or(0, |w| w.floor))
+        .max(hub_workspace_floor);
     if floor > 0 {
         pushln!(
             lines,
             "  policy generation continues above the highest observed watermark {floor} \
-             (issuer bookkeeping {bookkeeping}, dist artifacts {dist_floor}, hub floor {}, hub serving {})",
+             (issuer bookkeeping {bookkeeping}, dist artifacts {dist_floor}, hub floor {}, \
+             hub workspace floor {hub_workspace_floor}, hub serving {})",
             hub.as_ref()
                 .map_or_else(|| "unreachable".to_string(), |w| w.floor.to_string()),
             hub.as_ref().map_or_else(
@@ -635,7 +937,7 @@ async fn policy_mint_floor(
 /// numbers masked the fourth — the hub's actual serving generation):
 /// adding a dimension without comparing it is now a structural decision,
 /// not a discipline matter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PolicyWatermarks {
     /// The issuer store's bookkeeping generation.
     bookkeeping: u64,
@@ -707,7 +1009,7 @@ enum GateVerdict {
     Republish(Divergence),
 }
 
-const fn policy_no_op_verdict(w: &PolicyWatermarks) -> GateVerdict {
+fn policy_no_op_verdict(w: &PolicyWatermarks) -> GateVerdict {
     if w.dist > w.bookkeeping {
         return GateVerdict::Republish(Divergence::DistAboveBookkeeping {
             dist: w.dist,
@@ -718,7 +1020,7 @@ const fn policy_no_op_verdict(w: &PolicyWatermarks) -> GateVerdict {
     // trailing the bookkeeping (the manual-distribution mirror behind a
     // live hub) leave the fleet correctly served, so neither opens the
     // gate.
-    let Some(hub) = w.hub else {
+    let Some(hub) = w.hub.as_ref() else {
         return GateVerdict::NoOp;
     };
     if hub.floor > w.bookkeeping {
@@ -730,6 +1032,21 @@ const fn policy_no_op_verdict(w: &PolicyWatermarks) -> GateVerdict {
     if hub.floor < w.bookkeeping {
         return GateVerdict::Republish(Divergence::HubFloorBehind {
             floor: hub.floor,
+            bookkeeping: w.bookkeeping,
+        });
+    }
+    // A workspace's absorbed watermark can lead the realm document's
+    // lineage (an agent reported a generation above what this hub holds);
+    // the next mint must clear it too.
+    let workspace_floor = hub
+        .workspaces
+        .values()
+        .map(|workspace| workspace.floor)
+        .max()
+        .unwrap_or(0);
+    if workspace_floor > w.bookkeeping {
+        return GateVerdict::Republish(Divergence::HubFloorAhead {
+            floor: workspace_floor,
             bookkeeping: w.bookkeeping,
         });
     }
@@ -750,6 +1067,21 @@ const fn policy_no_op_verdict(w: &PolicyWatermarks) -> GateVerdict {
 /// The pack directories THIS manifest would render, sorted — the shared
 /// enumeration of the gate's tree probes (format freshness, trust
 /// freshness).
+/// Every pack the manifest declares, keyed `"<kind>/<node>"`.
+fn declared_packs(manifest: &Manifest) -> BTreeMap<PackId, (PackKind, String)> {
+    let mut packs = BTreeMap::new();
+    for node in manifest.mesh.hub.keys() {
+        packs.insert(format!("hub/{node}"), (PackKind::Hub, node.clone()));
+    }
+    for node in manifest.ingress.keys() {
+        packs.insert(format!("ingress/{node}"), (PackKind::Ingress, node.clone()));
+    }
+    for node in manifest.agent.keys() {
+        packs.insert(format!("agent/{node}"), (PackKind::Agent, node.clone()));
+    }
+    packs
+}
+
 fn expected_pack_dirs(manifest: &Manifest) -> Vec<String> {
     let mut expected: Vec<String> = Vec::new();
     for node in manifest.mesh.hub.keys() {
@@ -774,10 +1106,13 @@ fn expected_pack_dirs(manifest: &Manifest) -> Vec<String> {
 /// must not short-circuit. Packs of nodes no longer in the manifest are
 /// deliberately not probed: apply does not render them, and their vintage
 /// must not block a legitimate no-op.
-fn stale_pack_in_tree(out_root: &Path, manifest: &Manifest) -> Option<(String, PackTreeStale)> {
-    expected_pack_dirs(manifest).into_iter().find_map(|dir| {
-        probe_pack_format(&out_root.join("packs").join(&dir)).map(|reason| (dir, reason))
-    })
+fn stale_packs_in_tree(out_root: &Path, manifest: &Manifest) -> Vec<(String, PackTreeStale)> {
+    expected_pack_dirs(manifest)
+        .into_iter()
+        .filter_map(|dir| {
+            probe_pack_format(&out_root.join("packs").join(&dir)).map(|reason| (dir, reason))
+        })
+        .collect()
 }
 
 /// Why the gate's trust-freshness probe called a pack's embedded
@@ -828,14 +1163,14 @@ fn stale_trust_snapshot_in_tree(
     issuer_dir: &Path,
     out_root: &Path,
     manifest: &Manifest,
-) -> interflow_core::error::Result<Option<(String, TrustSnapshotStale)>> {
+) -> interflow_core::error::Result<Vec<(String, TrustSnapshotStale)>> {
     use interflow_identity::revocation::crl_revokes_serial;
     if manifest.identity.mode != interflow_identity::manifest::IdentityMode::Offline {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let list = RevocationList::load(issuer_dir).map_err(crate::runtime::pack_error)?;
     if list.entries.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut by_issuer: std::collections::BTreeMap<String, Vec<&RevocationEntry>> =
         std::collections::BTreeMap::new();
@@ -845,47 +1180,86 @@ fn stale_trust_snapshot_in_tree(
             .or_default()
             .push(entry);
     }
+    let mut findings = Vec::new();
     for dir in expected_pack_dirs(manifest) {
+        // A pack embeds CRLs only for the issuers it trusts: control plus
+        // its workspace anchors. A revoke in a workspace this pack does not
+        // trust is not this pack's staleness.
+        let Some(trust) = pack_trust_workspaces(manifest, &dir) else {
+            continue;
+        };
         let pack = out_root.join("packs").join(&dir);
         for (issuer_name, entries) in &by_issuer {
+            if !issuer_in_trust_scope(issuer_name, &trust) {
+                continue;
+            }
             let crl_path = pack
                 .join("trust")
                 .join("crls")
                 .join(format!("{}.crl.pem", issuer_name.replace('/', "-")));
             let Ok(text) = std::fs::read_to_string(&crl_path) else {
-                return Ok(Some((
-                    dir,
+                findings.push((
+                    dir.clone(),
                     TrustSnapshotStale::MissingCrl {
                         issuer: issuer_name.clone(),
                     },
-                )));
+                ));
+                continue;
             };
             for entry in entries {
                 match crl_revokes_serial(&text, &entry.serial) {
                     Ok(Some(true)) => {}
                     Ok(_) => {
-                        return Ok(Some((
-                            dir,
+                        findings.push((
+                            dir.clone(),
                             TrustSnapshotStale::SerialNotEmbedded {
                                 issuer: issuer_name.clone(),
                                 serial: entry.serial.clone(),
                             },
-                        )));
+                        ));
+                        break;
                     }
                     Err(e) => {
-                        return Ok(Some((
-                            dir,
+                        findings.push((
+                            dir.clone(),
                             TrustSnapshotStale::UnreadableCrl {
                                 issuer: issuer_name.clone(),
                                 detail: e.to_string(),
                             },
-                        )));
+                        ));
+                        break;
                     }
                 }
             }
         }
     }
-    Ok(None)
+    Ok(findings)
+}
+
+/// The workspace issuers one pack's trust bundle anchors.
+fn pack_trust_workspaces(manifest: &Manifest, dir: &str) -> Option<Vec<String>> {
+    let (kind, node) = dir.split_once('-')?;
+    match kind {
+        "hub" => Some(manifest.mesh_served_workspaces()),
+        "ingress" => manifest
+            .ingress
+            .get(node)
+            .map(|ingress| ingress.workspaces.clone()),
+        "agent" => manifest
+            .agent_pack_shape(node)
+            .map(|shape| shape.trust_workspaces),
+        _ => None,
+    }
+}
+
+/// Whether a deny-list issuer belongs to the pack's trust scope.
+fn issuer_in_trust_scope(issuer_name: &str, trust_workspaces: &[String]) -> bool {
+    if issuer_name == "control" {
+        return true;
+    }
+    issuer_name
+        .strip_prefix("workspace/")
+        .is_some_and(|workspace| trust_workspaces.iter().any(|trusted| trusted == workspace))
 }
 
 /// Why the gate's pack-shape probe called a pack stale against the
@@ -939,19 +1313,6 @@ impl PackShapeStale {
             }
         }
     }
-
-    /// What the full re-render restores.
-    const fn consequence(&self) -> &'static str {
-        match self {
-            Self::Role { .. } => {
-                "the pack bakes the declared role — node.toml, its dial \
-                                  endpoint, its engine — again"
-            }
-            Self::TrustScope { .. } => {
-                "trust/ anchors exactly the workspaces the declared rules peer with"
-            }
-        }
-    }
 }
 
 /// The workspace issuers one rendered pack's trust bundle anchors: the
@@ -980,10 +1341,7 @@ fn baked_trust_workspaces(pack: &Path) -> Option<std::collections::BTreeSet<Stri
 ///
 /// Format and trust(CRL) staleness are probed first — a pack the strict
 /// loader refuses has no shape to compare.
-fn stale_pack_shape_in_tree(
-    out_root: &Path,
-    manifest: &Manifest,
-) -> Option<(String, PackShapeStale)> {
+fn stale_pack_shape_in_tree(out_root: &Path, manifest: &Manifest) -> Vec<(String, PackShapeStale)> {
     use std::collections::BTreeSet;
 
     // (directory, the role the declaration gives an AGENT pack — `None`
@@ -1013,7 +1371,7 @@ fn stale_pack_shape_in_tree(
 
     expected
         .into_iter()
-        .find_map(|(dir, declared_mesh, declared_trust)| {
+        .filter_map(|(dir, declared_mesh, declared_trust)| {
             let pack = out_root.join("packs").join(&dir);
             if !pack.join("pack.toml").is_file() {
                 // The format probe names a missing pack; nothing here to read.
@@ -1037,6 +1395,7 @@ fn stale_pack_shape_in_tree(
             (!missing.is_empty() || !extra.is_empty())
                 .then_some((dir, PackShapeStale::TrustScope { missing, extra }))
         })
+        .collect()
 }
 
 /// Why the rendered pack tree is not "applied" in any useful sense — the
@@ -1055,9 +1414,25 @@ enum TreeStale {
     /// A pack baked a role or a trust scope the declaration no longer
     /// gives it.
     Shape { dir: String, reason: PackShapeStale },
+    /// The pack's embedded CA material or policy key no longer matches the
+    /// issuer store — the manifest text cannot show this, so the digest
+    /// alone would miss it.
+    TrustMaterial { dir: String, detail: String },
 }
 
 impl TreeStale {
+    /// The `"<kind>/<node>"` identity of the stale pack.
+    fn pack_id(&self) -> PackId {
+        let dir = match self {
+            Self::Format { dir, .. }
+            | Self::Trust { dir, .. }
+            | Self::Shape { dir, .. }
+            | Self::TrustMaterial { dir, .. } => dir,
+        };
+        dir.split_once('-')
+            .map_or_else(|| dir.clone(), |(kind, node)| format!("{kind}/{node}"))
+    }
+
     /// The finding, as both faces embed it verbatim: `plan diff` inside its
     /// prediction, `plan apply` inside the ✔ line that acts on it. One
     /// string, two tenses around it — the facts cannot disagree.
@@ -1075,15 +1450,9 @@ impl TreeStale {
             Self::Shape { dir, reason } => {
                 format!("packs/{dir} is stale — {}", reason.narrate())
             }
-        }
-    }
-
-    /// What the full re-render restores for this kind of staleness.
-    const fn consequence(&self) -> &'static str {
-        match self {
-            Self::Format { .. } => "the tree returns to the current format",
-            Self::Trust { .. } => "trust/crls/ picks up the issuer's current deny list",
-            Self::Shape { dir: _, reason } => reason.consequence(),
+            Self::TrustMaterial { dir, detail } => {
+                format!("packs/{dir} carries stale trust material — {detail}")
+            }
         }
     }
 }
@@ -1093,19 +1462,128 @@ impl TreeStale {
 /// baked shape. Pure reads of the dist tree and the issuer's deny list:
 /// the read face runs it at zero cost, which is the whole point — a probe
 /// only the write face runs is a prediction the read face cannot make
+/// The apply gate's trust-material probe: the CA certificates and policy
+/// verification key a pack baked versus what the issuer store holds NOW.
+///
+/// The manifest text cannot show a CA replacement, so the per-pack face
+/// digest alone would keep a pack that anchors a retired CA. Material
+/// mismatches re-render that pack; policy-key rotation re-renders every
+/// pack (the verifier rides every trust bundle).
+fn stale_trust_material_in_tree(
+    issuer_dir: &Path,
+    out_root: &Path,
+    manifest: &Manifest,
+) -> interflow_core::error::Result<Vec<(String, String)>> {
+    let store = IssuerStore::open(issuer_dir);
+    let Ok(realm) = store.realm_issuer() else {
+        // An unconfigured/empty store is the read faces' "never configured"
+        // verdict, not a stale tree.
+        return Ok(Vec::new());
+    };
+    let expected_control = realm.cert_pem().to_owned();
+    let policy_key = hex::encode(
+        store
+            .policy_verifier()
+            .map_err(crate::runtime::pack_error)?
+            .as_bytes(),
+    );
+    let mut findings = Vec::new();
+    for dir in expected_pack_dirs(manifest) {
+        let pack = out_root.join("packs").join(&dir);
+        if !pack.join("pack.toml").is_file() {
+            continue;
+        }
+        let Some(trust) = pack_trust_workspaces(manifest, &dir) else {
+            continue;
+        };
+        match std::fs::read_to_string(pack.join("trust").join("control.crt")) {
+            Ok(text) if text == expected_control => {}
+            Ok(_) => {
+                findings.push((
+                    dir,
+                    "trust/control.crt no longer matches the realm issuer".to_owned(),
+                ));
+                continue;
+            }
+            Err(_) => {
+                findings.push((dir, "trust/control.crt is missing or unreadable".to_owned()));
+                continue;
+            }
+        }
+        let mut mismatch = None;
+        for workspace in &trust {
+            let expected = match store.workspace_issuer(workspace) {
+                Ok(issuer) => issuer.cert_pem().to_owned(),
+                Err(e) => {
+                    mismatch = Some(format!("workspace {workspace}: {e}"));
+                    break;
+                }
+            };
+            let path = pack
+                .join("trust")
+                .join(format!("workspace-{workspace}.crt"));
+            match std::fs::read_to_string(&path) {
+                Ok(text) if text == expected => {}
+                Ok(_) => {
+                    mismatch = Some(format!(
+                        "trust/workspace-{workspace}.crt no longer matches the workspace issuer"
+                    ));
+                    break;
+                }
+                Err(_) => {
+                    mismatch = Some(format!(
+                        "trust/workspace-{workspace}.crt is missing or unreadable"
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(detail) = mismatch {
+            findings.push((dir, detail));
+            continue;
+        }
+        let metadata = std::fs::read_to_string(pack.join("trust").join("bundle.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<interflow_identity::TrustBundleMetadata>(&text).ok());
+        match metadata {
+            Some(metadata) if metadata.policy_key == policy_key => {}
+            Some(_) => findings.push((
+                dir,
+                "trust/bundle.toml carries a different policy key".to_owned(),
+            )),
+            None => findings.push((dir, "trust/bundle.toml is missing or unreadable".to_owned())),
+        }
+    }
+    Ok(findings)
+}
+
 fn probe_pack_tree(
     issuer_dir: &Path,
     out_root: &Path,
     manifest: &Manifest,
-) -> interflow_core::error::Result<Option<TreeStale>> {
-    if let Some((dir, reason)) = stale_pack_in_tree(out_root, manifest) {
-        return Ok(Some(TreeStale::Format { dir, reason }));
-    }
-    if let Some((dir, reason)) = stale_trust_snapshot_in_tree(issuer_dir, out_root, manifest)? {
-        return Ok(Some(TreeStale::Trust { dir, reason }));
-    }
-    Ok(stale_pack_shape_in_tree(out_root, manifest)
-        .map(|(dir, reason)| TreeStale::Shape { dir, reason }))
+) -> interflow_core::error::Result<Vec<TreeStale>> {
+    let mut findings = Vec::new();
+    findings.extend(
+        stale_packs_in_tree(out_root, manifest)
+            .into_iter()
+            .map(|(dir, reason)| TreeStale::Format { dir, reason }),
+    );
+    findings.extend(
+        stale_trust_snapshot_in_tree(issuer_dir, out_root, manifest)?
+            .into_iter()
+            .map(|(dir, reason)| TreeStale::Trust { dir, reason }),
+    );
+    findings.extend(
+        stale_trust_material_in_tree(issuer_dir, out_root, manifest)?
+            .into_iter()
+            .map(|(dir, detail)| TreeStale::TrustMaterial { dir, detail }),
+    );
+    findings.extend(
+        stale_pack_shape_in_tree(out_root, manifest)
+            .into_iter()
+            .map(|(dir, reason)| TreeStale::Shape { dir, reason }),
+    );
+    Ok(findings)
 }
 
 /// Enforces the issuer store's trust-root isolation contract at every entry
@@ -1436,10 +1914,15 @@ pub enum ChangeState {
     WatermarksDiverged,
 }
 
+/// A pack's directory identity: `"<kind>/<node>"`.
+type PackId = String;
+/// The packs a fork must re-render.
+type PackIds = BTreeSet<PackId>;
+
 /// What the recorded baseline says about the live declaration, once
 /// verified — the one judgment both [`change_state`] (the pre-check) and
 /// [`apply`] (the gate) act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BaselineVerdict {
     /// The identity/trust/dial face is unchanged. `cache_stale` is `true`
     /// when the recorded digest disagreed and the snapshot had to settle
@@ -1450,8 +1933,9 @@ enum BaselineVerdict {
         policy_moved: bool,
     },
     /// The identity/trust/dial face changed — settled against the snapshot,
-    /// never on the digest's disagreement alone.
-    FaceChanged,
+    /// never on the digest's disagreement alone. Carries exactly the packs
+    /// whose face moved; only those re-render.
+    FaceChanged { affected: PackIds },
 }
 
 /// Verifies the recorded baseline against the live declaration.
@@ -1502,14 +1986,28 @@ fn verify_baseline(
         )
         .with_source(e)
     })?;
-    Ok(if identity_face_digest(&applied)? == face_now {
-        BaselineVerdict::FaceUnchanged {
+    let live =
+        interflow_identity::pack_face_digests(manifest).map_err(crate::runtime::pack_error)?;
+    let recorded =
+        interflow_identity::pack_face_digests(&applied).map_err(crate::runtime::pack_error)?;
+    if live == recorded {
+        return Ok(BaselineVerdict::FaceUnchanged {
             cache_stale: true,
             policy_moved: policy_moved()?,
+        });
+    }
+    let mut affected = PackIds::new();
+    for (pack, digest) in &live {
+        if recorded.get(pack) != Some(digest) {
+            affected.insert(pack.clone());
         }
-    } else {
-        BaselineVerdict::FaceChanged
-    })
+    }
+    for pack in recorded.keys() {
+        if !live.contains_key(pack) {
+            affected.insert(pack.clone());
+        }
+    }
+    Ok(BaselineVerdict::FaceChanged { affected })
 }
 
 /// Why the next apply walks the full-render fork — each reason carries the
@@ -1519,9 +2017,15 @@ enum FullRenderReason {
     /// No applied state in the issuer store.
     FirstRender,
     /// The identity/trust/dial face changed (settled against the snapshot).
-    IdentityEdit,
-    /// The rendered tree is not applied (see [`TreeStale`]).
-    StaleTree(TreeStale),
+    /// Only these packs re-render.
+    IdentityEdit { affected: PackIds },
+    /// The rendered tree is not applied (see [`TreeStale`]); `facts` is the
+    /// operator-facing finding per stale pack, `affected` the packs to
+    /// re-render.
+    StaleTree {
+        affected: PackIds,
+        facts: Vec<String>,
+    },
 }
 
 /// The fork the next `plan apply` takes — the ONE decision both faces
@@ -1571,8 +2075,10 @@ impl ApplyFork<'_> {
     const fn change_state(&self) -> ChangeState {
         match self {
             Self::FullRender(FullRenderReason::FirstRender) => ChangeState::NeverApplied,
-            Self::FullRender(FullRenderReason::IdentityEdit) => ChangeState::IdentityEditsPending,
-            Self::FullRender(FullRenderReason::StaleTree(_)) => ChangeState::PackTreeStale,
+            Self::FullRender(FullRenderReason::IdentityEdit { .. }) => {
+                ChangeState::IdentityEditsPending
+            }
+            Self::FullRender(FullRenderReason::StaleTree { .. }) => ChangeState::PackTreeStale,
             Self::PolicyOnly { .. } => ChangeState::PolicyEditsPending,
             Self::NoOp { prev, .. } => ChangeState::Applied {
                 generation: prev.policy_generation,
@@ -1648,16 +2154,27 @@ async fn classify_fork<'a>(
         });
     };
     let verdict = verify_baseline(prev, snapshot, inputs.manifest, inputs.face_now)?;
+    let verdict_for_gate = verdict.clone();
+    let stale = probe_pack_tree(inputs.issuer_dir, inputs.out_root, inputs.manifest)?;
+    let stale_packs: PackIds = stale.iter().map(TreeStale::pack_id).collect();
+    let stale_facts: Vec<String> = stale.iter().map(TreeStale::fact).collect();
     let fork = match verdict {
-        BaselineVerdict::FaceChanged => ApplyFork::FullRender(FullRenderReason::IdentityEdit),
+        BaselineVerdict::FaceChanged { mut affected } => {
+            // A stale pack must re-render whatever moved its face; the
+            // identity set alone would leave a damaged/unformatted pack
+            // untouched.
+            affected.extend(stale_packs);
+            ApplyFork::FullRender(FullRenderReason::IdentityEdit { affected })
+        }
         BaselineVerdict::FaceUnchanged {
             cache_stale,
             policy_moved,
         } => {
-            if let Some(stale) =
-                probe_pack_tree(inputs.issuer_dir, inputs.out_root, inputs.manifest)?
-            {
-                ApplyFork::FullRender(FullRenderReason::StaleTree(stale))
+            if !stale.is_empty() {
+                ApplyFork::FullRender(FullRenderReason::StaleTree {
+                    affected: stale_packs,
+                    facts: stale_facts,
+                })
             } else if policy_moved {
                 ApplyFork::PolicyOnly { prev, cache_stale }
             } else {
@@ -1684,7 +2201,7 @@ async fn classify_fork<'a>(
     };
     Ok(Gate {
         fork,
-        verdict: Some(verdict),
+        verdict: Some(verdict_for_gate),
         derived,
     })
 }
@@ -1806,11 +2323,15 @@ pub async fn diff(
             }
             return Ok(lines);
         }
-        ApplyFork::FullRender(FullRenderReason::IdentityEdit) => {
-            pushln!(lines, "{}", narration::identity_edits_pending());
+        ApplyFork::FullRender(FullRenderReason::IdentityEdit { affected }) => {
+            pushln!(lines, "{}", narration::identity_edits_pending(affected));
         }
-        ApplyFork::FullRender(FullRenderReason::StaleTree(stale)) => {
-            pushln!(lines, "{}", narration::pack_tree_stale_preview(stale));
+        ApplyFork::FullRender(FullRenderReason::StaleTree { affected, facts }) => {
+            pushln!(
+                lines,
+                "{}",
+                narration::pack_tree_stale_preview(facts, affected)
+            );
             if policy_moved {
                 pushln!(lines, "{}", narration::fast_path_superseded());
             }
@@ -2303,7 +2824,7 @@ where
 
 /// How `plan apply` initializes the issuer-store backup on first touch of
 /// an unconfigured store (`--no-issuer-backup` skips everything).
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct BackupInitOptions {
     /// Leave the store unbacked (CI, throwaway stores) — `doctor issuer`
     /// keeps flagging it.
@@ -2538,7 +3059,10 @@ pub async fn apply(
         })
     );
     // The forks that render no pack each land on their generation here;
-    // `None` is the full render, which runs below.
+    // `None` is the full render, which runs below. `render_scope` narrows
+    // that render to the packs whose face moved (or whose tree is stale);
+    // `None` means every declared pack.
+    let mut render_scope: Option<PackIds> = None;
     let landed = match fork {
         None => None,
         Some(ApplyFork::FullRender(reason)) => {
@@ -2547,15 +3071,23 @@ pub async fn apply(
                 // branch might have done (the policy-only fast path would
                 // leave it stale forever); the render below fixes the tree
                 // and carries whatever else is pending.
-                FullRenderReason::StaleTree(stale) => {
-                    pushln!(lines, "{}", narration::pack_tree_stale_action(&stale));
+                FullRenderReason::StaleTree { affected, facts } => {
+                    pushln!(
+                        lines,
+                        "{}",
+                        narration::pack_tree_stale_action(&facts, &affected)
+                    );
                     if policy_moved {
                         pushln!(lines, "{}", narration::fast_path_superseded());
                     }
+                    render_scope = Some(affected);
                 }
-                // First render and identity edits narrate through the
-                // render itself below.
-                FullRenderReason::FirstRender | FullRenderReason::IdentityEdit => {}
+                // First render renders everything; an identity edit only
+                // the packs whose face moved.
+                FullRenderReason::IdentityEdit { affected } => {
+                    render_scope = Some(affected);
+                }
+                FullRenderReason::FirstRender => {}
             }
             None
         }
@@ -2672,7 +3204,7 @@ pub async fn apply(
     // hub's floor). The former hard reset to 1 froze every online agent
     // holding a higher watermark: anti-rollback refused all subsequent
     // policies, silently.
-    let (floor, _) = policy_mint_floor(
+    let (floor, hub) = policy_mint_floor(
         &issuer,
         out_root,
         &endpoint,
@@ -2682,6 +3214,7 @@ pub async fn apply(
     )
     .await;
     let mut render_generation = floor + 1;
+    let mut recorded_policy_generation = render_generation;
     let mut published = false;
     let mut rendered_packs = Vec::new();
     // The dist tree is a reproducible build artifact: every base pack is
@@ -2693,70 +3226,186 @@ pub async fn apply(
         embed_revocation_snapshot(&issuer, issuer_dir, &manifest, dir, horizon)
     };
     let embed_snapshot: Option<SnapshotEmbed<'_>> = offline.then_some(&embed_snapshot);
+    let signer = issuer.policy_signer().map_err(crate::runtime::pack_error)?;
     for attempt in 0..2 {
+        // An identity edit only re-renders pack-material generations.
+        // Policy documents keep their scope's lineage, so an unchanged
+        // workspace slice is not re-signed just because a pack was.
+        let (artifacts, legacy_artifacts) = artifact_policy_digests(out_root);
+        let mut generations = scoped_policy_generations(
+            &manifest,
+            &artifacts,
+            legacy_artifacts,
+            hub.as_ref(),
+            render_generation,
+        )?;
+        // A full render always continues the realm document's lineage (the
+        // pre-slice contract: an identity apply mints above every
+        // watermark). Workspace slices keep their own generations, so an
+        // unchanged tenant is not re-signed just because a pack was.
+        generations.realm = render_generation;
+        recorded_policy_generation = generations.realm;
+        let policies = PolicyBundle::signed(&manifest, &generations, &signer)
+            .map_err(crate::runtime::pack_error)?;
         rendered_packs.clear();
-        for node in manifest.mesh.hub.keys() {
-            let out = out_root.join("packs").join(format!("hub-{node}"));
-            let pack = publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
-                HubCredentialPack::render(&issuer, &manifest, node, render_generation, staged)
-                    .map_err(crate::runtime::pack_error)
-            })?;
-            rendered_packs.push(pack);
-        }
-        for node in manifest.ingress.keys() {
-            let out = out_root.join("packs").join(format!("ingress-{node}"));
-            let pack = publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
-                IngressCredentialPack::render(&issuer, &manifest, node, render_generation, staged)
-                    .map_err(crate::runtime::pack_error)
-            })?;
-            rendered_packs.push(pack);
-        }
-        for node in manifest.agent.keys() {
-            let out = out_root.join("packs").join(format!("agent-{node}"));
-            let pack = publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
-                AgentCredentialPack::render(&issuer, &manifest, node, render_generation, staged)
-                    .map_err(crate::runtime::pack_error)
-            })?;
+        // Only the packs whose identity face moved (or whose tree is stale)
+        // re-render. Each pack's generation is its OWN lineage: the on-disk
+        // pack.toml + 1, so an untouched pack keeps its material generation.
+        let targets: Vec<(PackId, PackKind, String)> = declared_packs(&manifest)
+            .into_iter()
+            .filter(|(pack, _)| {
+                render_scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.contains(pack))
+            })
+            .map(|(_, (kind, node))| (format!("{}/{}", kind.as_str(), node), kind, node))
+            .collect();
+        for (_, kind, node) in &targets {
+            let out = out_root
+                .join("packs")
+                .join(format!("{}-{node}", kind.as_str()));
+            let pack_generation =
+                next_pack_generation(&out_root.join("packs"), kind.as_str(), node);
+            let pack = match kind {
+                PackKind::Hub => {
+                    publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
+                        HubCredentialPack::render_with_policies(
+                            &issuer,
+                            &manifest,
+                            node,
+                            pack_generation,
+                            &policies,
+                            staged,
+                        )
+                        .map_err(crate::runtime::pack_error)
+                    })?
+                }
+                PackKind::Ingress => {
+                    publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
+                        IngressCredentialPack::render_with_policies(
+                            &issuer,
+                            &manifest,
+                            node,
+                            pack_generation,
+                            &policies,
+                            staged,
+                        )
+                        .map_err(crate::runtime::pack_error)
+                    })?
+                }
+                PackKind::Agent => {
+                    publish_pack(&out, BackupPolicy::Discard, embed_snapshot, |staged| {
+                        AgentCredentialPack::render_with_policies(
+                            &issuer,
+                            &manifest,
+                            node,
+                            pack_generation,
+                            &policies,
+                            staged,
+                        )
+                        .map_err(crate::runtime::pack_error)
+                    })?
+                }
+            };
             rendered_packs.push(pack);
         }
 
-        // Mirror the render-generation bundle into dist/policy: the manual
+        // Mirror the same documents into dist/policy: the manual
         // distribution channel must never trail what the packs embed.
-        let policy = RuntimePolicy::from_manifest(&manifest, render_generation);
-        let (policy_bytes, policy_signature) = policy
-            .signed(&issuer.policy_signer().map_err(crate::runtime::pack_error)?)
-            .map_err(crate::runtime::pack_error)?;
         let bundle_dir = out_root.join("policy");
-        std::fs::create_dir_all(&bundle_dir).map_err(interflow_core::error::InterflowError::Io)?;
-        std::fs::write(bundle_dir.join("policy.toml"), &policy_bytes)
-            .map_err(interflow_core::error::InterflowError::Io)?;
-        std::fs::write(bundle_dir.join("policy.sig"), &policy_signature)
-            .map_err(interflow_core::error::InterflowError::Io)?;
+        policies
+            .realm
+            .save_at(&bundle_dir)
+            .map_err(crate::runtime::pack_error)?;
+        for (workspace, slice) in &policies.slices {
+            slice
+                .save_at(&bundle_dir.join("workspaces").join(workspace))
+                .map_err(crate::runtime::pack_error)?;
+        }
 
         // Publish: the identity change's policy face reaches every online
         // agent within one watch interval (≤10s); the pack swap that
         // follows carries only the identity face. One distribution rhythm,
-        // both faces.
+        // both faces. Unchanged scopes are skipped.
+        let mut conflict = None;
+        let mut stop = false;
+        for (workspace, slice) in &policies.slices {
+            let scope_generation = generations.generation_for(workspace);
+            if !scope_needs_publish(&artifacts, hub.as_ref(), workspace, scope_generation) {
+                continue;
+            }
+            let (bytes, signature) = slice
+                .policy
+                .signed(&signer)
+                .map_err(crate::runtime::pack_error)?;
+            match publish_with_ephemeral_credential(
+                &issuer,
+                &manifest.realm.id,
+                &endpoint,
+                &bytes,
+                &signature,
+                workspace,
+                &mut lines,
+            )
+            .await
+            {
+                PublishResult::Published(_) => {}
+                PublishResult::Conflict(hub_floor) => {
+                    conflict = Some(hub_floor);
+                    break;
+                }
+                PublishResult::Unreachable | PublishResult::Rejected => {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if let Some(hub_floor) = conflict {
+            if attempt == 0 {
+                pushln!(
+                    lines,
+                    "  hub floor is generation {hub_floor} (advanced since the pre-flight query) \
+                     — re-rendering packs at {} and retrying",
+                    hub_floor + 1
+                );
+                render_generation = hub_floor + 1;
+                continue;
+            }
+            break;
+        }
+        if stop {
+            break;
+        }
+        if !scope_needs_publish(&artifacts, hub.as_ref(), "", generations.realm) {
+            published = true;
+            break;
+        }
+        let (policy_bytes, policy_signature) = policies
+            .realm
+            .policy
+            .signed(&signer)
+            .map_err(crate::runtime::pack_error)?;
         match publish_with_ephemeral_credential(
             &issuer,
             &manifest.realm.id,
             &endpoint,
             &policy_bytes,
             &policy_signature,
+            "",
             &mut lines,
         )
         .await
         {
             PublishResult::Published(accepted) => {
-                render_generation = accepted;
+                recorded_policy_generation = accepted;
                 published = true;
                 break;
             }
             PublishResult::Conflict(hub_floor) if attempt == 0 => {
                 pushln!(
                     lines,
-                    "  hub floor is generation {hub_floor} (advanced since the pre-flight query) — \
-                     re-rendering packs at {} and retrying",
+                    "  hub floor is generation {hub_floor} (advanced since the pre-flight query) \
+                     — re-rendering packs at {} and retrying",
                     hub_floor + 1
                 );
                 render_generation = hub_floor + 1;
@@ -2784,14 +3433,14 @@ pub async fn apply(
     // staging family entirely, which is exactly how consumed shells
     // accumulated beside advanced bases.
     let packs_root = out_root.join("packs");
-    for node in manifest.mesh.hub.keys() {
-        sweep_superseded_staging(&mut lines, &packs_root, "hub", node, render_generation);
-    }
-    for node in manifest.ingress.keys() {
-        sweep_superseded_staging(&mut lines, &packs_root, "ingress", node, render_generation);
-    }
-    for node in manifest.agent.keys() {
-        sweep_superseded_staging(&mut lines, &packs_root, "agent", node, render_generation);
+    for pack in &rendered_packs {
+        sweep_superseded_staging(
+            &mut lines,
+            &packs_root,
+            pack.metadata.kind.as_str(),
+            &pack.metadata.node,
+            pack.metadata.generation,
+        );
     }
     // Offline tier: fold the issuer store's current deny list into every
     // rendered pack as a CRL snapshot (trust/crls/) — the same contract
@@ -2830,18 +3479,33 @@ pub async fn apply(
     // policy-only fast path (packs carry the render-time policy snapshot;
     // a later policy-only update rides its own generation track, continued
     // from THIS generation — the counter never resets).
-    let mut packs = BTreeMap::new();
+    // The map is bookkeeping for the whole rendered tree, not just this
+    // render's subset: keep unrendered packs' entries and drop the nodes
+    // the declaration retired.
+    let mut packs = issuer
+        .applied_state()
+        .map_err(crate::runtime::pack_error)?
+        .map_or_else(BTreeMap::new, |state| state.packs);
     for pack in &rendered_packs {
         if let Some(digest) = PackStamp::digest_of(&pack.dir) {
             packs.insert(pack.metadata.node.clone(), digest);
         }
     }
+    let declared_nodes: BTreeSet<&str> = manifest
+        .mesh
+        .hub
+        .keys()
+        .chain(manifest.ingress.keys())
+        .chain(manifest.agent.keys())
+        .map(String::as_str)
+        .collect();
+    packs.retain(|node, _| declared_nodes.contains(node.as_str()));
     issuer
         .record_applied(
             &AppliedState {
                 stripped_manifest_digest: face_now,
-                policy_generation: render_generation,
-                policy_digest: policy_digest_at(&manifest, render_generation)?,
+                policy_generation: recorded_policy_generation,
+                policy_digest: policy_digest_at(&manifest, recorded_policy_generation)?,
                 packs,
             },
             Some(&manifest_text),
@@ -2935,7 +3599,7 @@ pub async fn apply(
     }
     // (The front-proxy handoff is not printed here: every fork leaves
     // through `finish`, which appends it once.)
-    finish(lines, render_generation)
+    finish(lines, recorded_policy_generation)
 }
 
 pub fn rotate(
@@ -3016,6 +3680,42 @@ pub fn rotate(
         embed_revocation_snapshot(&issuer, issuer_dir, &manifest, dir, horizon)
     };
     let embed_snapshot: Option<SnapshotEmbed<'_>> = offline.then_some(&embed_snapshot);
+    // Policy documents keep their own scope lineages across a rotate: the
+    // pack's identity generation advances, the policy generation does not
+    // (bumping it would put the rotated node's watermark above what the hub
+    // serves — the 2026-10-06 lineage-freeze class).
+    let current_policy_dir = current_pack.map(|pack| pack.join("policy"));
+    let current_flat_generation = current_policy_dir
+        .as_deref()
+        .and_then(|dir| policy_toml_generation(&dir.join("policy.toml")))
+        .unwrap_or(1);
+    let mut generations = PolicyGenerations {
+        realm: current_flat_generation,
+        workspaces: BTreeMap::new(),
+    };
+    for workspace in manifest.workspace.keys() {
+        let generation = current_policy_dir
+            .as_deref()
+            .and_then(|dir| {
+                policy_toml_generation(&dir.join("workspaces").join(workspace).join("policy.toml"))
+            })
+            .unwrap_or(current_flat_generation);
+        generations.workspaces.insert(workspace.clone(), generation);
+    }
+    if kind == "agent"
+        && let Some(agent) = manifest.agent.get(name)
+    {
+        // An agent pack's flat document IS its workspace slice.
+        generations
+            .workspaces
+            .insert(agent.workspace.clone(), current_flat_generation);
+    }
+    let policies = PolicyBundle::signed(
+        &manifest,
+        &generations,
+        &issuer.policy_signer().map_err(crate::runtime::pack_error)?,
+    )
+    .map_err(crate::runtime::pack_error)?;
     let pack = publish_pack(
         &out_dir,
         if in_place {
@@ -3025,16 +3725,33 @@ pub fn rotate(
         },
         embed_snapshot,
         |staged| match kind {
-            "ingress" => {
-                IngressCredentialPack::render(&issuer, &manifest, name, next_generation, staged)
-                    .map_err(crate::runtime::pack_error)
-            }
-            "hub" => HubCredentialPack::render(&issuer, &manifest, name, next_generation, staged)
-                .map_err(crate::runtime::pack_error),
-            "agent" => {
-                AgentCredentialPack::render(&issuer, &manifest, name, next_generation, staged)
-                    .map_err(crate::runtime::pack_error)
-            }
+            "ingress" => IngressCredentialPack::render_with_policies(
+                &issuer,
+                &manifest,
+                name,
+                next_generation,
+                &policies,
+                staged,
+            )
+            .map_err(crate::runtime::pack_error),
+            "hub" => HubCredentialPack::render_with_policies(
+                &issuer,
+                &manifest,
+                name,
+                next_generation,
+                &policies,
+                staged,
+            )
+            .map_err(crate::runtime::pack_error),
+            "agent" => AgentCredentialPack::render_with_policies(
+                &issuer,
+                &manifest,
+                name,
+                next_generation,
+                &policies,
+                staged,
+            )
+            .map_err(crate::runtime::pack_error),
             other => Err(interflow_core::error::InterflowError::config(format!(
                 "unknown node kind {other:?} (expected ingress, agent or hub)"
             ))),
@@ -3046,24 +3763,14 @@ pub fn rotate(
             "  embedded revocation snapshot in trust/crls/ (covers every issuer)"
         );
     }
-    // Refresh the applied state's policy bookkeeping: the rotated pack
-    // embeds the manifest's policy at the new generation (nodes may still
-    // serve a higher generation from their state channel — the publish
-    // path's floor-retry reconciles). The face digest rides along
-    // untouched: rotate re-renders one node, it does not verify the
-    // declaration's face against the baseline — that is apply's job.
+    // Rotate advances one pack's identity generation only. The policy
+    // bookkeeping rides along untouched: policy documents keep their scope
+    // lineages, and rotate embeds the current ones. The face digest also
+    // rides along — rotate re-renders one node, it does not verify the
+    // declaration's face against the baseline (that is apply's job).
     if let Some(applied) = issuer.applied_state().map_err(crate::runtime::pack_error)? {
         issuer
-            .record_applied(
-                &AppliedState {
-                    stripped_manifest_digest: applied.stripped_manifest_digest,
-                    policy_generation: next_generation,
-                    policy_digest: policy_digest_at(&manifest, next_generation)?,
-                    packs: applied.packs,
-                },
-                Some(&manifest_text),
-                AppliedKind::Rotate,
-            )
+            .record_applied(&applied, Some(&manifest_text), AppliedKind::Rotate)
             .map_err(crate::runtime::pack_error)?;
     }
     pushln!(
@@ -3243,6 +3950,18 @@ fn sweep_superseded_staging(
     }
 }
 
+/// The workspaces one rendered pack's trust bundle anchors, derived from
+/// the staged pack's own `pack.toml` (the embed closure runs after the
+/// render wrote it).
+fn rendered_pack_trust(manifest: &Manifest, pack_dir: &Path) -> Vec<String> {
+    interflow_identity::pack_kind_node_realm_of(pack_dir)
+        .ok()
+        .and_then(|(kind, node, _)| {
+            pack_trust_workspaces(manifest, &format!("{}-{node}", kind.as_str()))
+        })
+        .unwrap_or_default()
+}
+
 /// Builds a CRL per relevant issuer from the deny list and writes them into
 /// `<pack>/trust/crls/`, then re-folds `SHA256SUMS` so the snapshot is
 /// tamper-evident alongside the rest of the pack.
@@ -3264,14 +3983,22 @@ fn embed_revocation_snapshot(
             .or_default()
             .push(entry.clone());
     }
+    // Embed CRLs only for the issuers THIS pack trusts (control + its
+    // workspace anchors + the deny-list issuers inside that set): a revoke
+    // in a workspace the pack does not trust must not change its bytes.
+    let trust_workspaces = rendered_pack_trust(manifest, out_dir);
     let mut issuers: BTreeSet<String> = BTreeSet::from(["control".to_owned()]);
     issuers.extend(
-        manifest
-            .workspace
-            .keys()
-            .map(|ws| format!("workspace/{ws}")),
+        trust_workspaces
+            .iter()
+            .map(|workspace| format!("workspace/{workspace}")),
     );
-    issuers.extend(by_issuer.keys().cloned());
+    issuers.extend(
+        by_issuer
+            .keys()
+            .filter(|issuer_name| issuer_in_trust_scope(issuer_name, &trust_workspaces))
+            .cloned(),
+    );
     let dir = out_dir.join("trust").join("crls");
     std::fs::create_dir_all(&dir)?;
     let horizon = time::Duration::seconds(i64::try_from(horizon_secs).unwrap_or(i64::MAX));
@@ -3812,7 +4539,8 @@ target_cidr = "127.0.0.0/8"
             2,
             Some(PolicyFloorQuery {
                 floor: 2,
-                serving: Some(2)
+                serving: Some(2),
+                workspaces: BTreeMap::new()
             })
         ));
         // Hub unreachable is no signal, not a divergence.
@@ -3824,7 +4552,8 @@ target_cidr = "127.0.0.0/8"
             2,
             Some(PolicyFloorQuery {
                 floor: 2,
-                serving: None
+                serving: None,
+                workspaces: BTreeMap::new()
             })
         ));
         // Dist artifacts trailing the bookkeeping (manual-distribution
@@ -3834,7 +4563,8 @@ target_cidr = "127.0.0.0/8"
             1,
             Some(PolicyFloorQuery {
                 floor: 2,
-                serving: Some(2)
+                serving: Some(2),
+                workspaces: BTreeMap::new()
             })
         ));
         // The 2026-10-06 field shape: a node state mirror above the
@@ -3844,7 +4574,8 @@ target_cidr = "127.0.0.0/8"
             5,
             Some(PolicyFloorQuery {
                 floor: 1,
-                serving: Some(1)
+                serving: Some(1),
+                workspaces: BTreeMap::new()
             })
         ));
         // A hub reinstalled from an older pack: floor below the bookkeeping.
@@ -3853,7 +4584,8 @@ target_cidr = "127.0.0.0/8"
             2,
             Some(PolicyFloorQuery {
                 floor: 1,
-                serving: Some(1)
+                serving: Some(1),
+                workspaces: BTreeMap::new()
             })
         ));
         // Another operator published from a different machine: floor above
@@ -3863,7 +4595,8 @@ target_cidr = "127.0.0.0/8"
             2,
             Some(PolicyFloorQuery {
                 floor: 3,
-                serving: Some(3)
+                serving: Some(3),
+                workspaces: BTreeMap::new()
             })
         ));
         // A split the hub cannot see still opens the gate via dist.
@@ -3879,6 +4612,7 @@ target_cidr = "127.0.0.0/8"
             hub: Some(PolicyFloorQuery {
                 floor: 2,
                 serving: Some(1),
+                workspaces: BTreeMap::new(),
             }),
         });
         assert!(matches!(
@@ -3901,7 +4635,8 @@ target_cidr = "127.0.0.0/8"
             2,
             Some(PolicyFloorQuery {
                 floor: 2,
-                serving: Some(2)
+                serving: Some(2),
+                workspaces: BTreeMap::new()
             })
         ));
     }
@@ -4195,7 +4930,14 @@ fn verify_baseline_settles_digest_disagreements_against_the_snapshot() {
     );
     assert_eq!(
         verify(&stale, Some(&base_text), &realm_edit).unwrap(),
-        FaceChanged,
+        FaceChanged {
+            affected: BTreeSet::from([
+                "agent/home-win".to_owned(),
+                "agent/leo-mesh".to_owned(),
+                "agent/svc-host".to_owned(),
+                "hub/promptcn".to_owned(),
+            ]),
+        },
         "an identity edit is settled against the snapshot, never the stale cache"
     );
 
@@ -4374,10 +5116,7 @@ async fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
         "{drift:?}"
     );
     assert!(
-        has(
-            &drift,
-            "re-renders every pack and publishes above the watermarks"
-        ),
+        has(&drift, "re-renders the affected packs"),
         "the mint-and-publish is part of the prediction: {drift:?}"
     );
     assert!(
@@ -4394,7 +5133,7 @@ async fn diff_names_the_stale_tree_and_the_watermark_fork_apply_takes() {
     assert!(
         has(
             &applied.lines,
-            "re-rendering every pack and publishing above the watermarks"
+            "re-rendering the affected packs and publishing above the watermarks"
         ),
         "{:?}",
         applied.lines

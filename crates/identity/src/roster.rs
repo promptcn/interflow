@@ -23,7 +23,8 @@ pub fn declares(manifest_text: &str, sought: &str) -> bool {
 
 /// The fleet's one agent-name rule: a declared `workspace/agent` id
 /// answers to its qualified form exactly, or to the bare name by
-/// `/`-suffix. `status wait`, the upgrade gate and roster-keyed tree
+/// `/`-suffix.
+///
 /// resolution all read this one predicate — more than one hit is the
 /// caller's ambiguity to name, never a silent first match.
 pub fn agent_id_matches(declared: &str, sought: &str) -> bool {

@@ -1210,11 +1210,12 @@ async fn run_hub_side(args: &LinkArgs) -> interflow_core::error::Result<()> {
             args.manifest.display()
         )));
     };
-    let any_fail = render_hub_reading(&endpoint, &doc);
-    if any_fail {
-        return Err(interflow_core::error::InterflowError::config(
-            "fleet reading carries ✘ rows — see the diagnoses above",
-        ));
+    let failures = render_hub_reading(&endpoint, &doc);
+    if !failures.is_empty() {
+        return Err(interflow_core::error::InterflowError::config(format!(
+            "fleet reading failed — {}",
+            failures.describe()
+        )));
     }
     Ok(())
 }
@@ -1446,7 +1447,7 @@ fn render_queued_ops(reading: &QueuedOpsReading, dropped_total: u64) -> bool {
         if *stuck {
             any_fail = true;
             outln!(
-                "  ⚠ {count} queued op(s) undelivered for {oldest_age_secs}s on an ONLINE leg{op} — \
+                "  ✘ {count} queued op(s) undelivered for {oldest_age_secs}s on an ONLINE leg{op} — \
                  the intent watcher is not consuming (a working loop delivers within one watch \
                  interval)"
             );
@@ -1550,14 +1551,14 @@ fn connection_quality_reading(
     }
 }
 
-/// Renders one leg's connection-quality lines; returns whether the
-/// reading FAILED.
+/// Renders one leg's connection-quality lines; returns the short failure
+/// reason when the reading FAILED, `None` otherwise.
 fn render_connection_quality(
     reading: &ConnectionQualityReading,
     backoff_max_today: Option<u32>,
-) -> bool {
+) -> Option<&'static str> {
     match reading {
-        ConnectionQualityReading::Unknown => false,
+        ConnectionQualityReading::Unknown => None,
         ConnectionQualityReading::Healthy {
             reconnects,
             backoff_stage,
@@ -1569,7 +1570,7 @@ fn render_connection_quality(
                 backoff_note(backoff_max_today),
                 rtt_note(*rtt_p50_ms, *rtt_p99_ms),
             );
-            false
+            None
         }
         ConnectionQualityReading::Reconnecting {
             reconnects,
@@ -1578,7 +1579,7 @@ fn render_connection_quality(
             rtt_p99_ms,
         } => {
             outln!(
-                "  ⚠ connection: reconnects {reconnects}/h · backoff stage {backoff_stage}/{RENEWAL_BACKOFF_STAGES}{} · rtt {} — chronic instability (reconnects > 0{}); if backoff is climbing too, this leg is on the long-term-loss edge",
+                "  ✘ connection: reconnects {reconnects}/h · backoff stage {backoff_stage}/{RENEWAL_BACKOFF_STAGES}{} · rtt {} — chronic instability (reconnects > 0{}); if backoff is climbing too, this leg is on the long-term-loss edge",
                 backoff_note(backoff_max_today),
                 rtt_note(*rtt_p50_ms, *rtt_p99_ms),
                 if *backoff_stage > 0 {
@@ -1587,7 +1588,7 @@ fn render_connection_quality(
                     ""
                 },
             );
-            true
+            Some("chronic instability")
         }
         ConnectionQualityReading::ProbesUnanswered {
             reconnects,
@@ -1597,11 +1598,11 @@ fn render_connection_quality(
             rtt_p99_ms,
         } => {
             outln!(
-                "  ⚠ connection: {timeouts} liveness probe(s) unanswered (reconnects {reconnects}/h, backoff stage {backoff_stage}/{RENEWAL_BACKOFF_STAGES}{}, rtt {}) — the heartbeat staying in-register while probes go unanswered is the one-way-blackhole signature: check `circuit evicted` on the hub before assuming the network",
+                "  ✘ connection: {timeouts} liveness probe(s) unanswered (reconnects {reconnects}/h, backoff stage {backoff_stage}/{RENEWAL_BACKOFF_STAGES}{}, rtt {}) — the heartbeat staying in-register while probes go unanswered is the one-way-blackhole signature: check `circuit evicted` on the hub before assuming the network",
                 backoff_note(backoff_max_today),
                 rtt_note(*rtt_p50_ms, *rtt_p99_ms),
             );
-            true
+            Some("liveness probes unanswered")
         }
     }
 }
@@ -1989,11 +1990,124 @@ fn render_watchers(reading: &WatchersReading) -> bool {
     }
 }
 
-/// Renders the hub-side reading; returns whether any check failed (the
-/// caller maps that to the exit code).
-fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
+/// The named reasons a hub-side fleet reading failed.
+///
+/// Collected while rendering so the final error names the failing
+/// categories (and the legs carrying them) instead of pointing at a glyph
+/// that may not appear in the output. One row per category; `describe`
+/// renders the operator-facing summary.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FleetFailures {
+    no_policy_bundle: bool,
+    hub_crl_silent_secs: Option<u64>,
+    /// (silent tasks, armed tasks).
+    watchers_silent: Option<(usize, usize)>,
+    /// (leg, silent age in seconds).
+    policy_silent: Vec<(String, u64)>,
+    /// (leg, silent age in seconds).
+    crl_silent: Vec<(String, u64)>,
+    /// (leg, short reason).
+    connection: Vec<(String, &'static str)>,
+    credential: Vec<String>,
+    /// (leg, undelivered op count).
+    queued_stuck: Vec<(String, u32)>,
+    /// (distinct build strings, dirty strings).
+    mixed_builds: Option<(usize, usize)>,
+    watermark_inversion: usize,
+}
+
+impl FleetFailures {
+    const fn is_empty(&self) -> bool {
+        !self.no_policy_bundle
+            && self.hub_crl_silent_secs.is_none()
+            && self.watchers_silent.is_none()
+            && self.policy_silent.is_empty()
+            && self.crl_silent.is_empty()
+            && self.connection.is_empty()
+            && self.credential.is_empty()
+            && self.queued_stuck.is_empty()
+            && self.mixed_builds.is_none()
+            && self.watermark_inversion == 0
+    }
+
+    /// The operator-facing summary: categories first, legs named where the
+    /// failure is leg-scoped.
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.no_policy_bundle {
+            parts.push("no policy bundle (every policy face is dark)".to_owned());
+        }
+        if let Some(age) = self.hub_crl_silent_secs {
+            parts.push(format!("hub CRL poll silent ({age}s)"));
+        }
+        if let Some((silent, armed)) = self.watchers_silent {
+            parts.push(format!(
+                "watchers silent ({silent}/{} tasks wedged)",
+                silent + armed
+            ));
+        }
+        if !self.policy_silent.is_empty() {
+            parts.push(format!(
+                "policy face silent ({})",
+                join_legs(self.policy_silent.iter().map(|(leg, _)| leg.as_str()))
+            ));
+        }
+        if !self.crl_silent.is_empty() {
+            parts.push(format!(
+                "CRL poll silent ({})",
+                join_legs(self.crl_silent.iter().map(|(leg, _)| leg.as_str()))
+            ));
+        }
+        if !self.connection.is_empty() {
+            parts.push(format!(
+                "connection quality ({})",
+                self.connection
+                    .iter()
+                    .map(|(leg, reason)| format!("{leg}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.credential.is_empty() {
+            parts.push(format!(
+                "credential critical ({})",
+                join_legs(self.credential.iter().map(String::as_str))
+            ));
+        }
+        if !self.queued_stuck.is_empty() {
+            parts.push(format!(
+                "queued ops stuck ({})",
+                self.queued_stuck
+                    .iter()
+                    .map(|(leg, count)| format!("{leg}: {count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some((distinct, dirty)) = self.mixed_builds {
+            parts.push(format!(
+                "mixed build strings ({distinct} string(s), {dirty} dirty)"
+            ));
+        }
+        if self.watermark_inversion > 0 {
+            parts.push(format!(
+                "watermark inversion ({} leg(s))",
+                self.watermark_inversion
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+fn join_legs<'a>(legs: impl Iterator<Item = &'a str>) -> String {
+    legs.collect::<Vec<_>>().join(", ")
+}
+
+/// Renders the hub-side reading; returns the named failure categories (the
+/// caller maps a non-empty set to the exit code).
+fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> FleetFailures {
     use interflow_mesh::hub::snapshot::SnapshotTransport;
-    let mut any_fail = false;
+    let mut failures = FleetFailures::default();
     let node = doc.hub.node.as_deref().unwrap_or("(unnamed)");
     outln!("hub {node} at {endpoint}");
     match (doc.hub.serving_generation, doc.hub.serving_source) {
@@ -2012,7 +2126,7 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         }
         (Some(generation), None) => outln!("✔ serving policy gen {generation}"),
         (None, _) => {
-            any_fail = true;
+            failures.no_policy_bundle = true;
             outln!("✘ the hub serves NO policy bundle — every policy face is dark");
         }
     }
@@ -2029,9 +2143,9 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         crl_poll_line(&hub_crl, doc.hub.crl_failures_total)
     );
     if let CrlPollReading::Silent { age_secs } = hub_crl {
-        any_fail = true;
+        failures.hub_crl_silent_secs = Some(age_secs);
         outln!(
-            "  ⚠ the hub's own CRL poll loop has not completed a poll for {age_secs}s (> {}s = \
+            "  ✘ the hub's own CRL poll loop has not completed a poll for {age_secs}s (> {}s = \
              3× the 60s poll cadence): the loop may be wedged while the hub keeps serving",
             interflow_renewal::CRL_SILENT_AFTER_SECS
         );
@@ -2040,8 +2154,10 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
     // long-lived task judged against its own cadence. A silent row fails
     // the hub reading — the face exists to make this unmissable.
     let watchers = watchers_reading(&doc.hub.watchers, doc.hub.captured_at_unix);
-    if render_watchers(&watchers) {
-        any_fail = true;
+    if render_watchers(&watchers)
+        && let WatchersReading::Silent { armed, silent } = &watchers
+    {
+        failures.watchers_silent = Some((silent.len(), *armed));
     }
     // The route-breaker open set (edge gateways only; absent on plain
     // mesh hubs). Informational by design: an open route means traffic to
@@ -2141,9 +2257,9 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         if leg.online
             && let PolicySeenReading::Silent { seen, age_secs } = reading
         {
-            any_fail = true;
+            failures.policy_silent.push((leg.agent.clone(), age_secs));
             outln!(
-                "  ⚠ silent policy face — the leg holds gen {seen} but has not pulled for \
+                "  ✘ silent policy face — the leg holds gen {seen} but has not pulled for \
                  {age_secs}s (> {}s = 3× the 10s watch interval): the node's policy watcher \
                  may be dead while the leg stays online",
                 interflow_mesh::agent::policy_watch::POLICY_SILENT_AFTER_SECS
@@ -2152,9 +2268,9 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         if leg.online
             && let CrlPollReading::Silent { age_secs } = crl
         {
-            any_fail = true;
+            failures.crl_silent.push((leg.agent.clone(), age_secs));
             outln!(
-                "  ⚠ silent CRL poll — the node has not completed a poll for {age_secs}s (> \
+                "  ✘ silent CRL poll — the node has not completed a poll for {age_secs}s (> \
                  {}s = 3× the 60s poll cadence): the renewal loop may be wedged while the node \
                  stays online (the 1h fail-closed bound only fires if the loop itself still \
                  runs)",
@@ -2177,8 +2293,8 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         // reading can never show.
         let quality =
             connection_quality_reading(leg.connection.as_ref(), leg.renewal_backoff_failures);
-        if render_connection_quality(&quality, leg.renewal_backoff_max_today) {
-            any_fail = true;
+        if let Some(reason) = render_connection_quality(&quality, leg.renewal_backoff_max_today) {
+            failures.connection.push((leg.agent.clone(), reason));
         }
         // The credential-expiry face: the countdown as a displayed
         // level (red fails the reading — the rotate is overdue).
@@ -2188,7 +2304,7 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
             doc.hub.captured_at_unix,
         );
         if render_credential(&credential, leg.online) {
-            any_fail = true;
+            failures.credential.push(leg.agent.clone());
         }
         // The mailbox watermark (queued ops waiting on this leg + the
         // drop history) — the "queued, applies on next check-in" instant
@@ -2201,8 +2317,9 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         if render_queued_ops(
             &queued,
             leg.pending_ops.as_ref().map_or(0, |f| f.dropped_total),
-        ) {
-            any_fail = true;
+        ) && let QueuedOpsReading::Waiting { count, .. } = &queued
+        {
+            failures.queued_stuck.push((leg.agent.clone(), *count));
         }
         // The fossil face: streams mounted and listening but quiet past
         // their own budget multiple — presence without life.
@@ -2238,7 +2355,7 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
             distinct[0]
         );
     } else {
-        any_fail = true;
+        failures.mixed_builds = Some((distinct.len(), dirty));
         outln!(
             "✘ online legs carry {} build string(s): {}{} — mixed strings fail acceptance; a \
              -dirty (amber) string voids the leg for production entirely",
@@ -2261,7 +2378,7 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
         if inversions.is_empty() {
             outln!("✔ no watermark above the serving generation {serving}");
         } else {
-            any_fail = true;
+            failures.watermark_inversion = inversions.len();
             outln!(
                 "✘ watermark inversion against serving gen {serving}: {} — the \
                  lineage-deadlock shape; re-publish above the highest watermark",
@@ -2286,7 +2403,7 @@ fn render_hub_reading(endpoint: &str, doc: &FleetSnapshotDoc) -> bool {
              not read it as an outage against an old ping=N baseline)"
         );
     }
-    any_fail
+    failures
 }
 
 // ---------------------------------------------------------------------------
@@ -2456,22 +2573,10 @@ fn suggest_journal_scan() {
 }
 
 fn read_baseline(path: &Path) -> interflow_core::error::Result<FleetSnapshotDoc> {
-    // Reuse status's envelope loader (schema-versioned, well-narrated).
-    let file: status::SnapshotFile =
-        serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| {
-            interflow_core::error::InterflowError::config(format!(
-                "read baseline {}: {e}",
-                path.display()
-            ))
-        })?)
-        .map_err(|e| {
-            interflow_core::error::InterflowError::config(format!(
-                "parse baseline {} as a status-snapshot file: {e} — capture it with \
-             `interflow-cli status snapshot --out …`",
-                path.display()
-            ))
-        })?;
-    Ok(file.snapshot)
+    // The one envelope loader: same schema-compatibility rule as
+    // `status diff`, so a capture taken before a format-epoch upgrade still
+    // provides the continuity reading.
+    Ok(status::load_snapshot_file(path)?.snapshot)
 }
 
 /// What the data-plane probe triple established.
@@ -2927,6 +3032,7 @@ mod tests {
     ) -> FleetSnapshotDoc {
         FleetSnapshotDoc {
             format_version: 1,
+            snapshot_schema: interflow_mesh::hub::snapshot::FLEET_SNAPSHOT_SCHEMA_VERSION,
             hub: FleetSnapshotHub {
                 crl_last_success_unix: None,
                 crl_failures_total: None,
@@ -3566,7 +3672,7 @@ mod tests {
             now,
         );
         assert!(
-            render_hub_reading("hub:7443", &online_silent),
+            !render_hub_reading("hub:7443", &online_silent).is_empty(),
             "an online leg with a silent policy face fails the reading"
         );
 
@@ -3576,7 +3682,7 @@ mod tests {
             now,
         );
         assert!(
-            !render_hub_reading("hub:7443", &offline_quiet),
+            render_hub_reading("hub:7443", &offline_quiet).is_empty(),
             "an offline leg does not double-fail through its policy face"
         );
 
@@ -3591,9 +3697,71 @@ mod tests {
             now,
         );
         assert!(
-            !render_hub_reading("hub:7443", &online_current),
+            render_hub_reading("hub:7443", &online_current).is_empty(),
             "a current, confirming leg stays green"
         );
+    }
+
+    /// The verdict names the failing category and the leg — never a glyph
+    /// that may not appear in the output (the 2026-12-08 field report).
+    #[test]
+    fn hub_verdict_names_failure_categories() {
+        use interflow_core::tunnel::transport::ConnectionQualityWire;
+        let now = 1_760_000_000i64;
+        let mut leg = leg_recency("main/lan-a", true, Some(15), Some(now.cast_unsigned()));
+        leg.connection = Some(ConnectionQualityWire {
+            reconnects_last_hour: 1,
+            rtt_p50_ms: Some(59),
+            rtt_p99_ms: Some(59),
+            rtt_timeouts: 0,
+            rtt_samples: 12,
+        });
+        let doc = doc_at(Some(15), vec![leg], now);
+
+        let failures = render_hub_reading("hub:7443", &doc);
+        let text = failures.describe();
+        assert!(text.contains("connection quality"), "{text}");
+        assert!(text.contains("main/lan-a"), "{text}");
+        assert!(text.contains("chronic instability"), "{text}");
+        assert!(
+            !text.contains('✘'),
+            "the error must not cite a glyph: {text}"
+        );
+    }
+
+    /// Every category renders into the summary with its count/legs.
+    #[test]
+    fn fleet_failures_describe_names_every_category() {
+        let failures = FleetFailures {
+            no_policy_bundle: true,
+            hub_crl_silent_secs: Some(90),
+            watchers_silent: Some((1, 3)),
+            policy_silent: vec![("main/a".to_owned(), 31)],
+            crl_silent: vec![("main/b".to_owned(), 61)],
+            connection: vec![("main/c".to_owned(), "liveness probes unanswered")],
+            credential: vec!["main/d".to_owned()],
+            queued_stuck: vec![("main/e".to_owned(), 2)],
+            mixed_builds: Some((2, 1)),
+            watermark_inversion: 3,
+        };
+        let text = failures.describe();
+        for needle in [
+            "no policy bundle",
+            "hub CRL poll silent (90s)",
+            "watchers silent (1/4 tasks wedged)",
+            "policy face silent (main/a)",
+            "CRL poll silent (main/b)",
+            "connection quality (main/c: liveness probes unanswered)",
+            "credential critical (main/d)",
+            "queued ops stuck (main/e: 2)",
+            "mixed build strings (2 string(s), 1 dirty)",
+            "watermark inversion (3 leg(s))",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in {text}");
+        }
+        assert!(!failures.is_empty());
+        assert!(FleetFailures::default().is_empty());
+        assert_eq!(FleetFailures::default().describe(), "");
     }
 
     // ----- the upgrade verdicts --------------------------------------------
@@ -3606,6 +3774,7 @@ mod tests {
     ) -> (FleetSnapshotDoc, FleetSnapshotDoc) {
         let mk = |build: &str, evicted: u64, online: bool| FleetSnapshotDoc {
             format_version: 1,
+            snapshot_schema: interflow_mesh::hub::snapshot::FLEET_SNAPSHOT_SCHEMA_VERSION,
             hub: FleetSnapshotHub {
                 crl_last_success_unix: None,
                 crl_failures_total: None,

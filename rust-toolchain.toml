@@ -6,12 +6,14 @@
 #
 # A floating "stable" let CI and a development machine drift the moment a
 # new stable shipped: the v0.11.0 cut ran CI on 1.99.1 against a local
-# 1.98.1 (seventeen new-lint sites on the first red tree), and the v0.13.0
-# staging run ran CI on 1.100.1 against a local 1.99.1 (four more). A bump
-# is now a deliberate edit here, with the new lints fixed in the same
-# change — never a surprise on release day.
+# 1.98.1 (seventeen new-lint sites on the first red tree), and the first
+# v0.13.0 staging run ran CI on 1.100.1 against a local 1.99.1 (four more).
+# A bump is now a deliberate edit here, with the new lints fixed in the same
+# change — never a surprise on release day. The first such bump, 1.99.1 →
+# 1.100.1 (2026-12-02), followed that rule: the lint debt the old crate
+# configuration had hidden went first, the pin and 1.100's new lints next.
 #
 # The fuzz crate builds with an explicit `cargo +nightly`, which overrides
 # this file.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"

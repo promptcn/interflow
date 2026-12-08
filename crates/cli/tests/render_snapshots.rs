@@ -215,7 +215,7 @@ fn assert_stable(case: &str, manifest_text: &str) {
         let rel_s = rel.to_string_lossy();
         let expected_line = if rel_s.starts_with("nginx/")
             || rel_s == "install.sh"
-            || rel_s == "systemd/interflow-registrar.service"
+            || rel_s.ends_with(".registrar.service")
         {
             render::vintage_comment(&manifest_sha)
         } else if rel_s.starts_with("systemd/") {

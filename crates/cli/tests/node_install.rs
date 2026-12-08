@@ -119,7 +119,7 @@ impl Deployment {
 }
 
 fn unit_bytes(root: &Path) -> String {
-    std::fs::read_to_string(root.join("systemd/interflow-ingress-edge.service"))
+    std::fs::read_to_string(root.join("systemd/interflow-promptcn.ingress-edge.service"))
         .expect("unit written")
 }
 
@@ -145,7 +145,7 @@ fn first_install_lays_out_pack_and_unit() {
         out.stdout
     );
 
-    let installed = srv.path().join("packs/ingress-edge");
+    let installed = srv.path().join("realms/promptcn/packs/ingress-edge");
     assert!(
         installed.join("pack.toml").exists(),
         "pack lands in the stable path"
@@ -154,6 +154,7 @@ fn first_install_lays_out_pack_and_unit() {
     // root's server-side pack path.
     let expected = interflow_cli::render::node_unit(
         &root,
+        "promptcn",
         interflow_identity::pack::PackKind::Ingress,
         "edge",
         false,
@@ -232,10 +233,14 @@ fn re_run_upgrades_and_keeps_previous() {
     let pack = deploy.pack("ingress-edge");
     run_ok(&["node", "install", "--pack", &pack, "--root", &root], &[]);
     // What the running node accepted into its local channel.
-    std::fs::create_dir_all(srv.path().join("packs/ingress-edge/state/policy")).unwrap();
+    std::fs::create_dir_all(
+        srv.path()
+            .join("realms/promptcn/packs/ingress-edge/state/policy"),
+    )
+    .unwrap();
     std::fs::write(
         srv.path()
-            .join("packs/ingress-edge/state/policy/live.policy"),
+            .join("realms/promptcn/packs/ingress-edge/state/policy/live.policy"),
         b"accepted",
     )
     .unwrap();
@@ -258,23 +263,27 @@ fn re_run_upgrades_and_keeps_previous() {
     );
     let result = run_ok(&["node", "install", "--pack", &pack, "--root", &root], &[]);
     assert!(result.stdout.contains("upgraded"), "{}", result.stdout);
-    assert!(srv.path().join("packs/ingress-edge/pack.toml").exists());
     assert!(
         srv.path()
-            .join("packs/ingress-edge.previous/pack.toml")
+            .join("realms/promptcn/packs/ingress-edge/pack.toml")
+            .exists()
+    );
+    assert!(
+        srv.path()
+            .join("realms/promptcn/packs/ingress-edge.previous/pack.toml")
             .exists(),
         "the previous install is kept as .previous"
     );
     assert_eq!(
         std::fs::read(
             srv.path()
-                .join("packs/ingress-edge/state/policy/live.policy")
+                .join("realms/promptcn/packs/ingress-edge/state/policy/live.policy")
         )
         .unwrap(),
         b"accepted",
         "the node-local lineage survives the re-run"
     );
-    let staging: Vec<String> = std::fs::read_dir(srv.path().join("packs"))
+    let staging: Vec<String> = std::fs::read_dir(srv.path().join("realms/.staging"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -337,7 +346,11 @@ fn sealed_iflowpack_installs() {
         &["node", "install", "--pack", &sealed_str, "--root", &root],
         &[("INTERFLOW_PACK_PASSPHRASE", "correct horse battery staple")],
     );
-    assert!(srv.path().join("packs/ingress-edge/pack.toml").exists());
+    assert!(
+        srv.path()
+            .join("realms/promptcn/packs/ingress-edge/pack.toml")
+            .exists()
+    );
 }
 
 #[test]
@@ -442,8 +455,11 @@ fn swap_pack_into_preserves_state_and_keeps_previous() {
 /// No `.staging-*` sibling under `dir` (the publish primitive stages beside
 /// its target and removes the staging tree on every path).
 fn no_staging_left(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .expect("read the packs root")
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // No staging root at all = nothing left behind.
+        return true;
+    };
+    entries
         .flatten()
         .all(|entry| !entry.file_name().to_string_lossy().starts_with(".staging-"))
 }
@@ -507,7 +523,10 @@ fn an_upgrade_carries_the_serving_lineage_and_the_audit_ledger() {
         previous.join("state/policy/policy.toml").exists(),
         "the pre-upgrade lineage stays reachable in .previous as well"
     );
-    assert!(no_staging_left(srv.path()), "staging is cleaned up");
+    assert!(
+        no_staging_left(&srv.path().join("realms/.staging")),
+        "staging is cleaned up"
+    );
 }
 
 /// The recording [`interflow_cli::node_install::ServiceControl`]: the
@@ -628,7 +647,7 @@ fn the_service_order_contract_of_an_upgrade() {
         restart_stale_units: false,
         allow_downgrade: false,
     };
-    let unit = "interflow-ingress-edge.service";
+    let unit = "interflow-promptcn.ingress-edge.service";
 
     // Fresh install on a quiet box: probe, reload, enable --now.
     let quiet = RecordingSystemctl::quiet();
@@ -662,7 +681,9 @@ fn the_service_order_contract_of_an_upgrade() {
     // A failed publish (the swap cannot clear `.previous`): the stopped
     // unit comes BACK before the error is reported, and the previous
     // install is intact.
-    let previous = srv.path().join("packs/ingress-edge.previous");
+    let previous = srv
+        .path()
+        .join("realms/promptcn/packs/ingress-edge.previous");
     std::fs::remove_dir_all(&previous).ok(); // the upgrade kept one; replace it
     std::fs::write(&previous, b"not a directory").expect("plant the swap obstacle");
     let rollback = RecordingSystemctl::running();
@@ -681,7 +702,9 @@ fn the_service_order_contract_of_an_upgrade() {
         "the failed publish's start IS the rollback"
     );
     assert!(
-        srv.path().join("packs/ingress-edge/pack.toml").is_file(),
+        srv.path()
+            .join("realms/promptcn/packs/ingress-edge/pack.toml")
+            .is_file(),
         "the previous install is intact"
     );
 }
@@ -715,8 +738,8 @@ fn failures_before_the_swap_touch_no_machine_state() {
     assert_eq!(
         stop_fails.calls(),
         vec![
-            "is-active interflow-ingress-edge.service".to_owned(),
-            "stop interflow-ingress-edge.service".to_owned(),
+            "is-active interflow-promptcn.ingress-edge.service".to_owned(),
+            "stop interflow-promptcn.ingress-edge.service".to_owned(),
         ],
         "nothing follows a failed stop"
     );
@@ -735,7 +758,9 @@ fn failures_before_the_swap_touch_no_machine_state() {
         "the lookup precedes the stop: a failure leaves the machine as it was"
     );
     assert!(
-        !srv.path().join("packs/ingress-edge").exists(),
+        !srv.path()
+            .join("realms/promptcn/packs/ingress-edge")
+            .exists(),
         "nothing was installed"
     );
 }
@@ -774,7 +799,7 @@ fn system_install_settles_carried_lineage_ownership() {
         &["node", "install", "--pack", &deploy.pack("ingress-edge")],
         &[],
     );
-    let target = Path::new("/srv/interflow/packs/ingress-edge");
+    let target = Path::new("/srv/interflow/realms/promptcn/packs/ingress-edge");
     let uid = id_of(service_user);
 
     // What a running node writes beside the pack — as root, the wrong
@@ -873,7 +898,7 @@ fn a_fresh_install_carries_nothing() {
         "no lineage to carry on a fresh install"
     );
     assert!(!srv.path().join("agent-fresh.previous").exists());
-    assert!(no_staging_left(srv.path()));
+    assert!(no_staging_left(&srv.path().join("realms/.staging")));
 }
 
 /// Installing moves forward only: a pack whose generation is LOWER than
@@ -942,7 +967,7 @@ fn downgrade_requires_the_allow_downgrade_flag() {
     );
     assert!(
         srv.path()
-            .join("packs/ingress-edge.previous/pack.toml")
+            .join("realms/promptcn/packs/ingress-edge.previous/pack.toml")
             .exists(),
         "the rolled-over gen-2 install is kept as .previous"
     );
@@ -1007,14 +1032,14 @@ fn rename_leftovers_are_named_and_retired() {
     assert!(
         second
             .stdout
-            .contains("ingress-edge (pack packs/ingress-edge + unit"),
+            .contains("ingress-edge (pack realms/promptcn/packs/ingress-edge + unit"),
         "the finding names the pack AND its unit:\n{}",
         second.stdout
     );
     assert!(
         second
             .stdout
-            .contains("node retire --pack packs/ingress-edge"),
+            .contains("node retire --pack realms/promptcn/packs/ingress-edge"),
         "the executable remedy rides the finding:\n{}",
         second.stdout
     );
@@ -1035,7 +1060,7 @@ fn rename_leftovers_are_named_and_retired() {
             "node",
             "retire",
             "--pack",
-            "packs/ingress-edge",
+            "realms/promptcn/packs/ingress-edge",
             "--root",
             &root,
         ],
@@ -1052,16 +1077,18 @@ fn rename_leftovers_are_named_and_retired() {
         retire.stdout
     );
     assert!(
-        !srv.path().join("packs/ingress-edge").exists(),
+        !srv.path()
+            .join("realms/promptcn/packs/ingress-edge")
+            .exists(),
         "the retired pack left its live slot"
     );
     assert!(
         !srv.path()
-            .join("systemd/interflow-ingress-edge.service")
+            .join("systemd/interflow-promptcn.ingress-edge.service")
             .exists(),
         "the retired unit file is gone"
     );
-    let archived: Vec<_> = std::fs::read_dir(srv.path().join("packs"))
+    let archived: Vec<_> = std::fs::read_dir(srv.path().join("realms/promptcn/packs"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1082,13 +1109,13 @@ fn rename_leftovers_are_named_and_retired() {
 fn retire_of_a_non_pack_fails_cleanly() {
     let srv = tempfile::tempdir().expect("tempdir");
     let root = srv.path().display().to_string();
-    std::fs::create_dir_all(srv.path().join("packs/not-a-pack")).unwrap();
+    std::fs::create_dir_all(srv.path().join("realms/promptcn/packs/not-a-pack")).unwrap();
     let refused = run(
         &[
             "node",
             "retire",
             "--pack",
-            "packs/not-a-pack",
+            "realms/promptcn/packs/not-a-pack",
             "--root",
             &root,
         ],
@@ -1172,7 +1199,7 @@ target_cidr = "127.0.0.0/8"
         &["node", "install", "--pack", &deploy.pack("agent-leo-mesh")],
         &[],
     );
-    let hub_dir = Path::new("/srv/interflow/packs/hub-promptcn");
+    let hub_dir = Path::new("/srv/interflow/realms/promptcn-mesh/packs/hub-promptcn");
 
     // The black box: the hub under the service user until `timeout`
     // claims it (124) — a panic/config exit is any other code. Ledger
@@ -1208,7 +1235,7 @@ target_cidr = "127.0.0.0/8"
             "/usr/local/bin/interflow-mesh",
         ])
         .args(["agent", "--pack"])
-        .arg("/srv/interflow/packs/agent-leo-mesh")
+        .arg("/srv/interflow/realms/promptcn-mesh/packs/agent-leo-mesh")
         .output()
         .expect("spawn the agent under the service user");
     let hub = hub.wait_with_output().expect("the hub runs to its timeout");

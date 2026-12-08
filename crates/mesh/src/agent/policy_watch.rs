@@ -217,6 +217,10 @@ struct Armed {
     verifier_key: String,
     /// The anti-rollback watermark; advances only on a successful apply.
     seen: u64,
+    /// The scope this pack's policy must belong to (`""` for a realm-wide
+    /// document, the workspace for an agent slice). A hub-served document
+    /// for any other scope is rejected.
+    scope: String,
 }
 
 /// Spawns the policy watcher onto the agent's task group. The task rides
@@ -446,6 +450,7 @@ async fn run(
         let Some(Armed {
             ref verifier_key,
             ref mut seen,
+            ref scope,
         }) = armed
         else {
             unreachable!("armed is Some here");
@@ -560,6 +565,17 @@ async fn run(
                     verifier_key,
                 ) {
                     Ok(policy) => {
+                        // The hub derives the tenant from the chain and
+                        // serves that slice; a document for any other scope
+                        // is never applied (fail-keep the current policy).
+                        if let Err(e) = policy.validate_scope(scope) {
+                            warn!(
+                                node = %log_name,
+                                "policy pull: rejecting hub-served document (keeping \
+                                 current): {e}"
+                            );
+                            continue;
+                        }
                         if let Err(e) = policy.check_not_rollback(*seen) {
                             warn!(
                                 node = %log_name,
@@ -663,6 +679,7 @@ fn try_arm(pack_dir: &Path, watch: &PolicyWatchState, log_name: &str) -> Option<
     Some(Armed {
         verifier_key: pack.trust.metadata.policy_key.clone(),
         seen: pack.policy.generation,
+        scope: pack.policy.workspace,
     })
 }
 

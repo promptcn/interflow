@@ -280,20 +280,23 @@ pub fn install_with(
              --root <dir> for a self-contained (non-systemd) layout",
         ));
     }
-    let packs_root = opts.root.join("packs");
-    std::fs::create_dir_all(&packs_root)?;
-
-    // Stage the pack under the install root through the publish primitive:
-    // the final swap is a validated rename on the same filesystem, and the
-    // staged copy also tells us who we are installing (kind/node derive the
-    // unit and the target name).
-    let staging = publish::stage_in(&packs_root).map_err(crate::runtime::pack_error)?;
+    // Stage under a realm-neutral dir first: the pack's own metadata names
+    // its realm, which selects the final `realms/<realm>/packs` root.
+    let staging_root = opts.root.join("realms").join(".staging");
+    std::fs::create_dir_all(&staging_root)?;
+    let staging = publish::stage_in(&staging_root).map_err(crate::runtime::pack_error)?;
+    // The publish primitive's final swap is a validated rename on the same
+    // filesystem, and the staged copy also tells us who we are installing
+    // (kind/node derive the unit and the target name).
     let pack = stage_pack(&opts.pack, staging.path(), opts.passphrase.as_deref())?;
     let kind = pack.metadata.kind;
     let node = pack.metadata.node.clone();
+    let realm = pack.metadata.realm.clone();
     let source_generation = pack.metadata.generation;
     let mesh_role = kind == PackKind::Hub || pack.node_config.mesh.is_some();
     drop(pack);
+    let packs_root = opts.root.join("realms").join(&realm).join("packs");
+    std::fs::create_dir_all(&packs_root)?;
 
     if system_target {
         ensure_system_user(&opts.user)?;
@@ -347,7 +350,7 @@ pub fn install_with(
     // writes them — a running engine races the lineage copy otherwise —
     // and started again onto the new install. One interruption, the same
     // as the restart it replaces.
-    let unit_name = render::unit_file_name(kind, &node);
+    let unit_name = render::unit_file_name(&realm, kind, &node);
     let service_managed = svc.manages(system_target);
     let was_active = service_managed && svc.is_active(&unit_name);
     if was_active {
@@ -381,7 +384,13 @@ pub fn install_with(
     let unit_path = unit_dir.join(&unit_name);
     std::fs::write(
         &unit_path,
-        render::node_unit(&opts.root.display().to_string(), kind, &node, mesh_role),
+        render::node_unit(
+            &opts.root.display().to_string(),
+            &realm,
+            kind,
+            &node,
+            mesh_role,
+        ),
     )?;
 
     // Service management: only for the real system layout on a systemd box.
@@ -455,7 +464,7 @@ pub fn install_with(
     } else {
         opts.root.join("systemd")
     };
-    let host_findings = crate::host_reconcile::scan(&unit_scan_dir, &packs_root);
+    let host_findings = crate::host_reconcile::scan(&unit_scan_dir, &opts.root.join("realms"));
 
     Ok(InstallReport {
         kind,
@@ -517,7 +526,7 @@ pub fn retire_with(
              --root <dir> for the self-contained layout",
         ));
     }
-    let (kind, node, _realm) =
+    let (kind, node, realm) =
         interflow_identity::pack_kind_node_realm_of(&opts.pack).map_err(|e| {
             interflow_core::error::InterflowError::config(format!(
                 "{} does not read as an installed pack — retire names an installed \
@@ -526,7 +535,7 @@ pub fn retire_with(
             ))
             .with_source(e)
         })?;
-    let unit_name = render::unit_file_name(kind, &node);
+    let unit_name = render::unit_file_name(&realm, kind, &node);
     let unit_path = if system_target {
         PathBuf::from("/etc/systemd/system").join(&unit_name)
     } else {

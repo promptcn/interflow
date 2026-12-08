@@ -79,6 +79,8 @@ impl std::fmt::Display for PackKind {
 ///   side doctrine:
 ///   (internal design notes) §1)
 mod canonical_opt_string {
+    // serde's `serialize_with` contract hands the field over as `&Field`.
+    #[allow(clippy::ref_option)]
     pub fn serialize<S: serde::Serializer>(
         value: &Option<String>,
         serializer: S,
@@ -251,10 +253,11 @@ pub struct NodeConfig {
 }
 
 /// Ingress `[edge]` section in canonical `node.toml`: the public-listener
-/// governance this deployment pins, with every knob concrete — the renderer
-/// resolves topology defaults when the manifest leaves a field unset, so
-/// "absent ≡ engine default" and "explicit default value" collapse into one
-/// form. (The manifest side keeps its own partial-tolerant
+/// governance this deployment pins, with every knob concrete.
+///
+/// The renderer resolves topology defaults when the manifest leaves a field
+/// unset, so "absent ≡ engine default" and "explicit default value" collapse
+/// into one form. (The manifest side keeps its own partial-tolerant
 /// [`crate::manifest::EdgeOverrides`] for human authoring.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -348,7 +351,7 @@ pub struct IssuedPack {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::load::validate_generation;
     use super::render::write_digests;
@@ -393,13 +396,13 @@ service = "main/desktop/asr"
         let manifest = Manifest::parse(&manifest_text()).unwrap();
 
         let ingress_out = tmp.path().join("packs/ingress-edge");
-        let issued =
+        let rendered =
             IngressCredentialPack::render(&issuer, &manifest, "edge", 1, &ingress_out).unwrap();
-        assert_eq!(issued.metadata.kind, PackKind::Ingress);
-        assert_eq!(issued.metadata.format_version, FORMAT_VERSION);
-        assert_eq!(issued.metadata.leaf_ttl_secs, 86_400);
+        assert_eq!(rendered.metadata.kind, PackKind::Ingress);
+        assert_eq!(rendered.metadata.format_version, FORMAT_VERSION);
+        assert_eq!(rendered.metadata.leaf_ttl_secs, 86_400);
         assert_eq!(
-            issued.metadata.registrar_endpoint.as_deref(),
+            rendered.metadata.registrar_endpoint.as_deref(),
             Some("https://registrar.example.com")
         );
         let pack = CredentialPack::load(&ingress_out).unwrap();
@@ -489,8 +492,13 @@ service = "main/desktop/asr"
             format!("{}{}", "schema_", "version"),
             format!("{}{}", "re", "vision"),
         ];
+        let current = format!("format_version = {}", interflow_contract::FORMAT_VERSION);
+        eprintln!(
+            "DEBUG current={current:?} original_has={} original=\n{original}",
+            original.contains(&current)
+        );
         for retired_field in retired_fields {
-            let metadata = original.replace("format_version = 3", &format!("{retired_field} = 4"));
+            let metadata = original.replace(&current, &format!("{retired_field} = 4"));
             std::fs::write(&metadata_path, metadata).unwrap();
 
             let err = CredentialPack::load(&out).unwrap_err();
@@ -502,18 +510,21 @@ service = "main/desktop/asr"
         }
         std::fs::write(
             &metadata_path,
-            original.replace("format_version = 3", "format_version = 4"),
+            original.replace(&current, "format_version = 3"),
         )
         .unwrap();
         let err = CredentialPack::load(&out).unwrap_err();
         assert!(
-            err.to_string().contains("pack format_version must be 3"),
+            err.to_string().contains(&format!(
+                "pack format_version must be {}",
+                interflow_contract::FORMAT_VERSION
+            )),
             "expected format-version fail-closed rejection: {err}"
         );
     }
 
     #[test]
-    fn embedded_generation_mismatch_is_rejected() {
+    fn pack_generation_mismatch_is_rejected_but_policy_has_its_own_lineage() {
         let tmp = tempfile::tempdir().unwrap();
         let issuer = IssuerStore::open(tmp.path().join("issuer"));
         issuer.ensure_realm().unwrap();
@@ -525,10 +536,17 @@ service = "main/desktop/asr"
         let pack = CredentialPack::load(&out).unwrap();
         assert_eq!(pack.metadata.generation, 7);
 
-        let mut stale_policy = pack.policy.clone();
-        stale_policy.generation = 6;
-        let err = validate_generation(7, &pack.trust, &stale_policy).unwrap_err();
+        let mut wrong_trust = pack.trust.clone();
+        wrong_trust.metadata.generation = 6;
+        let err = validate_generation(7, &wrong_trust).unwrap_err();
         assert!(err.to_string().contains("generation mismatch"), "{err}");
+
+        // Since format epoch 4 the embedded policy rides its scope lineage,
+        // not the pack-material generation.
+        validate_generation(7, &pack.trust).unwrap();
+        let mut own_lineage = pack.policy;
+        own_lineage.generation = 6;
+        own_lineage.validate_scope("main").unwrap();
     }
 
     #[test]
@@ -713,10 +731,10 @@ target_addr = "127.0.0.1:3000"
         let manifest = Manifest::parse(&mesh_manifest_text()).unwrap();
 
         let out = tmp.path().join("packs/hub-central");
-        let issued = HubCredentialPack::render(&issuer, &manifest, "central", 1, &out).unwrap();
-        assert_eq!(issued.metadata.kind, PackKind::Hub);
-        assert_eq!(issued.metadata.control_endpoint, "hub.example.com:6666");
-        assert!(issued.metadata.workspace.is_none());
+        let rendered = HubCredentialPack::render(&issuer, &manifest, "central", 1, &out).unwrap();
+        assert_eq!(rendered.metadata.kind, PackKind::Hub);
+        assert_eq!(rendered.metadata.control_endpoint, "hub.example.com:6666");
+        assert!(rendered.metadata.workspace.is_none());
 
         let pack = CredentialPack::load(&out).unwrap();
         assert_eq!(
@@ -737,7 +755,7 @@ target_addr = "127.0.0.1:3000"
             .keys()
             .map(String::as_str)
             .collect();
-        anchors.sort();
+        anchors.sort_unstable();
         assert_eq!(
             anchors,
             vec!["control", "workspace/alpha", "workspace/beta"]
@@ -816,7 +834,7 @@ target_addr = "127.0.0.1:3000"
         AgentCredentialPack::render(&issuer, &expose_manifest, "desktop", 1, &expose_out).unwrap();
         let expose_pack = CredentialPack::load(&expose_out).unwrap();
         assert!(expose_pack.node_config.mesh.is_none());
-        assert!(expose_pack.policy.mesh.is_empty());
+        assert_eq!(expose_pack.policy.mesh, Vec::new());
     }
 
     /// Renders a signed policy update into `state/policy` — the node-local
@@ -838,6 +856,8 @@ target_addr = "127.0.0.1:3000"
         use crate::policy::*;
         RuntimePolicy {
             generation,
+            // The fixture drives an `alpha` agent pack's update channel.
+            workspace: "alpha".to_owned(),
             routes: vec![],
             services: vec![],
             ingress_authorizations: vec![],
@@ -924,7 +944,7 @@ target_addr = "127.0.0.1:3000"
         write_policy_update(&issuer, &out, &update_policy_face(9, 9443));
         let dir = out.join("state/policy");
         let bytes = std::fs::read(dir.join("policy.toml")).unwrap();
-        let mut tampered = bytes.clone();
+        let mut tampered = bytes;
         tampered[0] ^= 0xff;
         std::fs::write(dir.join("policy.toml"), tampered).unwrap();
         let pack = CredentialPack::load_runtime(&out).unwrap();
@@ -1155,9 +1175,8 @@ target_addr = "127.0.0.1:3000"
         let mut doc = String::new();
         let mut required: Vec<String> = Vec::new();
         loop {
-            let err = match toml::from_str::<T>(&doc) {
-                Ok(_) => break,
-                Err(err) => err,
+            let Err(err) = toml::from_str::<T>(&doc) else {
+                break;
             };
             let field = census_missing_field(&err)
                 .unwrap_or_else(|| panic!("census stuck (not a missing-field error): {err}"));
@@ -1262,10 +1281,11 @@ target_addr = "127.0.0.1:3000"
                 "nodes",
                 "routes",
                 "services",
+                "workspace",
             ],
             "RuntimePolicy: the signed document's faces are required (empty faces \
              as `key = []`); required additions have historically ridden epoch \
-             bumps (2 and 3) — keep it that way",
+             bumps (2, 3 and 4) — keep it that way",
         );
     }
 

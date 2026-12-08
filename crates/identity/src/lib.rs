@@ -32,13 +32,13 @@ mod state_db;
 pub mod timestamp;
 pub mod trust;
 
-pub use applied_digest::identity_face_digest;
+pub use applied_digest::{identity_face_digest, pack_face_digests};
 pub use body_size::BodySizeLimit;
-pub use manifest::{Manifest, RouteConfig, ServiceConfig};
+pub use manifest::{Manifest, PackFace, PackRoleFace, RouteConfig, ServiceConfig};
 pub use pack::load::{
-    PackSummary, PackTreeStale, RevocationIdentity, pack_digest_of, pack_generation_of,
-    pack_kind_node_realm_of, pack_node_and_generation_of, pack_roster_of, probe_pack_format,
-    scan_active_credentials, scan_revocation_identities,
+    PackSummary, PackTreeStale, RevocationIdentity, RosterAuthority, pack_digest_of,
+    pack_generation_of, pack_kind_node_realm_of, pack_node_and_generation_of, pack_roster_of,
+    probe_pack_format, scan_active_credentials, scan_revocation_identities,
 };
 pub use pack::publish::{BackupPolicy, Ownership};
 pub use pack::render::{AgentCredentialPack, HubCredentialPack, IngressCredentialPack};
@@ -213,7 +213,8 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Validates an identifier (realm, workspace, node, service) against the
-/// product naming rule: lowercase `[a-z0-9][a-z0-9_-]{0,62}`. The leading
+/// product naming rule: lowercase `[a-z0-9][a-z0-9_-]{0,62}`.
+///
 /// `_` is reserved for internal principals and never valid in manifests.
 pub fn validate_name(kind: &'static str, name: &str) -> Result<()> {
     let valid = name.len() <= 63
@@ -314,8 +315,7 @@ impl PrincipalPath {
     ) -> Result<Self> {
         if kind.is_realm_scoped() {
             return Err(Error::issuance(format!(
-                "{} principals are realm-scoped, not workspace-scoped",
-                kind
+                "{kind} principals are realm-scoped, not workspace-scoped"
             )));
         }
         validate_name("realm", realm)?;

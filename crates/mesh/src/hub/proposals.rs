@@ -573,7 +573,7 @@ impl ProposalStore {
 /// the pull faces serve).
 pub(crate) fn serving_policy(state: &HubState) -> Option<RuntimePolicy> {
     let channel = state.policy_channel.clone()?;
-    let (bytes, signature, _) = crate::hub::policy::serve_cached(&channel)?;
+    let (bytes, signature, _) = crate::hub::policy::serve_cached(&channel, "")?;
     let key = interflow_identity::policy::RuntimePolicy::verifying_key_from_hex(
         &channel.verifier_key_hex,
     )

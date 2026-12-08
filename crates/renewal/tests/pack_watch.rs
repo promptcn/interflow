@@ -91,7 +91,12 @@ impl Online {
 fn write_stale_policy_bundle(online: &Online, generation: u64) {
     let issuer = IssuerStore::open(&online.issuer_dir);
     let manifest = Manifest::load(&online.manifest_path).expect("manifest");
-    let policy = RuntimePolicy::from_manifest(&manifest, generation);
+    // An agent's update channel carries ITS workspace slice (epoch 4); a
+    // realm-wide document would be rejected as a scope mismatch before the
+    // anti-rollback check this fixture exercises.
+    let pack = interflow_identity::CredentialPack::load(online.pack_dir()).expect("pack");
+    let workspace = pack.metadata.workspace.unwrap_or_default();
+    let policy = RuntimePolicy::from_manifest_slice(&manifest, &workspace, generation);
     let (bytes, signature) = policy
         .signed(&issuer.policy_signer().expect("signer"))
         .unwrap();

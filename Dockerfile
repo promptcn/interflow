@@ -35,7 +35,7 @@ ARG BINARY=interflow-mesh
 # ci and built the release archives. rust-toolchain.toml is in the build
 # context and names this exact toolchain, so rustup inside the image
 # resolves to what is already installed and downloads nothing.
-FROM rust:1.99.1-slim AS builder
+FROM rust:1.100.1-slim AS builder
 
 ARG BINARY
 

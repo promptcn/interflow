@@ -142,7 +142,11 @@ pub async fn stage(opts: &StageOptions) -> Result<StageReport> {
     let fork = gate.fork;
     let mut lines = Vec::new();
     match &fork {
-        ApplyFork::FullRender(reason) => return Err(refuse_full_render(&nodes, reason)),
+        ApplyFork::FullRender(reason) => {
+            if let Some(err) = refuse_full_render(&nodes, reason) {
+                return Err(err);
+            }
+        }
         ApplyFork::PolicyOnly { .. } => lines.push(format!(
             "ℹ {} — staging the current pack baseline; nodes hot-apply the new \
              generation from the hub",
@@ -344,22 +348,38 @@ fn ensure_declared(manifest: &Manifest, kind: PackKind, node: &str) -> Result<()
 /// packs: the refusal quotes the diff face's own verdict (single-sourced
 /// in [`narration`]), names every staged node the refusal covers, and
 /// names the way out.
-fn refuse_full_render(nodes: &[StagedNode], reason: &FullRenderReason) -> InterflowError {
+fn refuse_full_render(nodes: &[StagedNode], reason: &FullRenderReason) -> Option<InterflowError> {
+    let affected = match reason {
+        FullRenderReason::FirstRender => nodes.iter().collect::<Vec<_>>(),
+        FullRenderReason::IdentityEdit { affected } => nodes
+            .iter()
+            .filter(|node| affected.contains(&format!("{}/{}", node.kind.as_str(), node.node)))
+            .collect(),
+        FullRenderReason::StaleTree { affected, .. } => nodes
+            .iter()
+            .filter(|node| affected.contains(&format!("{}/{}", node.kind.as_str(), node.node)))
+            .collect(),
+    };
+    if affected.is_empty() {
+        return None;
+    }
     let verdict = match reason {
         FullRenderReason::FirstRender => narration::never_applied(),
-        FullRenderReason::IdentityEdit => narration::identity_edits_pending(),
-        FullRenderReason::StaleTree(stale) => narration::pack_tree_stale_preview(stale),
+        FullRenderReason::IdentityEdit { affected } => narration::identity_edits_pending(affected),
+        FullRenderReason::StaleTree { affected, facts } => {
+            narration::pack_tree_stale_preview(facts, affected)
+        }
     };
-    let names = nodes
+    let names = affected
         .iter()
         .map(|node| node.host.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    InterflowError::config(format!(
-        "refusing to stage {names} — the next `plan apply` re-renders every pack: {verdict}. \
+    Some(InterflowError::config(format!(
+        "refusing to stage {names} — the next `plan apply` re-renders these packs: {verdict}. \
          Run `plan apply` first; `plan stage` ships only the pack bytes the current \
          declaration already renders."
-    ))
+    )))
 }
 
 /// The engine binaries a host's tree carries: `interflow-cli` always (the

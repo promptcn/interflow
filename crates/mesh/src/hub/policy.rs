@@ -29,14 +29,40 @@ use std::sync::atomic::Ordering;
 const MAX_POLICY_BODY: usize = 256 * 1024;
 
 impl HubService {
-    /// Publishes a signed policy update. Identity contract: the connection
-    /// must present a control-plane principal (client certificate anchored
-    /// at the realm root — `tenant == "control"`); workspace principals are
-    /// rejected (a compromised agent box must not be able to widen its own
-    /// authorization).
+    /// Publishes the realm-wide signed policy document (`PUT /policy`).
     pub(crate) async fn handle_policy_publish(
         &self,
         req: Request<Incoming>,
+    ) -> Result<Response<HubResponseBody>> {
+        self.publish_policy(req, "").await
+    }
+
+    /// Publishes one workspace's signed slice
+    /// (`PUT /policy/workspaces/<ws>`).
+    pub(crate) async fn handle_policy_slice_publish(
+        &self,
+        req: Request<Incoming>,
+        workspace: &str,
+    ) -> Result<Response<HubResponseBody>> {
+        if workspace.is_empty() || workspace.contains('/') {
+            return Ok(super::service::text_response(
+                StatusCode::BAD_REQUEST,
+                "policy slice path names no workspace",
+            ));
+        }
+        self.publish_policy(req, workspace).await
+    }
+
+    /// The shared publication path for one scope (`""` = realm document).
+    /// Identity contract: the connection must present a control-plane
+    /// principal (client certificate anchored at the realm root —
+    /// `tenant == "control"`); workspace principals are rejected (a
+    /// compromised agent box must not be able to widen its own
+    /// authorization).
+    async fn publish_policy(
+        &self,
+        req: Request<Incoming>,
+        scope: &str,
     ) -> Result<Response<HubResponseBody>> {
         let peer = self.peer_str();
         let Some(channel) = self.state.policy_channel.clone() else {
@@ -95,7 +121,26 @@ impl HubService {
                 "policy signature verification failed",
             ));
         };
-        let floor = channel.floor.load(Ordering::Acquire);
+        // The signed document declares its scope; a mismatch means the
+        // publisher targeted the wrong channel — never persist it.
+        if policy.workspace != scope {
+            self.state.audit.record(
+                AuditKind::PolicyPublishDenied {
+                    reason: format!(
+                        "workspace mismatch (document={:?}, target={scope:?})",
+                        policy.workspace
+                    ),
+                },
+                Some(identity.qualified()),
+                Some(peer),
+            );
+            return Ok(self.publish_denied(
+                "workspace_mismatch",
+                StatusCode::BAD_REQUEST,
+                "policy document workspace does not match the publication target",
+            ));
+        }
+        let floor = channel.floor(scope);
         if let Err(e) = policy.check_not_rollback(floor) {
             self.state.audit.record(
                 AuditKind::PolicyPublishDenied {
@@ -105,26 +150,39 @@ impl HubService {
                 Some(peer),
             );
             // 409 carries the current floor so the publisher can re-sign at
-            // floor+1 instead of guessing.
-            let body = format!("{{\"error\":\"rollback\",\"current_generation\":{floor}}}");
+            // floor+1 instead of guessing; the scope names which lineage.
+            let body = if scope.is_empty() {
+                format!("{{\"error\":\"rollback\",\"current_generation\":{floor}}}")
+            } else {
+                format!(
+                    "{{\"error\":\"rollback\",\"current_generation\":{floor},\
+                     \"workspace\":\"{scope}\"}}"
+                )
+            };
             return Ok(super::service::json_response(StatusCode::CONFLICT, body));
         }
 
         // Persist atomically (temp + rename per file): the reload watcher
         // and any restart read a complete pair, never a torn one.
-        let dir = &channel.dir;
-        std::fs::create_dir_all(dir).map_err(|e| {
+        let dir = if scope.is_empty() {
+            channel.realm_dir.clone()
+        } else {
+            channel.slice_dir.join(scope)
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| {
             InterflowError::config(format!("policy state dir {}", dir.display())).with_source(e)
         })?;
         write_atomic(&dir.join("policy.toml"), &bytes)?;
         write_atomic(&dir.join("policy.sig"), &signature)?;
 
-        channel.floor.store(policy.generation, Ordering::Release);
-        // The floor the version endpoint watches moved with the publish.
-        self.state.floor_clock.bump();
+        if channel.raise_floor(scope, policy.generation) {
+            // The floor the version endpoint watches moved with the publish.
+            self.state.floor_clock.bump();
+        }
         self.state.audit.record(
             AuditKind::PolicyPublished {
                 generation: policy.generation,
+                workspace: scope.to_owned(),
             },
             Some(identity.qualified()),
             Some(self.peer_str()),
@@ -214,7 +272,13 @@ impl HubService {
             .unwrap_or(0);
         drop(req); // request body unused (GET)
         let agent = identity.qualified();
-        match serve_policy_conditional(&self.state, &agent, &self.peer_str(), seen) {
+        match serve_policy_conditional(
+            &self.state,
+            &identity.tenant,
+            &agent,
+            &self.peer_str(),
+            seen,
+        ) {
             PolicyServe::NoFace => {
                 if self.state.policy_channel.is_none() {
                     Ok(super::service::text_response(
@@ -301,7 +365,7 @@ impl HubService {
                 "policy floor query requires a control-plane principal (realm-anchored)",
             ));
         }
-        let floor = channel.floor.load(Ordering::Acquire);
+        let floor = channel.floor("");
         // Registry (presence, all tenants) ∪ watermark table (the level
         // face): an agent that pulled but was since evicted still shows its
         // watermark (offline); an agent that never pulled shows
@@ -573,12 +637,29 @@ impl HubService {
         // recency judgments (`last_pull_unix`) to this hub's clock — the
         // same discipline as the snapshot face's field of that name.
         let captured_at_unix = interflow_identity::expiry::now_unix();
-        let body = match serve_cached(&channel) {
+        // Per-workspace lineages (additive): the publisher mints each
+        // scope above the floor this hub reports. Names are validated
+        // `[a-z0-9_-]`, so they need no JSON escaping.
+        let workspaces_json = channel
+            .scopes()
+            .into_iter()
+            .map(|workspace| {
+                let workspace_floor = channel.floor(&workspace);
+                match serve_cached(&channel, &workspace) {
+                    Some((_, _, serving)) => format!(
+                        "\"{workspace}\":{{\"floor\":{workspace_floor},\"serving\":{serving}}}"
+                    ),
+                    None => format!("\"{workspace}\":{{\"floor\":{workspace_floor}}}"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = match serve_cached(&channel, "") {
             Some((_, _, serving)) => format!(
-                "{{\"hub\":{hub_json}\"floor\":{floor},\"serving\":{serving},\"captured_at_unix\":{captured_at_unix}{crl_self_json}{crl_reload_json}{route_breakers_json}{watchers_json}{proposals_json}{headroom_json},\"agents\":[{agents_json}]}}"
+                "{{\"hub\":{hub_json}\"floor\":{floor},\"serving\":{serving},\"workspaces\":{{{workspaces_json}}},\"captured_at_unix\":{captured_at_unix}{crl_self_json}{crl_reload_json}{route_breakers_json}{watchers_json}{proposals_json}{headroom_json},\"agents\":[{agents_json}]}}"
             ),
             None => format!(
-                "{{\"hub\":{hub_json}\"floor\":{floor},\"captured_at_unix\":{captured_at_unix}{crl_self_json}{crl_reload_json}{route_breakers_json}{watchers_json}{proposals_json}{headroom_json},\"agents\":[{agents_json}]}}"
+                "{{\"hub\":{hub_json}\"floor\":{floor},\"workspaces\":{{{workspaces_json}}},\"captured_at_unix\":{captured_at_unix}{crl_self_json}{crl_reload_json}{route_breakers_json}{watchers_json}{proposals_json}{headroom_json},\"agents\":[{agents_json}]}}"
             ),
         };
         Ok(super::service::json_response(StatusCode::OK, body))
@@ -700,13 +781,15 @@ fn watermarks_now_unix() -> u64 {
     u64::try_from(interflow_identity::expiry::now_unix()).unwrap_or(0)
 }
 
-/// The shared arbitration (see [`PolicyServe`]). `agent` is the puller's
-/// qualified name, `peer` the peer address string for the audit trail.
+/// The shared arbitration (see [`PolicyServe`]). `tenant` is the
+/// authenticated workspace (the slice scope); `agent` is the puller's
+/// qualified name; `peer` is the peer address string for the audit trail.
 /// Every completed pull — not-modified answers included — also lands in
 /// the level-triggered watermark face (`state.policy_watermarks`), the
 /// material the fleet faces render from.
 pub(crate) fn serve_policy_conditional(
     state: &crate::hub::state::HubState,
+    tenant: &str,
     agent: &str,
     peer: &str,
     seen: u64,
@@ -717,8 +800,8 @@ pub(crate) fn serve_policy_conditional(
     // The update channel first, the embedded snapshot otherwise. The
     // serve cache keeps steady-state pulls to two stat calls (fingerprint
     // hit ⇒ the verified bytes are what is on disk; an atomic publish
-    // changes the fingerprint).
-    let Some((body, signature, generation)) = serve_cached(&channel) else {
+    // changes the fingerprint). Only this tenant's slice is ever served.
+    let Some((body, signature, generation)) = serve_cached(&channel, tenant) else {
         return PolicyServe::NoFace;
     };
     metrics::counter!("interflow_hub_policy_pulled_total").increment(1);
@@ -739,10 +822,10 @@ pub(crate) fn serve_policy_conditional(
             // machine-observable instead of operator-carried lore. An
             // inflated report only inflates the next minted generation
             // (a monotonic counter); it cannot wedge the channel.
-            // An absorbed watermark moves the reported floor — bump only
-            // when fetch_max actually raised it.
-            let prev_floor = channel.floor.fetch_max(seen, Ordering::AcqRel);
-            if prev_floor < seen {
+            // An absorbed watermark moves THIS workspace's floor only —
+            // one tenant's inflation never freezes another tenant's
+            // lineage. Bump only when the raise actually advanced it.
+            if channel.raise_floor(tenant, seen) {
                 state.floor_clock.bump();
             }
             if crate::hub::state::should_report_stale_watermark(
@@ -807,11 +890,13 @@ pub(crate) fn serve_policy_conditional(
 /// embedded fallback.
 pub(crate) fn serve_cached(
     channel: &crate::hub::state::PolicyChannel,
+    scope: &str,
 ) -> Option<(bytes::Bytes, Vec<u8>, u64)> {
-    let faces = |channel: &crate::hub::state::PolicyChannel| {
+    let (published, embedded) = scope_dirs(channel, scope);
+    let faces = || {
         (
-            crate::pack::policy_channel_fingerprint(&channel.dir),
-            crate::pack::policy_channel_fingerprint(&channel.embedded_dir),
+            crate::pack::policy_channel_fingerprint(&published),
+            crate::pack::policy_channel_fingerprint(&embedded),
         )
     };
     {
@@ -819,8 +904,8 @@ pub(crate) fn serve_cached(
             .cached
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = guard.as_ref()
-            && faces(channel) == cached.fingerprint
+        if let Some(cached) = guard.get(scope)
+            && faces() == cached.fingerprint
         {
             return Some((
                 cached.body.clone(),
@@ -835,25 +920,96 @@ pub(crate) fn serve_cached(
         let policy =
             RuntimePolicy::verify_with_hex_key(&bytes, &signature, &channel.verifier_key_hex)
                 .ok()?;
+        // A slice in the wrong directory is a mis-publication; never serve
+        // it to the tenant that asked.
+        if policy.workspace != scope {
+            return None;
+        }
         Some((bytes::Bytes::from(bytes), signature, policy.generation))
     };
-    let (dir, (body, signature, generation)) = load(&channel.dir)
-        .map(|loaded| (channel.dir.clone(), loaded))
-        .or_else(|| {
-            load(&channel.embedded_dir).map(|loaded| (channel.embedded_dir.clone(), loaded))
-        })?;
-    *channel
+    let (dir, (body, signature, generation)) = load(&published)
+        .map(|loaded| (published.clone(), loaded))
+        .or_else(|| load(&embedded).map(|loaded| (embedded.clone(), loaded)))?;
+    channel
         .cached
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(crate::hub::state::CachedPolicy {
-            dir,
-            fingerprint: faces(channel),
-            body: body.clone(),
-            signature: signature.clone(),
-            generation,
-        });
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            scope.to_owned(),
+            crate::hub::state::CachedPolicy {
+                dir,
+                fingerprint: faces(),
+                body: body.clone(),
+                signature: signature.clone(),
+                generation,
+            },
+        );
     Some((body, signature, generation))
+}
+
+/// The published and embedded directories for one scope.
+fn scope_dirs(
+    channel: &crate::hub::state::PolicyChannel,
+    scope: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    if scope.is_empty() {
+        (
+            channel.realm_dir.clone(),
+            channel.realm_embedded_dir.clone(),
+        )
+    } else {
+        (
+            channel.slice_dir.join(scope),
+            channel.slice_embedded_dir.join(scope),
+        )
+    }
+}
+
+/// Seeds each scope's floor from the slices this hub already holds (the
+/// persisted channel first, the embedded snapshot otherwise). A hub that
+/// restarts must never accept a publication below what it was serving.
+pub(crate) fn seed_policy_floors(channel: &crate::hub::state::PolicyChannel) {
+    let mut seeds: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    seed_face(channel, "", &channel.realm_dir, &mut seeds);
+    seed_face(channel, "", &channel.realm_embedded_dir, &mut seeds);
+    for root in [&channel.slice_dir, &channel.slice_embedded_dir] {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(workspace) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            seed_face(channel, &workspace, &entry.path(), &mut seeds);
+        }
+    }
+    for (scope, generation) in seeds {
+        channel.raise_floor(&scope, generation);
+    }
+}
+
+fn seed_face(
+    channel: &crate::hub::state::PolicyChannel,
+    scope: &str,
+    dir: &std::path::Path,
+    seeds: &mut std::collections::BTreeMap<String, u64>,
+) {
+    let (Ok(bytes), Ok(signature)) = (
+        std::fs::read(dir.join("policy.toml")),
+        std::fs::read(dir.join("policy.sig")),
+    ) else {
+        return;
+    };
+    let Ok(policy) =
+        RuntimePolicy::verify_with_hex_key(&bytes, &signature, &channel.verifier_key_hex)
+    else {
+        return;
+    };
+    if policy.workspace != scope {
+        return;
+    }
+    let entry = seeds.entry(scope.to_owned()).or_insert(0);
+    *entry = (*entry).max(policy.generation);
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,6 +1249,29 @@ pub async fn publish_policy(
     policy_bytes: &[u8],
     signature: &[u8],
 ) -> Result<PublishOutcome> {
+    publish_policy_scoped(
+        hub_endpoint,
+        ca_path,
+        client_cert_path,
+        client_key_path,
+        policy_bytes,
+        signature,
+        "",
+    )
+    .await
+}
+
+/// Publishes one scope's signed document: the realm document for `""`,
+/// otherwise `PUT /policy/workspaces/<workspace>`.
+pub async fn publish_policy_scoped(
+    hub_endpoint: &str,
+    ca_path: &std::path::Path,
+    client_cert_path: &std::path::Path,
+    client_key_path: &std::path::Path,
+    policy_bytes: &[u8],
+    signature: &[u8],
+    workspace: &str,
+) -> Result<PublishOutcome> {
     use http_body_util::{BodyExt, Full};
 
     let future = async {
@@ -1106,9 +1285,14 @@ pub async fn publish_policy(
         let body = Full::new(bytes::Bytes::copy_from_slice(policy_bytes))
             .map_err(|never| match never {})
             .boxed();
+        let uri = if workspace.is_empty() {
+            "/policy".to_owned()
+        } else {
+            format!("/policy/workspaces/{workspace}")
+        };
         let request = hyper::Request::builder()
             .method(hyper::Method::PUT)
-            .uri("/policy")
+            .uri(uri)
             .header("x-policy-signature", hex::encode(signature))
             .body(body)
             .map_err(|e| {
@@ -1161,13 +1345,23 @@ pub async fn publish_policy(
 /// absorption) — a consumer deciding "is a re-publish needed" must compare
 /// BOTH, not the floor alone (the 2026-10-07 no-op-gate blind spot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceFloor {
+    /// The workspace's anti-rollback floor.
+    pub floor: u64,
+    /// What the hub serves for this workspace (`None` = no slice on disk).
+    pub serving: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyFloorQuery {
-    /// The watermark `PUT /policy` arbitrates rollbacks against (includes
-    /// absorbed remote-node watermarks).
+    /// The watermark `PUT /policy` arbitrates the realm document against
+    /// (includes absorbed remote-node watermarks).
     pub floor: u64,
     /// What the hub is actually serving (`None` = this hub cannot report
     /// it: no servable bundle on disk, or an older hub without the key).
     pub serving: Option<u64>,
+    /// Per-workspace lineages (empty on an older hub without the map).
+    pub workspaces: std::collections::BTreeMap<String, WorkspaceFloor>,
 }
 
 /// The operator overview face of `GET /policy/floor` — the same endpoint's
@@ -1324,6 +1518,7 @@ pub async fn query_policy_floor(
             return Ok(PolicyFloorQuery {
                 floor: 0,
                 serving: None,
+                workspaces: std::collections::BTreeMap::new(),
             });
         }
         if status != http::StatusCode::OK {
@@ -1347,7 +1542,28 @@ pub async fn query_policy_floor(
                 ))
             })?;
         let serving = value.get("serving").and_then(serde_json::Value::as_u64);
-        Ok(PolicyFloorQuery { floor, serving })
+        let workspaces = value
+            .get("workspaces")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(workspace, row)| {
+                        Some((
+                            workspace.clone(),
+                            WorkspaceFloor {
+                                floor: row.get("floor")?.as_u64()?,
+                                serving: row.get("serving").and_then(serde_json::Value::as_u64),
+                            },
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(PolicyFloorQuery {
+            floor,
+            serving,
+            workspaces,
+        })
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), future)
         .await
@@ -1752,5 +1968,112 @@ mod handshake_classification_tests {
         let classified =
             handshake_rejection(std::io::Error::new(ErrorKind::ConnectionRefused, "refused"));
         assert!(matches!(classified, InterflowError::Connection { .. }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod slice_scope_tests {
+    use super::*;
+    use interflow_identity::issuance::IssuerStore;
+    use interflow_identity::manifest::Manifest;
+
+    /// The distribution plane serves exactly one tenant's slice: two
+    /// workspaces' services and rules never cross, while the realm-wide
+    /// document (the hub's own face) still carries both.
+    #[test]
+    fn hub_serves_only_the_callers_workspace_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = IssuerStore::open(dir.path().join("issuer"));
+        issuer.ensure_realm().unwrap();
+        issuer.ensure_workspace("alpha").unwrap();
+        issuer.ensure_workspace("beta").unwrap();
+        issuer.ensure_policy_key().unwrap();
+        let manifest = Manifest::parse(
+            r#"
+[realm]
+id = "r"
+control_endpoint = "relay.example.com:16666"
+[registrar]
+endpoint = "https://registrar.example.com"
+[workspace.alpha]
+[workspace.beta]
+[mesh.hub.central]
+listen = "127.0.0.1:16666"
+endpoint = "127.0.0.1:16666"
+[agent.web-a]
+workspace = "alpha"
+[[agent.web-a.services]]
+id = "svc"
+address = "127.0.0.1:3000"
+[agent.web-b]
+workspace = "beta"
+[[agent.web-b.services]]
+id = "svc"
+address = "127.0.0.1:4000"
+[agent.mesh-a]
+workspace = "alpha"
+[[agent.mesh-a.mesh_ingress]]
+name = "svc"
+listen = "127.0.0.1:3001"
+target_agent = "mesh-b"
+remote_addr = "127.0.0.1:5000"
+[agent.mesh-b]
+workspace = "beta"
+[[agent.mesh-b.mesh_egress]]
+name = "svc"
+target_addr = "127.0.0.1:5000"
+"#,
+        )
+        .unwrap();
+        let hub_dir = dir.path().join("hub");
+        interflow_identity::pack::render::HubCredentialPack::render(
+            &issuer, &manifest, "central", 1, &hub_dir,
+        )
+        .unwrap();
+        let channel = crate::hub::state::PolicyChannel {
+            verifier_key_hex: hex::encode(issuer.policy_verifier().unwrap().as_bytes()),
+            realm_dir: hub_dir.join("policy"),
+            realm_embedded_dir: hub_dir.join("policy"),
+            slice_dir: hub_dir.join("policy").join("workspaces"),
+            slice_embedded_dir: hub_dir.join("policy").join("workspaces"),
+            floors: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            cached: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+        };
+
+        let parsed = |scope: &str| {
+            let (bytes, _, _) = serve_cached(&channel, scope).expect("served");
+            RuntimePolicy::parse(&bytes).unwrap()
+        };
+        let realm = parsed("");
+        assert_eq!(realm.workspace, "");
+        assert_eq!(realm.services.len(), 2, "the hub face carries both");
+        assert_eq!(
+            realm.mesh.len(),
+            1,
+            "the hub admission table carries the row"
+        );
+
+        let alpha = parsed("alpha");
+        assert_eq!(alpha.workspace, "alpha");
+        assert_eq!(alpha.services.len(), 1);
+        assert_eq!(alpha.services[0].agent, "web-a");
+        assert_eq!(alpha.mesh.len(), 1, "the source's dial row");
+        assert_eq!(alpha.mesh_egress, Vec::new());
+
+        let beta = parsed("beta");
+        assert_eq!(beta.workspace, "beta");
+        assert_eq!(beta.services.len(), 1);
+        assert_eq!(beta.services[0].agent, "web-b");
+        assert_eq!(
+            beta.mesh,
+            Vec::new(),
+            "the target never sees the source row"
+        );
+        assert_eq!(beta.mesh_egress.len(), 1);
+
+        // An unknown workspace gets nothing (fail closed, never the realm
+        // document by accident).
+        assert!(serve_cached(&channel, "gamma").is_none());
     }
 }

@@ -255,7 +255,10 @@ mod tests {
             max_body_size: Option<BodySizeLimit>,
         }
         let route: Route = toml::from_str(r#"max_body_size = "25M""#).unwrap();
-        assert_eq!(route.max_body_size.map(|s| s.as_bytes()), Some(25 * MIB));
+        assert_eq!(
+            route.max_body_size.map(BodySizeLimit::as_bytes),
+            Some(25 * MIB)
+        );
         // The document spelling survives the round trip only as the value.
         let again = toml::to_string(&route).unwrap();
         assert_eq!(again.trim(), "max_body_size = \"25m\"");

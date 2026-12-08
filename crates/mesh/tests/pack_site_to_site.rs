@@ -680,7 +680,13 @@ target_addr = "127.0.0.1:{delayed_port}"
 /// Signs a policy update and drops it into an agent pack's `state/policy`
 /// update channel.
 fn drop_policy_update(issuer: &IssuerStore, pack_dir: &Path, generation: u64, manifest: &Manifest) {
-    let policy = interflow_identity::policy::RuntimePolicy::from_manifest(manifest, generation);
+    // An agent's node-local channel carries ITS workspace slice (epoch 4);
+    // a realm-wide document is a scope mismatch and would be fail-kept.
+    let pack = CredentialPack::load(pack_dir).unwrap();
+    let workspace = pack.metadata.workspace.unwrap();
+    let policy = interflow_identity::policy::RuntimePolicy::from_manifest_slice(
+        manifest, &workspace, generation,
+    );
     let signer = issuer.policy_signer().unwrap();
     let (bytes, signature) = policy.signed(&signer).unwrap();
     let dir = pack_dir.join("state/policy");
@@ -1976,7 +1982,10 @@ target_addr = "127.0.0.1:{remote_port}"
     );
 
     // Publish generation 2 at the hub — the ONLY action; no file touches.
-    let policy_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+    // Agents receive their workspace slice; the realm-wide document rides
+    // the control plane for the hub's own admission table.
+    let policy_v2 =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "main", 2);
     let (bytes_v2, sig_v2) = policy_v2.signed(&issuer.policy_signer().unwrap()).unwrap();
     let creds_dir = dir.path().join("publish-creds");
     std::fs::create_dir_all(&creds_dir).unwrap();
@@ -1992,18 +2001,35 @@ target_addr = "127.0.0.1:{remote_port}"
     std::fs::write(&ca, issuer.realm_issuer().unwrap().cert_pem()).unwrap();
     std::fs::write(&cert, &material.chain_pem).unwrap();
     std::fs::write(&key, &material.key_pem).unwrap();
-    let outcome = interflow_mesh::hub::policy::publish_policy(
+    let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
         &format!("127.0.0.1:{hub_port}"),
         &ca,
         &cert,
         &key,
         &bytes_v2,
         &sig_v2,
+        "main",
     )
     .await
     .unwrap();
     assert_eq!(
         outcome,
+        interflow_mesh::hub::policy::PublishOutcome::Published { generation: 2 }
+    );
+    let realm_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+    let (realm_bytes, realm_sig) = realm_v2.signed(&issuer.policy_signer().unwrap()).unwrap();
+    let realm_outcome = interflow_mesh::hub::policy::publish_policy(
+        &format!("127.0.0.1:{hub_port}"),
+        &ca,
+        &cert,
+        &key,
+        &realm_bytes,
+        &realm_sig,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        realm_outcome,
         interflow_mesh::hub::policy::PublishOutcome::Published { generation: 2 }
     );
 
@@ -2171,9 +2197,10 @@ target_addr = "127.0.0.1:{remote_port}"
     )
     .await
     .unwrap();
+    assert_eq!(snapshot.format_version, interflow_contract::FORMAT_VERSION);
     assert_eq!(
-        snapshot.format_version,
-        interflow_mesh::hub::snapshot::FLEET_SNAPSHOT_FORMAT_VERSION
+        snapshot.snapshot_schema,
+        interflow_mesh::hub::snapshot::FLEET_SNAPSHOT_SCHEMA_VERSION
     );
     assert_eq!(snapshot.hub.serving_generation, Some(2));
     assert_eq!(
@@ -2236,20 +2263,40 @@ target_addr = "127.0.0.1:{remote_port}"
     // policy_pulled on its first connected pull of the new generation).
     let _ = agent_a.shutdown_graceful().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let policy_v3 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 3);
+    let policy_v3 =
+        interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "main", 3);
     let (bytes_v3, sig_v3) = policy_v3.signed(&issuer.policy_signer().unwrap()).unwrap();
-    let outcome_v3 = interflow_mesh::hub::policy::publish_policy(
+    let outcome_v3 = interflow_mesh::hub::policy::publish_policy_scoped(
         &format!("127.0.0.1:{hub_port}"),
         &ca,
         &cert,
         &key,
         &bytes_v3,
         &sig_v3,
+        "main",
     )
     .await
     .unwrap();
     assert_eq!(
         outcome_v3,
+        interflow_mesh::hub::policy::PublishOutcome::Published { generation: 3 }
+    );
+    // The rollout always publishes the realm document beside the slices
+    // (the hub's admission table).
+    let realm_v3 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 3);
+    let (realm_bytes_v3, realm_sig_v3) = realm_v3.signed(&issuer.policy_signer().unwrap()).unwrap();
+    let realm_outcome_v3 = interflow_mesh::hub::policy::publish_policy(
+        &format!("127.0.0.1:{hub_port}"),
+        &ca,
+        &cert,
+        &key,
+        &realm_bytes_v3,
+        &realm_sig_v3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        realm_outcome_v3,
         interflow_mesh::hub::policy::PublishOutcome::Published { generation: 3 }
     );
     // lan-b is online: it lands exactly one (lan-b, 3).
@@ -2302,7 +2349,7 @@ target_addr = "127.0.0.1:{remote_port}"
     );
 
     // Final ledger shape: 4 pairs (one per served generation per agent),
-    // each exactly once; two publishes.
+    // each exactly once; four published documents (slice + realm per gen).
     tokio::time::sleep(Duration::from_secs(12)).await;
     let pairs = policy_pull_pairs(&read_audit());
     assert_eq!(pairs.len(), 4, "final ledger: {pairs:?}");
@@ -2322,7 +2369,10 @@ target_addr = "127.0.0.1:{remote_port}"
         .iter()
         .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("policy_published"))
         .count();
-    assert_eq!(published, 2, "gen 2 + gen 3, nothing else");
+    assert_eq!(
+        published, 4,
+        "gen 2 + gen 3, each publishing the workspace slice and the realm document"
+    );
 
     let _ = agent_a_back.shutdown_graceful().await;
     let _ = agent_b2.shutdown_graceful().await;
@@ -2392,8 +2442,6 @@ async fn publish_generation(
     manifest: &Manifest,
     generation: u64,
 ) -> interflow_mesh::hub::policy::PublishOutcome {
-    let policy = interflow_identity::policy::RuntimePolicy::from_manifest(manifest, generation);
-    let (bytes, sig) = policy.signed(&issuer.policy_signer().unwrap()).unwrap();
     let creds_dir = dir.join(format!("publish-creds-{generation}"));
     std::fs::create_dir_all(&creds_dir).unwrap();
     let ttl = interflow_identity::issuance::LeafTtl::new(time::Duration::hours(1));
@@ -2408,16 +2456,30 @@ async fn publish_generation(
     std::fs::write(&ca, issuer.realm_issuer().unwrap().cert_pem()).unwrap();
     std::fs::write(&cert, &material.chain_pem).unwrap();
     std::fs::write(&key, &material.key_pem).unwrap();
-    interflow_mesh::hub::policy::publish_policy(
-        &format!("127.0.0.1:{hub_port}"),
-        &ca,
-        &cert,
-        &key,
-        &bytes,
-        &sig,
-    )
-    .await
-    .unwrap()
+    let endpoint = format!("127.0.0.1:{hub_port}");
+    // Each workspace's slice is what its agents receive; the realm-wide
+    // document is the hub's admission table.
+    for workspace in manifest.workspace.keys() {
+        let slice = interflow_identity::policy::RuntimePolicy::from_manifest_slice(
+            manifest, workspace, generation,
+        );
+        let (bytes, sig) = slice.signed(&issuer.policy_signer().unwrap()).unwrap();
+        let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
+            &endpoint, &ca, &cert, &key, &bytes, &sig, workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            interflow_mesh::hub::policy::PublishOutcome::Published { generation },
+            "workspace {workspace} slice"
+        );
+    }
+    let realm = interflow_identity::policy::RuntimePolicy::from_manifest(manifest, generation);
+    let (bytes, sig) = realm.signed(&issuer.policy_signer().unwrap()).unwrap();
+    interflow_mesh::hub::policy::publish_policy(&endpoint, &ca, &cert, &key, &bytes, &sig)
+        .await
+        .unwrap()
 }
 
 /// Matrix row 3 — hub restart (refit): the serving lineage must survive the

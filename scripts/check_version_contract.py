@@ -105,6 +105,8 @@ VERSIONING_DOC = Path("documentation/versioning.md")
 LOCAL_MIGRATION_COUNTERS = {
     ("crates/identity/src/backup.rs", "CONFIG_VERSION"): "Local migration counters",
     ("crates/identity/src/backup.rs", "config_version"): "Local migration counters",
+    ("crates/mesh/src/hub/snapshot.rs", "FLEET_SNAPSHOT_SCHEMA_VERSION"):
+        "Local migration counters",
 }
 
 # Keep-a-Changelog headings: "## [Unreleased]" or "## [X.Y.Z] - YYYY-MM-DD".

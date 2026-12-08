@@ -187,7 +187,10 @@ fn full_identity_first_flow() {
     let rotated_pack = interflow_identity::CredentialPack::load(&rotated).unwrap();
     assert_eq!(rotated_pack.metadata.generation, 2);
     assert_eq!(rotated_pack.trust.metadata.generation, 2);
-    assert_eq!(rotated_pack.policy.generation, 2);
+    // Rotate advances the pack's identity generation only; the embedded
+    // policy keeps its workspace lineage (epoch 4).
+    assert_eq!(rotated_pack.policy.generation, 1);
+    assert_eq!(rotated_pack.policy.workspace, "default");
     run(
         &[
             "revoke",
@@ -568,7 +571,7 @@ fn doctor_cert_material_off_host_skips_instead_of_faking_red() {
     // node's host and the absent certificates are a true red — the axis's
     // positive cell through the real binary.
     let root = dir.join("srv-interflow");
-    let packs = root.join("packs");
+    let packs = root.join("realms").join("promptcn").join("packs");
     std::fs::create_dir_all(&packs).unwrap();
     interflow_util::copy_dir_recursive(&ingress, &packs.join("ingress-edge")).unwrap();
     let out = Command::new(bin())

@@ -2582,7 +2582,7 @@ impl NodeManager {
                 let mut inner = self.lock();
                 if let Some(entry) = inner.nodes.get_mut(&id) {
                     tracing::error!(node = %log_attribution(&entry.spec), "desired-start failed: {e}");
-                    entry.state = NodeState::Failed { error: e.clone() };
+                    entry.state = NodeState::Failed { error: e };
                     let state = entry.state.clone();
                     self.record_state(&id, &state);
                 }
@@ -4502,8 +4502,21 @@ target_addr = "127.0.0.1:{echo_port}"
             echo_port = stack.echo_port,
         ))
         .unwrap();
-        let policy_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+        let policy_v2 = interflow_identity::policy::RuntimePolicy::from_manifest_slice(
+            &manifest_v2,
+            "alpha",
+            2,
+        );
         let (bytes_v2, sig_v2) = policy_v2
+            .signed(&stack.issuer.policy_signer().unwrap())
+            .unwrap();
+        let policy_v2_beta =
+            interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "beta", 2);
+        let (bytes_v2_beta, sig_v2_beta) = policy_v2_beta
+            .signed(&stack.issuer.policy_signer().unwrap())
+            .unwrap();
+        let realm_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+        let (realm_bytes_v2, realm_sig_v2) = realm_v2
             .signed(&stack.issuer.policy_signer().unwrap())
             .unwrap();
         let creds = tempfile::tempdir().unwrap();
@@ -4523,13 +4536,34 @@ target_addr = "127.0.0.1:{echo_port}"
         std::fs::write(&ca, stack.issuer.realm_issuer().unwrap().cert_pem()).unwrap();
         std::fs::write(&cert, &material.chain_pem).unwrap();
         std::fs::write(&key, &material.key_pem).unwrap();
+        for (workspace, bytes, signature) in [
+            ("alpha", &bytes_v2, &sig_v2),
+            ("beta", &bytes_v2_beta, &sig_v2_beta),
+        ] {
+            let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
+                &format!("127.0.0.1:{}", stack.hub_port),
+                &ca,
+                &cert,
+                &key,
+                bytes,
+                signature,
+                workspace,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                interflow_mesh::hub::policy::PublishOutcome::Published { generation: 2 },
+                "workspace {workspace} slice"
+            );
+        }
         let outcome = interflow_mesh::hub::policy::publish_policy(
             &format!("127.0.0.1:{}", stack.hub_port),
             &ca,
             &cert,
             &key,
-            &bytes_v2,
-            &sig_v2,
+            &realm_bytes_v2,
+            &realm_sig_v2,
         )
         .await
         .unwrap();
@@ -4900,8 +4934,21 @@ target_addr = "127.0.0.1:{echo_port}"
             listen_port = stack.listen_port,
         ))
         .unwrap();
-        let policy_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+        let policy_v2 = interflow_identity::policy::RuntimePolicy::from_manifest_slice(
+            &manifest_v2,
+            "alpha",
+            2,
+        );
         let (bytes_v2, sig_v2) = policy_v2
+            .signed(&stack.issuer.policy_signer().unwrap())
+            .unwrap();
+        let policy_v2_beta =
+            interflow_identity::policy::RuntimePolicy::from_manifest_slice(&manifest_v2, "beta", 2);
+        let (bytes_v2_beta, sig_v2_beta) = policy_v2_beta
+            .signed(&stack.issuer.policy_signer().unwrap())
+            .unwrap();
+        let realm_v2 = interflow_identity::policy::RuntimePolicy::from_manifest(&manifest_v2, 2);
+        let (realm_bytes_v2, realm_sig_v2) = realm_v2
             .signed(&stack.issuer.policy_signer().unwrap())
             .unwrap();
         let creds = tempfile::tempdir().unwrap();
@@ -4921,13 +4968,34 @@ target_addr = "127.0.0.1:{echo_port}"
         std::fs::write(&ca, stack.issuer.realm_issuer().unwrap().cert_pem()).unwrap();
         std::fs::write(&cert, &material.chain_pem).unwrap();
         std::fs::write(&key, &material.key_pem).unwrap();
+        for (workspace, bytes, signature) in [
+            ("alpha", &bytes_v2, &sig_v2),
+            ("beta", &bytes_v2_beta, &sig_v2_beta),
+        ] {
+            let outcome = interflow_mesh::hub::policy::publish_policy_scoped(
+                &format!("127.0.0.1:{}", stack.hub_port),
+                &ca,
+                &cert,
+                &key,
+                bytes,
+                signature,
+                workspace,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                interflow_mesh::hub::policy::PublishOutcome::Published { generation: 2 },
+                "workspace {workspace} slice"
+            );
+        }
         let outcome = interflow_mesh::hub::policy::publish_policy(
             &format!("127.0.0.1:{}", stack.hub_port),
             &ca,
             &cert,
             &key,
-            &bytes_v2,
-            &sig_v2,
+            &realm_bytes_v2,
+            &realm_sig_v2,
         )
         .await
         .unwrap();
@@ -5614,7 +5682,13 @@ service = "default/desktop/web"
         generation: u64,
         manifest: &Manifest,
     ) {
-        let policy = interflow_identity::policy::RuntimePolicy::from_manifest(manifest, generation);
+        // The node-local channel carries the pack's workspace slice (epoch
+        // 4); a realm-wide document is a scope mismatch.
+        let pack = interflow_identity::CredentialPack::load(pack_dir).unwrap();
+        let workspace = pack.metadata.workspace.unwrap_or_default();
+        let policy = interflow_identity::policy::RuntimePolicy::from_manifest_slice(
+            manifest, &workspace, generation,
+        );
         let signer = issuer.policy_signer().unwrap();
         let (bytes, signature) = policy.signed(&signer).unwrap();
         let dir = pack_dir.join("state/policy");
@@ -5687,7 +5761,7 @@ endpoint = "https://registrar.invalid"
 [ingress.edge]
 workspaces = ["default"]
 listen = "127.0.0.1:1"
-control_listen = "127.0.0.1:1"
+control_listen = "127.0.0.1:2"
 [workspace.default]
 [agent.desktop]
 workspace = "default"

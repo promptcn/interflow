@@ -17,6 +17,10 @@
 //! [`FLEET_SNAPSHOT_SCHEMA_VERSION`] and its shape is locked by golden
 //! tests, while the floor face stays untouched for the GUI.
 //!
+//! The snapshot's schema counter is deliberately independent of the pack
+//! format epoch: a saved capture is an observation record, and a capture
+//! taken before a pack-epoch upgrade must stay readable afterwards.
+//!
 //! Identity contract: same as the floor query — a realm-anchored
 //! control-plane principal. Agents are data-plane identities and never see
 //! another tenant's rows; the operator sees all of them (that is the point
@@ -29,18 +33,20 @@ use interflow_core::error::{InterflowError, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
-/// The format epoch of [`FleetSnapshotDoc`].
+/// The schema counter of [`FleetSnapshotDoc`] — the snapshot's own
+/// compatibility identity, independent of the pack format epoch.
 ///
-/// The SHARED compatibility epoch every Interflow-owned machine format
-/// rides ([`interflow_contract::FORMAT_VERSION`]) — never a snapshot-local
-/// counter (the version contract's whole point).
+/// This is a local migration counter in the
+/// `documentation/versioning.md#local-migration-counters` sense: the saved
+/// capture is a file on the operator's machine, and bytes written by an
+/// older build must keep loading. The counter also rides the wire document
+/// so the CLI never misreads a hub's shape — but that check is reader
+/// compatibility (accept a schema at or below this build's, refuse newer),
+/// not the epoch's peer admission (the frame layer owns that).
 ///
-/// Additive fields (new optional keys) never bump the epoch — serde ignores
-/// unknown keys on the client side, so an older CLI reading a newer hub
-/// degrades gracefully. A bump means a breaking format change and moves
-/// every peer together per the coordinated-upgrade runbook; the client
-/// then rejects the document instead of rendering a wrong verdict.
-pub const FLEET_SNAPSHOT_FORMAT_VERSION: u8 = interflow_contract::FORMAT_VERSION;
+/// Additive fields (new optional keys) never bump it; a bump means a
+/// breaking snapshot-shape change that migrates on read.
+pub const FLEET_SNAPSHOT_SCHEMA_VERSION: u8 = 1;
 
 /// Which channel face the currently served policy bundle was loaded from.
 ///
@@ -76,14 +82,33 @@ pub enum SnapshotTransport {
 /// shape).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetSnapshotDoc {
-    /// See [`FLEET_SNAPSHOT_FORMAT_VERSION`].
+    /// The pack format epoch at capture time — provenance only, never a
+    /// compatibility gate (see [`FLEET_SNAPSHOT_SCHEMA_VERSION`]).
     pub format_version: u8,
+    /// The snapshot document's own schema counter — the compatibility
+    /// identity readers gate on. Absent in captures written before the
+    /// counter existed (serde default 0), whose shape is schema 1.
+    #[serde(default)]
+    pub snapshot_schema: u8,
     /// The hub's own steady state.
     pub hub: FleetSnapshotHub,
     /// Every fleet member (all tenants — operator face), sorted by
     /// qualified agent id: deterministic byte order, so two captures of an
     /// unchanged fleet diff clean.
     pub agents: Vec<FleetSnapshotAgent>,
+}
+
+impl FleetSnapshotDoc {
+    /// Whether this document's snapshot schema is one this build can read.
+    ///
+    /// Older schemas (including captures written before the counter
+    /// existed, schema 0) are read with serde defaults — the local
+    /// migration-counter discipline; a newer schema is refused rather than
+    /// guessed at. Wire and file readers share this one rule.
+    #[must_use]
+    pub const fn schema_is_readable(&self) -> bool {
+        self.snapshot_schema <= FLEET_SNAPSHOT_SCHEMA_VERSION
+    }
 }
 
 /// The hub half of a [`FleetSnapshotDoc`].
@@ -618,15 +643,15 @@ pub(crate) fn classify_serving_origin(
 pub(crate) fn serving_generation_and_origin(
     channel: &PolicyChannel,
 ) -> Option<(u64, ServingSource)> {
-    crate::hub::policy::serve_cached(channel)?;
+    crate::hub::policy::serve_cached(channel, "")?;
     let guard = channel
         .cached
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cached = guard.as_ref()?;
+    let cached = guard.get("")?;
     Some((
         cached.generation,
-        classify_serving_origin(&channel.dir, &channel.embedded_dir, &cached.dir),
+        classify_serving_origin(&channel.realm_dir, &channel.realm_embedded_dir, &cached.dir),
     ))
 }
 
@@ -661,10 +686,7 @@ fn route_breaker_face_rows(state: &HubState) -> Vec<RouteBreakerOpenRow> {
 pub(crate) async fn assemble_fleet_snapshot(state: &HubState) -> FleetSnapshotDoc {
     let node = state.config.read().await.server.node_name.clone();
     let (floor_generation, serving) = match &state.policy_channel {
-        Some(channel) => (
-            channel.floor.load(Ordering::Acquire),
-            serving_generation_and_origin(channel),
-        ),
+        Some(channel) => (channel.floor(""), serving_generation_and_origin(channel)),
         None => (0, None),
     };
     let (serving_generation, serving_source) = match serving {
@@ -728,7 +750,8 @@ pub(crate) async fn assemble_fleet_snapshot(state: &HubState) -> FleetSnapshotDo
         rows
     };
     FleetSnapshotDoc {
-        format_version: FLEET_SNAPSHOT_FORMAT_VERSION,
+        format_version: interflow_contract::FORMAT_VERSION,
+        snapshot_schema: FLEET_SNAPSHOT_SCHEMA_VERSION,
         hub: FleetSnapshotHub {
             node,
             serving_generation,
@@ -865,11 +888,11 @@ pub async fn query_fleet_snapshot(
                 "fleet snapshot 200 with an unparseable body: {e} — {text:?}"
             ))
         })?;
-        if doc.format_version != FLEET_SNAPSHOT_FORMAT_VERSION {
+        if !doc.schema_is_readable() {
             return Err(InterflowError::protocol(format!(
-                "fleet snapshot format epoch {} is not the supported {} — this CLI and the \
-                 hub come from different format epochs; align the two before trusting the diff",
-                doc.format_version, FLEET_SNAPSHOT_FORMAT_VERSION
+                "fleet snapshot schema {} is newer than this CLI's {} — the hub emits a shape \
+                 this binary cannot read; upgrade the CLI before trusting the diff",
+                doc.snapshot_schema, FLEET_SNAPSHOT_SCHEMA_VERSION
             )));
         }
         Ok(doc)
@@ -1010,6 +1033,7 @@ mod tests {
     fn wire_shape_is_locked() {
         let doc = FleetSnapshotDoc {
             format_version: 1,
+            snapshot_schema: FLEET_SNAPSHOT_SCHEMA_VERSION,
             hub: FleetSnapshotHub {
                 node: Some("promptcn".to_owned()),
                 serving_generation: Some(15),
@@ -1117,6 +1141,7 @@ mod tests {
         let json = serde_json::to_string_pretty(&doc).unwrap();
         let golden = r#"{
   "format_version": 1,
+  "snapshot_schema": 1,
   "hub": {
     "node": "promptcn",
     "serving_generation": 15,
@@ -1262,5 +1287,49 @@ mod tests {
             doc.hub.watchers.is_empty(),
             "an older hub reports no watchdog face — unjudgeable, not all-armed"
         );
+        assert_eq!(
+            doc.snapshot_schema, 0,
+            "a capture written before the counter existed defaults to schema 0"
+        );
+        assert!(
+            doc.schema_is_readable(),
+            "schema 0 is the same shape as schema 1 and must stay readable"
+        );
+    }
+
+    /// The compatibility rule the wire and file readers share: anything at
+    /// or below this build's snapshot schema reads; a newer schema is
+    /// refused instead of guessed at.
+    #[test]
+    fn schema_compatibility_boundary() {
+        let legacy = FleetSnapshotDoc {
+            format_version: 0,
+            snapshot_schema: 0,
+            hub: crate::hub::snapshot::FleetSnapshotHub {
+                node: None,
+                serving_generation: None,
+                serving_source: None,
+                floor_generation: 0,
+                evicted_total: 0,
+                crl_numbers: std::collections::BTreeMap::new(),
+                crl_last_success_unix: None,
+                crl_failures_total: None,
+                crl_last_reload_unix: None,
+                route_breakers_open: vec![],
+                watchers: vec![],
+                proposals_pending: None,
+                streams_in_flight_total: None,
+                stream_limits: None,
+                handshake_failures: vec![],
+                audit_enabled: None,
+                process_started_unix: None,
+                captured_at_unix: 0,
+            },
+            agents: vec![],
+        };
+        assert!(legacy.schema_is_readable());
+        let mut newer = legacy;
+        newer.snapshot_schema = FLEET_SNAPSHOT_SCHEMA_VERSION + 1;
+        assert!(!newer.schema_is_readable());
     }
 }

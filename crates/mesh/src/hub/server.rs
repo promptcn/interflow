@@ -204,13 +204,23 @@ impl HubServer {
                         InterflowError::config("policy verifying key is malformed".to_string())
                             .with_source(e)
                     })?;
-                Some(Arc::new(crate::hub::state::PolicyChannel {
+                let channel = Arc::new(crate::hub::state::PolicyChannel {
                     verifier_key_hex: key_hex,
-                    dir,
-                    embedded_dir,
-                    floor: std::sync::atomic::AtomicU64::new(config.policy.generation),
-                    cached: std::sync::RwLock::new(None),
-                }))
+                    realm_dir: dir.clone(),
+                    realm_embedded_dir: embedded_dir.clone(),
+                    slice_dir: dir.join("workspaces"),
+                    slice_embedded_dir: embedded_dir.join("workspaces"),
+                    floors: std::sync::Mutex::new(std::collections::BTreeMap::from([(
+                        String::new(),
+                        config.policy.generation,
+                    )])),
+                    cached: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+                });
+                // Persisted and embedded slices are serving facts: raise
+                // their floors so a later publication can never roll a
+                // tenant back below what this hub already holds.
+                crate::hub::policy::seed_policy_floors(&channel);
+                Some(channel)
             }
             _ => None,
         };
@@ -260,7 +270,7 @@ impl HubServer {
             None => None,
             Some(channel) => {
                 let path = channel
-                    .dir
+                    .realm_dir
                     .parent()
                     .map(|state_dir| state_dir.join("proposals.json"));
                 match crate::hub::proposals::ProposalStore::load(path.clone()) {
@@ -306,7 +316,7 @@ impl HubServer {
         // queue (`<pack>/state/`); `None` on non-pack hubs (in-memory only).
         let state_dir = policy_channel
             .as_ref()
-            .and_then(|channel| channel.dir.parent())
+            .and_then(|channel| channel.realm_dir.parent())
             .map(std::path::PathBuf::from);
         // The floor version clock: one counter shared by every ledger that
         // feeds the floor read model (`GET /policy/floor/version` holds on

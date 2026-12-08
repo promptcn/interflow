@@ -161,7 +161,9 @@ fn apply_routes_policy_only_changes_without_re_signing_packs() {
         third.stdout
     );
 
-    // 4. Identity face change: full re-render.
+    // 4. Identity face change: only the packs whose face moved re-render.
+    let hub_dir = env.dir.join("dist/packs/hub-promptcn");
+    let hub_digest_before = std::fs::read_to_string(hub_dir.join("SHA256SUMS")).unwrap();
     let identity_changed = manifest_text(11434, 11434, true).replace(
         "[mesh.hub.promptcn]\nlisten = \"127.0.0.1:16666\"",
         "[mesh.hub.promptcn]\nlisten = \"127.0.0.1:16667\"",
@@ -174,15 +176,21 @@ fn apply_routes_policy_only_changes_without_re_signing_packs() {
         "an identity-face change must take the full-render path: {}",
         fourth.stdout
     );
+    // The hub's listen address is hub-pack material only: the agent pack
+    // is untouched (its face did not move).
     let pack_digest_final = std::fs::read_to_string(pack_dir.join("SHA256SUMS")).unwrap();
-    assert_ne!(
+    assert_eq!(
         pack_digest_after, pack_digest_final,
-        "the identity-face change must re-render packs"
+        "a hub-listen edit must not touch the agent pack"
+    );
+    let hub_digest_final = std::fs::read_to_string(hub_dir.join("SHA256SUMS")).unwrap();
+    assert_ne!(
+        hub_digest_before, hub_digest_final,
+        "the hub pack re-renders"
     );
     // Generation continuity (2026-10-06 fix): the counter RIDES ON through
     // the identity-face re-render — floor here is 2 (the policy-only
-    // lineage), so the packs embed generation 3 and the mirror follows. The
-    // former hard reset to 1 froze every online agent holding gen ≥ 2.
+    // lineage), so the realm document mints at 3 and the mirror follows.
     assert!(
         fourth
             .stdout
@@ -190,19 +198,46 @@ fn apply_routes_policy_only_changes_without_re_signing_packs() {
         "the mint floor must be narrated: {}",
         fourth.stdout
     );
-    for (file, label) in [
-        (pack_dir.join("policy/policy.toml"), "embedded policy"),
-        (pack_dir.join("pack.toml"), "pack metadata"),
-        (pack_dir.join("trust/bundle.toml"), "trust bundle"),
-        (env.dir.join("dist/policy/policy.toml"), "dist mirror"),
-    ] {
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            text.contains("generation = 3"),
-            "{label} must carry generation 3: {}",
-            file.display()
-        );
-    }
+    // The hub pack's material generation advances to 2 (its own lineage);
+    // its embedded realm document mints at 3; the agent pack keeps its
+    // identity generation 1 and embedded slice 1 (policy-only updates ride
+    // the hot channel, not pack bytes).
+    assert!(
+        std::fs::read_to_string(hub_dir.join("pack.toml"))
+            .unwrap()
+            .contains("generation = 2"),
+        "the hub pack's identity generation"
+    );
+    assert!(
+        std::fs::read_to_string(hub_dir.join("trust/bundle.toml"))
+            .unwrap()
+            .contains("generation = 2"),
+        "the hub trust bundle follows its pack"
+    );
+    assert!(
+        std::fs::read_to_string(hub_dir.join("policy/policy.toml"))
+            .unwrap()
+            .contains("generation = 3"),
+        "the embedded realm document mints at the render generation"
+    );
+    assert!(
+        std::fs::read_to_string(pack_dir.join("pack.toml"))
+            .unwrap()
+            .contains("generation = 1"),
+        "the untouched agent pack keeps its identity generation"
+    );
+    assert!(
+        std::fs::read_to_string(pack_dir.join("policy/policy.toml"))
+            .unwrap()
+            .contains("generation = 1"),
+        "the untouched agent pack keeps its embedded slice"
+    );
+    assert!(
+        std::fs::read_to_string(env.dir.join("dist/policy/policy.toml"))
+            .unwrap()
+            .contains("generation = 3"),
+        "the realm-wide mirror follows the render"
+    );
     // 5. A policy-only change after the identity change continues from 3.
     let identity_changed_rules = manifest_text(11434, 11434, false).replace(
         "[mesh.hub.promptcn]\nlisten = \"127.0.0.1:16666\"",
@@ -223,6 +258,41 @@ fn apply_routes_policy_only_changes_without_re_signing_packs() {
     );
 }
 
+/// A pack whose embedded CA material no longer matches the issuer store is
+/// stale even though the manifest text is unchanged — and only that pack
+/// re-renders (the per-pack face digest cannot see store material, so the
+/// trust-material probe closes the gap).
+#[test]
+fn stale_trust_material_rerenders_only_that_pack() {
+    let env = Env::new();
+    let v1 = env.write_manifest(&manifest_text(11450, 11450, false));
+    assert!(env.apply(&v1).success);
+
+    let agent = env.dir.join("dist/packs/agent-home-win");
+    let hub = env.dir.join("dist/packs/hub-promptcn");
+    let hub_digest = std::fs::read_to_string(hub.join("SHA256SUMS")).unwrap();
+    let ca = agent.join("trust/control.crt");
+    let drifted = format!("{}\n# drift\n", std::fs::read_to_string(&ca).unwrap());
+    std::fs::write(&ca, drifted).unwrap();
+
+    let second = env.apply(&v1);
+    assert!(second.success, "{}", second.stderr);
+    assert!(
+        second.stdout.contains("carries stale trust material"),
+        "the probe must name the material drift: {}",
+        second.stdout
+    );
+    assert!(
+        !std::fs::read_to_string(&ca).unwrap().contains("# drift"),
+        "the stale pack re-rendered its trust material"
+    );
+    assert_eq!(
+        hub_digest,
+        std::fs::read_to_string(hub.join("SHA256SUMS")).unwrap(),
+        "an unaffected pack keeps its bytes"
+    );
+}
+
 /// The bundle the fast path writes is exactly what a node accepts: drop it
 /// into an agent pack's state channel and the loader takes it as the
 /// authoritative policy.
@@ -238,16 +308,11 @@ fn fast_path_bundle_is_node_loadable() {
     let pack_dir = env.dir.join("dist/packs/agent-leo-mesh");
     let state_policy = pack_dir.join("state/policy");
     std::fs::create_dir_all(&state_policy).unwrap();
-    std::fs::copy(
-        env.dir.join("dist/policy/policy.toml"),
-        state_policy.join("policy.toml"),
-    )
-    .unwrap();
-    std::fs::copy(
-        env.dir.join("dist/policy/policy.sig"),
-        state_policy.join("policy.sig"),
-    )
-    .unwrap();
+    // A node's manual drop carries ITS workspace slice, never the realm
+    // document (the loader rejects a scope mismatch, fail-keep).
+    let slice = env.dir.join("dist/policy/workspaces/main");
+    std::fs::copy(slice.join("policy.toml"), state_policy.join("policy.toml")).unwrap();
+    std::fs::copy(slice.join("policy.sig"), state_policy.join("policy.sig")).unwrap();
     let inspect = run(&[
         "identity",
         "inspect",
@@ -277,12 +342,11 @@ fn identity_change_mints_above_node_state_watermarks() {
     std::fs::create_dir_all(&state_policy).unwrap();
     std::fs::write(state_policy.join("policy.toml"), "generation = 5\n").unwrap();
 
-    // Identity-face change → full render. Floor = max(bookkeeping 1, dist
-    // artifacts 5) = 5 → the packs embed 6.
-    let identity_changed = manifest_text(11440, 11440, false).replace(
-        "[mesh.hub.promptcn]\nlisten = \"127.0.0.1:16666\"",
-        "[mesh.hub.promptcn]\nlisten = \"127.0.0.1:16668\"",
-    );
+    // Identity-face change → the packs whose dial endpoint bakes the hub
+    // endpoint re-render. Floor = max(bookkeeping 1, dist artifacts 5) = 5
+    // → the packs embed 6.
+    let identity_changed = manifest_text(11440, 11440, false)
+        .replace("endpoint = \"127.0.0.1:1\"", "endpoint = \"127.0.0.1:2\"");
     let v2 = env.write_manifest(&identity_changed);
     let out = env.apply(&v2);
     assert!(out.success, "{}", out.stderr);

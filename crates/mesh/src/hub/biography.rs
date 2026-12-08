@@ -85,8 +85,15 @@ pub fn describe(kind: &AuditKind) -> String {
         AuditKind::ShutdownDeparture { reason, .. } => format!(
             "departed on hub shutdown (reason={reason}, shutdown_departed=true, evicted=false)"
         ),
-        AuditKind::PolicyPublished { generation } => {
-            format!("policy published (generation {generation})")
+        AuditKind::PolicyPublished {
+            generation,
+            workspace,
+        } => {
+            if workspace.is_empty() {
+                format!("policy published (realm document, generation {generation})")
+            } else {
+                format!("policy published (workspace {workspace}, generation {generation})")
+            }
         }
         AuditKind::PolicyPublishDenied { reason } => {
             format!("policy publish denied ({reason})")

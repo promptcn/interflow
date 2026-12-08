@@ -884,21 +884,22 @@ fn with_must_be_declared_and_unique() {
     );
 }
 
-/// The freshness gate is the manifest's — one full-render fork refuses the
-/// whole machine tree, and the refusal names every node it covers.
+/// The freshness gate is the manifest's — a full-render fork refuses the
+/// staged nodes whose packs it would re-render, and the refusal names
+/// exactly those (an unaffected staged node can still ship its current
+/// pack bytes).
 #[test]
 fn with_full_render_refusal_names_every_node() {
     let env = Env::applied(MERGED_MANIFEST);
-    // An identity-face edit (the hub endpoint feeds SANs) → the next apply
-    // re-renders every pack → the whole machine tree refuses.
+    // An identity-face edit (the hub endpoint feeds SANs and mesh agents'
+    // dial target) → the hub pack re-renders; the ingress pack does not.
     env.rewrite_manifest("endpoint = \"127.0.0.1:1\"", "endpoint = \"127.0.0.1:2\"");
     let staged = env.stage_with("ingress/edge", &["hub/promptcn"]);
     assert!(!staged.success, "pending identity edits must refuse");
     assert!(
-        staged
-            .stderr
-            .contains("refusing to stage ingress/edge, hub/promptcn")
-            && staged.stderr.contains("identity-face edits pending"),
+        staged.stderr.contains("refusing to stage hub/promptcn")
+            && staged.stderr.contains("identity-face edits pending")
+            && !staged.stderr.contains("ingress/edge"),
         "{}",
         staged.stderr
     );

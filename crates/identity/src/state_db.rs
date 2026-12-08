@@ -35,7 +35,7 @@ const SHAPE: i32 = 3;
 /// The issuer store's bookkeeping db. Opened briefly per operation; every
 /// mutation is one transaction.
 #[derive(Debug)]
-pub(crate) struct StateDb {
+pub struct StateDb {
     conn: Connection,
     root: PathBuf,
 }
@@ -51,8 +51,8 @@ impl StateDb {
         }
         let conn =
             Connection::open_with_flags(root.join(DB_FILE), OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(|e| db_err("open", root, e))?;
-        apply_connection_pragmas(&conn).map_err(|e| db_err("open", root, e))?;
+                .map_err(|e| db_err("open", root, &e))?;
+        apply_connection_pragmas(&conn).map_err(|e| db_err("open", root, &e))?;
         let db = Self {
             conn,
             root: root.to_owned(),
@@ -68,8 +68,8 @@ impl StateDb {
             path: root.display().to_string(),
             source: e,
         })?;
-        let conn = Connection::open(root.join(DB_FILE)).map_err(|e| db_err("open", root, e))?;
-        apply_connection_pragmas(&conn).map_err(|e| db_err("open", root, e))?;
+        let conn = Connection::open(root.join(DB_FILE)).map_err(|e| db_err("open", root, &e))?;
+        apply_connection_pragmas(&conn).map_err(|e| db_err("open", root, &e))?;
         let mut db = Self {
             conn,
             root: root.to_owned(),
@@ -85,7 +85,7 @@ impl StateDb {
             .query_row("SELECT store_uuid FROM meta WHERE id = 1", [], |row| {
                 row.get(0)
             })
-            .map_err(|e| db_err("read store id", &self.root, e))
+            .map_err(|e| db_err("read store id", &self.root, &e))
     }
 
     pub(crate) fn binding(&self) -> Result<Option<StoreBinding>> {
@@ -103,7 +103,7 @@ impl StateDb {
         ) {
             Ok(binding) => Ok(Some(binding)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(db_err("read binding", &self.root, e)),
+            Err(e) => Err(db_err("read binding", &self.root, &e)),
         }
     }
 
@@ -113,7 +113,7 @@ impl StateDb {
         let tx = self
             .conn
             .transaction()
-            .map_err(|e| db_err("bind", &self.root, e))?;
+            .map_err(|e| db_err("bind", &self.root, &e))?;
         tx.execute(
             "INSERT INTO binding (id, realm, manifest_path, manifest_digest, bound_at)
              VALUES (1, ?1, ?2, ?3, ?4)
@@ -129,9 +129,9 @@ impl StateDb {
                 binding.bound_at
             ],
         )
-        .map_err(|e| db_err("record binding", &self.root, e))?;
+        .map_err(|e| db_err("record binding", &self.root, &e))?;
         tx.commit()
-            .map_err(|e| db_err("record binding", &self.root, e))?;
+            .map_err(|e| db_err("record binding", &self.root, &e))?;
         Ok(())
     }
 
@@ -150,9 +150,19 @@ impl StateDb {
                         box_err("applied packs are not valid JSON"),
                     )
                 })?;
+                // SQLite integers are signed; a negative generation is a
+                // damaged row, reported like any other conversion failure.
+                let generation = row.get::<_, i64>(1)?;
+                let policy_generation = u64::try_from(generation).map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Integer,
+                        box_err("applied policy_generation is negative"),
+                    )
+                })?;
                 Ok(AppliedState {
                     stripped_manifest_digest: row.get(0)?,
-                    policy_generation: row.get::<_, i64>(1)? as u64,
+                    policy_generation,
                     policy_digest: row.get(2)?,
                     packs,
                 })
@@ -160,7 +170,7 @@ impl StateDb {
         ) {
             Ok(state) => Ok(Some(state)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(db_err("read applied state", &self.root, e)),
+            Err(e) => Err(db_err("read applied state", &self.root, &e)),
         }
     }
 
@@ -175,7 +185,7 @@ impl StateDb {
         ) {
             Ok(text) => Ok(text),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(db_err("read applied manifest", &self.root, e)),
+            Err(e) => Err(db_err("read applied manifest", &self.root, &e)),
         }
     }
 
@@ -189,11 +199,17 @@ impl StateDb {
     ) -> Result<()> {
         let packs = serde_json::to_string(&state.packs)
             .map_err(|e| Error::serialize("applied packs".to_owned()).with_source(e))?;
+        // SQLite integers are signed; a generation past `i64::MAX` is a
+        // defect to surface, not to wrap.
+        let generation = i64::try_from(state.policy_generation).map_err(|e| {
+            Error::issuance("policy generation exceeds SQLite's integer range".to_owned())
+                .with_source(e)
+        })?;
         let at = crate::timestamp::rfc3339_now()?;
         let tx = self
             .conn
             .transaction()
-            .map_err(|e| db_err("record applied", &self.root, e))?;
+            .map_err(|e| db_err("record applied", &self.root, &e))?;
         tx.execute(
             "INSERT INTO applied
                 (id, stripped_manifest_digest, policy_generation, policy_digest,
@@ -207,21 +223,21 @@ impl StateDb {
                 manifest_text = excluded.manifest_text",
             rusqlite::params![
                 state.stripped_manifest_digest,
-                state.policy_generation as i64,
+                generation,
                 state.policy_digest,
                 packs,
                 manifest_text
             ],
         )
-        .map_err(|e| db_err("record applied", &self.root, e))?;
+        .map_err(|e| db_err("record applied", &self.root, &e))?;
         tx.execute(
             "INSERT INTO applied_log (at, kind, policy_generation, manifest_text)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![at, kind, state.policy_generation as i64, manifest_text],
+            rusqlite::params![at, kind, generation, manifest_text],
         )
-        .map_err(|e| db_err("append applied history", &self.root, e))?;
+        .map_err(|e| db_err("append applied history", &self.root, &e))?;
         tx.commit()
-            .map_err(|e| db_err("record applied", &self.root, e))?;
+            .map_err(|e| db_err("record applied", &self.root, &e))?;
         Ok(())
     }
 
@@ -239,7 +255,7 @@ impl StateDb {
     fn read_shape(&self) -> Result<i32> {
         self.conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|e| db_err("read shape", &self.root, e))
+            .map_err(|e| db_err("read shape", &self.root, &e))
     }
 
     /// Creates the db at [`SHAPE`] when absent; one immediate transaction,
@@ -249,16 +265,16 @@ impl StateDb {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| db_err("open", &self.root, e))?;
+            .map_err(|e| db_err("open", &self.root, &e))?;
         let shape: i32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|e| db_err("open", &self.root, e))?;
+            .map_err(|e| db_err("open", &self.root, &e))?;
         if shape == 0 {
             Self::create_at_current_shape(&tx, &self.root)?;
         } else if shape != SHAPE {
             return Err(shape_mismatch(&self.root, shape));
         }
-        tx.commit().map_err(|e| db_err("open", &self.root, e))?;
+        tx.commit().map_err(|e| db_err("open", &self.root, &e))?;
         Ok(())
     }
 
@@ -295,18 +311,18 @@ impl StateDb {
             );
             PRAGMA user_version = 3;",
         )
-        .map_err(|e| db_err("create tables", root, e))?;
+        .map_err(|e| db_err("create tables", root, &e))?;
         tx.execute(
             "INSERT INTO meta (id, store_uuid, created_at) VALUES (1, ?1, ?2)",
             rusqlite::params![mint_uuid()?, crate::timestamp::rfc3339_now()?],
         )
-        .map_err(|e| db_err("mint store id", root, e))?;
+        .map_err(|e| db_err("mint store id", root, &e))?;
         tx.execute(
             "INSERT INTO applied_log (at, kind, policy_generation, manifest_text)
              VALUES (?1, 'created', 0, NULL)",
             rusqlite::params![crate::timestamp::rfc3339_now()?],
         )
-        .map_err(|e| db_err("append applied history", root, e))?;
+        .map_err(|e| db_err("append applied history", root, &e))?;
         Ok(())
     }
 }
@@ -323,7 +339,7 @@ fn shape_mismatch(root: &Path, shape: i32) -> Error {
 /// Applies the WAL pragmas every connection needs (WAL so a GUI-embedded
 /// apply and a terminal `rotate` serialize instead of clobber; busy
 /// timeout so the loser of a write race waits briefly instead of failing).
-pub(crate) fn apply_connection_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+pub fn apply_connection_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "busy_timeout", 5_000)?;
@@ -335,19 +351,19 @@ pub(crate) fn apply_connection_pragmas(conn: &Connection) -> rusqlite::Result<()
 /// No-op when the store has no db yet. A checkpoint that cannot complete
 /// (a reader holds the log past the busy timeout) is an error: a backup
 /// quietly missing the newest rows is worse than a loud retry.
-pub(crate) fn wal_checkpoint(root: &Path) -> Result<()> {
+pub fn wal_checkpoint(root: &Path) -> Result<()> {
     if !root.join(DB_FILE).is_file() {
         return Ok(());
     }
     let conn = Connection::open_with_flags(root.join(DB_FILE), OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|e| db_err("open for checkpoint", root, e))?;
+        .map_err(|e| db_err("open for checkpoint", root, &e))?;
     conn.pragma_update(None, "busy_timeout", 5_000)
-        .map_err(|e| db_err("checkpoint", root, e))?;
+        .map_err(|e| db_err("checkpoint", root, &e))?;
     let (busy, _log, _checkpointed): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
-        .map_err(|e| db_err("checkpoint", root, e))?;
+        .map_err(|e| db_err("checkpoint", root, &e))?;
     if busy != 0 {
         return Err(Error::issuance(format!(
             "issuer store db {} could not flush its write-ahead log (a reader holds it) — \
@@ -378,7 +394,7 @@ fn mint_uuid() -> Result<String> {
     ))
 }
 
-fn db_err(context: &str, root: &Path, e: rusqlite::Error) -> Error {
+fn db_err(context: &str, root: &Path, e: &rusqlite::Error) -> Error {
     Error::issuance(format!(
         "{context} (issuer store db {}): {e}",
         root.join(DB_FILE).display()
@@ -456,9 +472,10 @@ mod tests {
             stripped_manifest_digest: "sha256:s1".into(),
             policy_generation: 7,
             policy_digest: "sha256:p1".into(),
-            packs: [("hub-central".to_owned(), "sha256:pk1".to_owned())]
-                .into_iter()
-                .collect(),
+            packs: std::collections::BTreeMap::from([(
+                "hub-central".to_owned(),
+                "sha256:pk1".to_owned(),
+            )]),
         };
         db.record_applied(&state, Some("[realm]\nid = \"x\"\n"), "full-render")
             .unwrap();
