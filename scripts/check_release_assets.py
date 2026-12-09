@@ -37,9 +37,12 @@ repository is GH_REPO / GITHUB_REPOSITORY, else the clone's origin remote).
 The Releases API is eventually consistent: right after the parallel upload
 legs finish it can still serve the previous asset list, so the roster is
 polled — up to --attempts reads --interval seconds apart — and only a
-roster still incomplete on the last read fails (the v0.13.0 cut's
-verify-assets job ran four seconds after the final upload and read a stale
-page; the page itself was complete). Exits non-zero naming every missing
+roster still incomplete on the last read fails. The verifier's own first
+cuts reddened for a different reason: the `gh api` branch passed a
+repo-relative endpoint (`releases/tags/<tag>`), which gh does not prefix,
+so CI (where gh is installed) 404'd within seconds while local audits
+passed on the anonymous-REST fallback. The endpoint now carries the full
+`repos/{owner}/{repo}/...` path. Exits non-zero naming every missing
 asset.
 """
 
@@ -113,7 +116,10 @@ def asset_names(tag: str) -> list[str]:
     """The Release's asset names: `gh api` where the CLI exists, else an
     anonymous REST read of the public repository."""
     if shutil.which("gh"):
-        return [line for line in gh("api", f"releases/tags/{tag}", "--jq", ".assets[].name").splitlines() if line.strip()]
+        # The full API path is required: gh substitutes {owner}/{repo}
+        # placeholders but does not prefix a bare `releases/...` endpoint
+        # (that 404s — the v0.13.0/v0.14.0 verifier reds).
+        return [line for line in gh("api", f"repos/{repo_slug()}/releases/tags/{tag}", "--jq", ".assets[].name").splitlines() if line.strip()]
     headers = {"Accept": "application/vnd.github+json"}
     if os.environ.get("GH_TOKEN"):
         headers["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"

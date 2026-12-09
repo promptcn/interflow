@@ -14,6 +14,16 @@ the first public release carrying this changelog.
 
 ## [Unreleased]
 
+### Fixed
+
+- Release pipeline: `verify release asset roster` no longer reddens every
+  cut. The verifier's `gh api` branch asked for a repo-relative endpoint
+  (`releases/tags/<tag>`) that gh does not prefix, so it 404'd within
+  seconds on CI (where gh is installed); local audits passed on the
+  anonymous-REST fallback and masked the bug. The endpoint now carries the
+  full `repos/<owner>/<repo>/...` path, and the bounded poll stays as the
+  eventual-consistency safety net.
+
 ## [0.14.0] - 2026-12-09
 
 ### Added
